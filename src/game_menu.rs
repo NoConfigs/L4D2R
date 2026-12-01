@@ -196,6 +196,8 @@ pub(crate) struct CampaignTitle;
 #[derive(Resource)]
 pub(crate) struct MenuArt {
     modes: Vec<Handle<Image>>,
+    /// Each mode's big picture with its border on it: [unfocused, focused].
+    framed: Vec<[Handle<Image>; 2]>,
     chapters: std::collections::HashMap<String, Handle<Image>>,
 }
 const MODES: [(&str, &str); 8] = [
@@ -208,25 +210,47 @@ const MODES: [(&str, &str); 8] = [
     ("SURVIVAL VS", "versussurvival"),
     ("SCAVENGE", "scavenge"),
 ];
+fn upload(images: &mut Assets<Image>, width: u32, height: u32, rgba: Vec<u8>) -> Handle<Image> {
+    images.add(Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        // GPU-only: nothing reads menu artwork texels after upload, and
+        // on phones (shared CPU/GPU memory) a CPU copy counts twice.
+        RenderAssetUsages::RENDER_WORLD,
+    ))
+}
+/// A mode picture with `border` (its alpha, in one `shade`) over it, blended as
+/// vgui does: in gamma space. menu_mode_border is faint grunge all over as well
+/// as the frame; the UI's linear blending of the two as separate images drew
+/// that grunge as a bright haze and the frame's torn edge too wide.
+fn frame_mode(picture: &[u8], size: [u32; 2], border: &[u8], border_size: [u32; 2], shade: u8) -> Vec<u8> {
+    let [w, h] = size;
+    let [bw, bh] = border_size;
+    let mut out = picture.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            let alpha = border[((y * bh / h * bw + x * bw / w) * 4 + 3) as usize] as u32;
+            for c in &mut out[at..at + 3] {
+                *c = ((*c as u32 * (255 - alpha) + shade as u32 * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+    out
+}
 pub(crate) fn image(
     assets: &mut SourceAssets,
     images: &mut Assets<Image>,
     path: &str,
 ) -> Handle<Image> {
     match assets.read(path).and_then(|b| vtf::decode(&b, 2048)) {
-        Ok(t) => images.add(Image::new(
-            Extent3d {
-                width: t.width,
-                height: t.height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            t.rgba,
-            TextureFormat::Rgba8UnormSrgb,
-            // GPU-only: nothing reads menu artwork texels after upload, and
-            // on phones (shared CPU/GPU memory) a CPU copy counts twice.
-            RenderAssetUsages::RENDER_WORLD,
-        )),
+        Ok(t) => upload(images, t.width, t.height, t.rgba),
         Err(e) => {
             eprintln!("Menu artwork {path}: {e}");
             Handle::default()
@@ -776,6 +800,21 @@ pub fn setup(
             )
         })
         .collect::<Vec<_>>();
+    // The big picture's border (retail GameModes::Paint, gameui 10007ac0):
+    // white while the carousel is focused, else black.
+    let border = assets.read("materials/vgui/menu_mode_border.vtf").and_then(|b| vtf::decode(&b, 2048)).ok();
+    let framed = MODES
+        .iter()
+        .zip(&modes)
+        .map(|((_, mode), bare)| {
+            let picture = assets.read(&format!("materials/vgui/menu_mode_{mode}.vtf")).and_then(|b| vtf::decode(&b, 2048)).ok();
+            let (Some(p), Some(b)) = (picture, border.as_ref()) else { return [bare.clone(), bare.clone()] };
+            [0, 255].map(|shade| {
+                let rgba = frame_mode(&p.rgba, [p.width, p.height], &b.rgba, [b.width, b.height], shade);
+                upload(&mut images, p.width, p.height, rgba)
+            })
+        })
+        .collect::<Vec<_>>();
     // Native mainmenu.res: pic offset x=100, 153-square main tile, 86-square subtiles,
     // labels at x=100, y=255..355. Source's 480-line UI space is scaled by 1.5.
     let root = commands
@@ -824,27 +863,16 @@ pub fn setup(
         rect(630., 18. - HOME_SHIFT, 570., 285.),
         ChildOf(home),
     ));
-    let selected = commands
-        .spawn((
-            Button,
-            rect(150., 38., 229.5, 229.5),
-            UiTransform::from_rotation(Rot2::degrees(-3.)),
-            ImageNode::new(modes[0].clone()),
-            Action(ButtonAction::Campaign),
-            SelectedMode,
-            CarouselTile(0),
-            ChildOf(home),
-        ))
-        .id();
-    let frame = image(
-        &mut assets,
-        &mut images,
-        "materials/vgui/menu_mode_border.vtf",
-    );
+    // BtnGameModes ypos 35 -> 52.5 (39 + HOME_SHIFT).
     commands.spawn((
-        ImageNode::new(frame),
-        rect(0., 0., 229.5, 229.5),
-        ChildOf(selected),
+        Button,
+        rect(150., 39., 229.5, 229.5),
+        UiTransform::from_rotation(Rot2::degrees(-3.)),
+        ImageNode::new(framed[0][1].clone()),
+        Action(ButtonAction::Campaign),
+        SelectedMode,
+        CarouselTile(0),
+        ChildOf(home),
     ));
     for index in 1..6 {
         let mut bounds = rect(455. + (index - 1) as f32 * 137., 145., 129., 129.);
@@ -1501,7 +1529,7 @@ pub fn setup(
             )
         })
         .collect();
-    commands.insert_resource(MenuArt { modes, chapters });
+    commands.insert_resource(MenuArt { modes, framed, chapters });
     if frontend.in_menu() {
         queue.0.push_back(game_audio::Request {
             name: "sound/music/l4d2/l4d2_c1.wav".into(),
@@ -2006,6 +2034,32 @@ pub fn update(
         }
     }
 }
+/// The big mode picture's border (retail GameModes::Paint, gameui 10007ac0).
+#[derive(Default)]
+pub struct Outline {
+    /// Another main menu button has the focus: the border is black.
+    unfocused: bool,
+    /// Seconds left of a move: the picture coming in has no border yet.
+    moving: f32,
+}
+impl Outline {
+    /// 101617d0: the pictures move at 5 per second.
+    const MOVE: f32 = 0.2;
+    /// The focus stays where the mouse last put it, as in retail.
+    fn hovered(&mut self, big_picture: bool, main_button: bool) {
+        if big_picture {
+            self.unfocused = false;
+        } else if main_button {
+            self.unfocused = true;
+        }
+    }
+    fn picture<'a>(&self, art: &'a MenuArt, mode: usize) -> &'a Handle<Image> {
+        match art.framed.get(mode) {
+            Some(framed) if self.moving <= 0. => &framed[!self.unfocused as usize],
+            _ => &art.modes[mode],
+        }
+    }
+}
 pub fn presentation(
     frontend: Res<Frontend>,
     mut roots: Query<
@@ -2033,7 +2087,7 @@ pub fn presentation(
     >,
     art: Res<MenuArt>,
     mut selected: Query<
-        (&CarouselTile, &mut ImageNode, &Children, &mut Node),
+        (&CarouselTile, &mut ImageNode, Option<&Children>, &mut Node),
         (Without<MenuRoot>, Without<HudRoot>, Without<PageNode>),
     >,
     mut text: Query<&mut Text>,
@@ -2043,6 +2097,8 @@ pub fn presentation(
     mut motion: Local<(usize, f32)>,
     video: Option<Res<crate::menu_video::Video>>,
     mut flyouts: Query<&mut UiTransform, With<OptionsFlyout>>,
+    hovers: Query<(&Interaction, Option<&CarouselTile>, Option<&Hybrid>), Changed<Interaction>>,
+    mut outline: Local<Outline>,
 ) {
     // Hidden carousel layout must not invalidate the whole UI during gameplay.
     if !frontend.in_menu() && !frontend.is_changed() {
@@ -2066,6 +2122,16 @@ pub fn presentation(
             -138.
         };
         motion.0 = frontend.mode;
+        outline.moving = Outline::MOVE;
+    } else {
+        outline.moving = (outline.moving - time.delta_secs()).max(0.);
+    }
+    if frontend.page == Page::Home {
+        for (interaction, tile, hybrid) in &hovers {
+            if matches!(interaction, Interaction::Hovered | Interaction::Pressed) {
+                outline.hovered(tile.is_some_and(|t| t.0 == 0), matches!(hybrid, Some(Hybrid::Main)));
+            }
+        }
     }
     motion.1 *= (-18. * time.delta_secs()).exp();
     if motion.1.abs() < 0.01 {
@@ -2142,10 +2208,11 @@ pub fn presentation(
             node.left = left;
         }
         let mode = (frontend.mode + tile.0) % MODES.len();
-        if image.image != art.modes[mode] {
-            image.image = art.modes[mode].clone();
+        let wanted = if tile.0 == 0 { outline.picture(&art, mode) } else { &art.modes[mode] };
+        if image.image != *wanted {
+            image.image = wanted.clone();
         }
-        for child in children {
+        for child in children.into_iter().flatten() {
             if let Ok(mut label) = text.get_mut(*child) {
                 if label.0 != MODES[mode].0 {
                     label.0 = MODES[mode].0.into();
@@ -2798,6 +2865,41 @@ mod tests {
         assert!(app.world().resource::<Match>().paused);
     }
     #[test]
+    fn the_mode_border_blends_in_gamma_space_like_vgui() {
+        // One row of border alphas over a dark pixel (16 14 10), picture twice as wide.
+        let border: Vec<u8> = [0u8, 20, 128, 255].iter().flat_map(|a| [255, 255, 255, *a]).collect();
+        let picture: Vec<u8> = (0..8).flat_map(|_| [16, 14, 10, 255]).collect();
+        let pixel = |out: &[u8], x: usize| [out[x * 4], out[x * 4 + 1], out[x * 4 + 2], out[x * 4 + 3]];
+        let white = frame_mode(&picture, [8, 1], &border, [4, 1], 255);
+        assert_eq!(pixel(&white, 0), [16, 14, 10, 255]);
+        // 8% white is a faint grey, not the 80s a linear blend gives.
+        assert_eq!(pixel(&white, 2), [35, 33, 29, 255]);
+        assert_eq!(pixel(&white, 3), pixel(&white, 2));
+        assert_eq!(pixel(&white, 4), [136, 135, 133, 255]);
+        assert_eq!(pixel(&white, 7), [255, 255, 255, 255]);
+        let black = frame_mode(&picture, [8, 1], &border, [4, 1], 0);
+        assert_eq!(pixel(&black, 2), [15, 13, 9, 255]);
+        assert_eq!(pixel(&black, 7), [0, 0, 0, 255]);
+    }
+    #[test]
+    fn the_mode_border_is_white_only_while_the_carousel_is_focused() {
+        let mut images = Assets::<Image>::default();
+        let mut handles = |n: usize| (0..n).map(|_| images.add(Image::default())).collect::<Vec<_>>();
+        let modes = handles(8);
+        let framed: Vec<[Handle<Image>; 2]> = (0..8).map(|_| { let h = handles(2); [h[0].clone(), h[1].clone()] }).collect();
+        let art = MenuArt { modes: modes.clone(), framed: framed.clone(), chapters: Default::default() };
+        let mut outline = Outline::default();
+        assert_eq!(outline.picture(&art, 0), &framed[0][1], "white when the menu opens");
+        outline.hovered(false, true);
+        assert_eq!(outline.picture(&art, 0), &framed[0][0], "black once another button is focused");
+        outline.hovered(false, false);
+        assert_eq!(outline.picture(&art, 0), &framed[0][0], "small tiles and arrows leave the focus alone");
+        outline.hovered(true, false);
+        assert_eq!(outline.picture(&art, 3), &framed[3][1]);
+        outline.moving = Outline::MOVE;
+        assert_eq!(outline.picture(&art, 3), &modes[3], "no border on the picture coming in");
+    }
+    #[test]
     fn carousel_advances_every_tile_and_keeps_the_leading_tile_selected() {
         let mut app = app();
         app.init_resource::<Time>().init_resource::<UiScale>();
@@ -2807,6 +2909,7 @@ mod tests {
             .collect::<Vec<_>>();
         app.insert_resource(MenuArt {
             modes: modes.clone(),
+            framed: Vec::new(),
             chapters: Default::default(),
         });
         app.add_systems(Update, presentation.after(update));
