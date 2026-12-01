@@ -63,10 +63,49 @@ mod imp {
         std::env::var("L4D2R_STEAM_APPID").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(480)
     }
 
+    /// The exe loads steam_api64.dll on first use (build.rs), and calling into
+    /// a missing one would end the process: load it here first. True when the
+    /// Steam functions can be called.
+    #[cfg(windows)]
+    fn load_dll() -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+            fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
+        }
+        // A damaged DLL must fail quietly, not with a system error box
+        // (SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX).
+        let mut mode = 0;
+        // SAFETY: `mode` outlives the call.
+        unsafe { SetThreadErrorMode(0x8001, &mut mode) };
+        // Beside the exe, or in the project's runtime folder for target/release.
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or(std::path::Path::new(""));
+        let loaded = ["", "runtime", "../../runtime", "../../../runtime"].iter().any(|place| {
+            let path = dir.join(place).join("steam_api64.dll");
+            let Ok(path) = std::fs::canonicalize(path) else { return false };
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a null-terminated absolute path; the flags are 0.
+            !unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) }.is_null()
+        });
+        // SAFETY: puts back the mode read above; null means "not wanted".
+        unsafe { SetThreadErrorMode(mode, std::ptr::null_mut()) };
+        loaded
+    }
+    #[cfg(not(windows))]
+    fn load_dll() -> bool {
+        true
+    }
+
     fn steam() -> Option<&'static Steam> {
         STEAM
             .get_or_init(|| {
                 if cfg!(test) || std::env::var_os("L4D2R_NO_STEAM").is_some() {
+                    return None;
+                }
+                if !load_dll() {
+                    println!("Steam: not available (steam_api64.dll not found); multiplayer uses direct connections only");
                     return None;
                 }
                 let client = match Client::init_app(app_id()) {
