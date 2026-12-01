@@ -84,6 +84,29 @@ mod tests {
         let bsp = Arc::new(bsp);
         EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1)
     }
+    #[test]
+    fn sprite_inputs_show_hide_and_recolour() {
+        let mut w = fixture(
+            r#"{"classname" "env_sprite" "targetname" "off" "spawnflags" "0" "rendercolor" "1 2 3"}
+               {"classname" "env_sprite" "spawnflags" "0"}"#,
+        );
+        assert!(!w.sprite_shown(0), "named without Start on");
+        assert!(w.sprite_shown(1), "unnamed");
+        w.input(0, "ShowSprite", "", None, None);
+        assert!(w.sprite_shown(0));
+        w.input(0, "ToggleSprite", "", None, None);
+        assert!(!w.sprite_shown(0));
+        w.input(0, "Color", "300 5 -3", None, None);
+        assert_eq!(w.ents[0].me.kv("rendercolor"), Some("255 5 0"));
+        w.input(0, "ColorBlueValue", "77", None, None);
+        assert_eq!(w.ents[0].me.kv("rendercolor"), Some("255 5 77"));
+        w.input(0, "SetScale", "2.5", None, None);
+        assert_eq!(w.ents[0].me.kv_f32("scale"), Some(2.5));
+        w.input(0, "Alpha", "60", None, None);
+        assert_eq!(w.ents[0].me.kv_f32("renderamt"), Some(60.));
+        w.input(1, "Kill", "", None, None);
+        assert!(!w.sprite_shown(1));
+    }
     const MAP: &str = r#"
     {"classname" "info_gamemode" "OnCoop" "mode_nav,UnblockNav,,0,-1" "OnCoopPostIO" "coop_template,ForceSpawn,,0,-1" "OnSurvivalPostIO" "survival_template,ForceSpawn,,0,-1"}
     {"classname" "point_template" "targetname" "survival_template" "spawnflags" "2" "Template01" "survival_*"}

@@ -664,6 +664,65 @@ impl EntityWorld {
         self.flush_io();
     }
 
+    /// An `env_sprite`'s state: spawned, not killed and not hidden
+    /// (EF_NODRAW). A named one without "Start on" spawns hidden.
+    pub fn sprite_shown(&self, ent: usize) -> bool {
+        let Some(e) = self.ents.get(ent) else { return false };
+        if !e.alive || e.templated {
+            return false;
+        }
+        match e.me.kv("sprite_hidden") {
+            Some(v) => v == "0",
+            None => e.me.targetname.is_empty() || e.me.spawnflags() & 1 != 0,
+        }
+    }
+
+    /// CSprite's inputs (server datadesc 101e06f0, toggle 101e0060) and the
+    /// base Color. Alpha is handled for every entity. Returns whether the
+    /// input was one of them.
+    fn sprite_input(&mut self, ent: usize, input: &str, param: &str) -> bool {
+        let show = match input {
+            "showsprite" => Some(true),
+            "hidesprite" => Some(false),
+            "togglesprite" => Some(!self.sprite_shown(ent)),
+            _ => None,
+        };
+        if let Some(show) = show {
+            self.set_keyvalue(ent, "sprite_hidden", if show { "0" } else { "1" });
+            return true;
+        }
+        let mut rgb = [255f32; 3];
+        for (c, v) in rgb.iter_mut().zip(self.ents[ent].me.kv("rendercolor").unwrap_or("").split_whitespace()) {
+            *c = v.parse().unwrap_or(255.);
+        }
+        match input {
+            "setscale" => {
+                if let Ok(scale) = param.trim().parse::<f32>() {
+                    self.set_keyvalue(ent, "scale", &scale.to_string());
+                }
+                return true;
+            }
+            "color" => {
+                let v: Vec<f32> = param.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let [r, g, b] = v[..] else { return true };
+                rgb = [r, g, b];
+            }
+            "colorredvalue" | "colorgreenvalue" | "colorbluevalue" => {
+                let channel = match input {
+                    "colorredvalue" => 0,
+                    "colorgreenvalue" => 1,
+                    _ => 2,
+                };
+                // Anything but a number reads as 0 (101e0510).
+                rgb[channel] = param.trim().parse().unwrap_or(0.);
+            }
+            _ => return false,
+        }
+        let [r, g, b] = rgb.map(|v| v.clamp(0., 255.) as u8);
+        self.set_keyvalue(ent, "rendercolor", &format!("{r} {g} {b}"));
+        true
+    }
+
     pub fn find(&self, name: &str) -> Vec<usize> {
         let n = name.to_ascii_lowercase();
         if let Some(prefix) = n.strip_suffix('*') {
@@ -1688,6 +1747,9 @@ impl EntityWorld {
                 me.ent.0.retain(|(k, _)| !k.eq_ignore_ascii_case("renderamt"));
                 me.ent.0.push(("renderamt".into(), value.clamp(0., 255.).to_string()));
             }
+            return;
+        }
+        if self.ents[ent].me.classname == "env_sprite" && self.sprite_input(ent, &inp, param) {
             return;
         }
         if self.fog.input(ent,&mut self.ents[ent],&inp,param,self.time) {return;}
