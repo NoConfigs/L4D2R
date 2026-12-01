@@ -1083,7 +1083,10 @@ pub(crate) fn prepare(
     );
     let active_capture = capture.is_some() && std::env::args().any(|s| s == "--capture-active");
     let mut initial = Match::new(&pistol);
-    initial.paused = !active_capture;
+    // `--game <map>` starts in play; the main menu and still captures hold.
+    let in_play = active_capture
+        || capture.is_none() && std::env::args().any(|a| a == "--game" || a == "--test-map" || a == "--loading-game");
+    initial.paused = !in_play;
     initial.infected = std::env::args().any(|a| a == "--capture-infected");
     // --capture-class <smoker|boomer|...> selects the infected role for captures.
     if let Some(role) = std::env::args()
@@ -2145,6 +2148,15 @@ fn initialize(
         }
     }
 }
+/// How `controls` comes back from the menus and the console.
+#[derive(Default)]
+pub(crate) struct ResumeState {
+    /// A menu or the console had the input last frame.
+    blocked: bool,
+    /// The left button was down on resuming (it clicked the menu): it does
+    /// not fire until it is released.
+    swallow: bool,
+}
 pub(crate) fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -2154,6 +2166,7 @@ pub(crate) fn controls(
         MessageReader<MouseWheel>,
         Local<f32>,
         Local<bool>,
+        Local<ResumeState>,
     ),
     mut windows: Query<(&Window, &mut CursorOptions)>,
     mut s: ResMut<Match>,
@@ -2180,7 +2193,7 @@ pub(crate) fn controls(
         Option<Res<crate::versus::VersusMatch>>,
     ),
 ) {
-    let (motion, mut focus, mut wheel, mut wheel_remainder, mut refocus) = mouse_state;
+    let (motion, mut focus, mut wheel, mut wheel_remainder, mut refocus, mut resume) = mouse_state;
     // Drain even while menus/focus block input, so it cannot replay on resume.
     let wheel_delta: f32 = wheel
         .read()
@@ -2243,6 +2256,8 @@ pub(crate) fn controls(
             logic.restart();
         }
         *s = Match::new(&rules.pistol);
+        // A restarted round is in play at once (a new Match is paused).
+        s.paused = false;
         // Versus: the second half of a map puts us on the infected team.
         crate::versus::on_restart(&mut s, versus_spawns.as_ref().map_or(0, |v| v.spawns));
         body.feet = campaign.spawn;
@@ -2314,11 +2329,15 @@ pub(crate) fn controls(
             cursor.grab_mode = CursorGrabMode::None;
         }
         *input = Input::default();
+        resume.blocked = true;
         return;
     }
-    if keys.just_pressed(KeyCode::Escape) && !crate::game_menu::keep_running() {
-        s.paused = true;
+    // Leaving the menu resumes at once: no click to continue.
+    if std::mem::take(&mut resume.blocked) {
+        s.paused = false;
+        resume.swallow = true;
     }
+    resume.swallow &= mouse.pressed(MouseButton::Left);
     // EDIT WORLD (Hammer / Roblox Studio camera): the cursor stays free for
     // the editor's panels and only turns the view while RMB is held.
     let edit_cursor = crate::world_editor::edit_cursor();
@@ -2378,8 +2397,8 @@ pub(crate) fn controls(
         return;
     }
     input.sample_primary(
-        mouse.pressed(MouseButton::Left) && !start,
-        mouse.just_pressed(MouseButton::Left) && !start,
+        mouse.pressed(MouseButton::Left) && !start && !resume.swallow,
+        mouse.just_pressed(MouseButton::Left) && !start && !resume.swallow,
     );
     input.shove |= mouse.just_pressed(MouseButton::Right);
     input.shove_held = mouse.pressed(MouseButton::Right);
@@ -7935,6 +7954,39 @@ mod tests {
             app.world().get::<CursorOptions>(window).unwrap().grab_mode,
             CursorGrabMode::None
         );
+    }
+    #[test]
+    fn leaving_the_menu_resumes_without_a_click_and_its_click_does_not_fire() {
+        let (mut app, _) = game_app();
+        app.insert_resource(ButtonInput::<MouseButton>::default())
+            .insert_resource(AccumulatedMouseMotion::default())
+            .add_message::<MouseWheel>()
+            .insert_resource(game_menu::Frontend {
+                page: game_menu::Page::Pause,
+                mode: 0,
+                restart: false,
+                started: true,
+            })
+            .init_resource::<crate::game_console::Console>()
+            .add_systems(Update, controls);
+        let window = app.world_mut().spawn((Window::default(), CursorOptions::default())).id();
+        app.world_mut().run_schedule(Update);
+        assert!(app.world().resource::<Match>().paused);
+        assert!(app.world().get::<CursorOptions>(window).unwrap().visible);
+        // RESUME GAME was clicked, or Escape closed the menu this frame.
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.world_mut().resource_mut::<game_menu::Frontend>().page = game_menu::Page::Game;
+        app.world_mut().run_schedule(Update);
+        app.world_mut().run_schedule(Update);
+        assert!(!app.world().resource::<Match>().paused);
+        assert!(!app.world().get::<CursorOptions>(window).unwrap().visible);
+        assert!(!app.world().resource::<Input>().fire, "the menu click must not shoot");
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        app.world_mut().run_schedule(Update);
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.world_mut().run_schedule(Update);
+        assert!(app.world().resource::<Input>().fire);
     }
     #[test]
     fn wheel_messages_select_inventory_and_do_not_replay_after_pause() {

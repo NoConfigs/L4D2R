@@ -383,7 +383,7 @@ pub(super) fn setup(
     // title, the scene dimmed to about half, then near-black from below
     // the summary down.
     commands.spawn((
-        rect(0., 0., 1280., 720.),
+        band(0., 720.),
         BackgroundGradient::from(LinearGradient {
             angle: LinearGradient::TO_BOTTOM,
             stops: [(0.85, 0.), (0.85, 5.), (0.55, 9.), (0.55, 30.), (0.88, 46.), (0.97, 70.), (0.97, 100.)]

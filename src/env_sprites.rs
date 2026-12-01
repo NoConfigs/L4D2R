@@ -26,6 +26,8 @@ struct SpriteDraw;
 
 struct Glow {
     entity: Entity,
+    /// Map entity index.
+    id: usize,
     material: Handle<StandardMaterial>,
     position: Vec3,
     color: Vec3,
@@ -35,6 +37,14 @@ struct Glow {
     visible: f32,
     /// The last sight-line result.
     target: f32,
+    /// Eye position and time of that result.
+    seen: Option<(Vec3, f32)>,
+}
+/// A sight line is still good while the eye is in place; it is repeated now
+/// and then because doors and other brushes move.
+fn stale(seen: Option<(Vec3, f32)>, eye: Vec3, now: f32) -> bool {
+    const REPEAT: f32 = 0.5;
+    seen.is_none_or(|(from, at)| from.distance_squared(eye) > 1e-4 || now - at >= REPEAT || now < at)
 }
 
 #[derive(Default)]
@@ -47,6 +57,8 @@ struct State {
 /// Sight-line checks per frame: a long brush trace costs ~0.4 ms on big
 /// maps, and c2m1's 150 glows traced every frame cost ~60 ms.
 const TRACES_PER_FRAME: usize = 12;
+/// Time for those checks; at least one is always made, so all get their turn.
+const TRACE_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 
 /// Calibrated against live retail's `r_drawsprites 0` difference on c2m2's
 /// Whispering Oaks marquee (19 Nov): every letter's bulbs glow, with small
@@ -63,12 +75,14 @@ pub fn install(app: &mut App) {
 /// light per bulb. Stands in for StandardGlowBlend's partial pixel
 /// visibility and distance fade, which are not reproduced exactly.
 const GLOW_GAIN: f32 = 0.25;
-/// The enabled sprites of a map: (origin, model, colour, scale, proxy size).
-pub(crate) fn sprites(entities: &[std::collections::BTreeMap<String, String>]) -> Vec<(Vec3, String, Vec3, f32, f32)> {
+/// The enabled sprites of a map: (origin, model, colour, scale, proxy size,
+/// entity index).
+pub(crate) fn sprites(entities: &[std::collections::BTreeMap<String, String>]) -> Vec<(Vec3, String, Vec3, f32, f32, usize)> {
     entities
         .iter()
-        .filter(|e| e.get("classname").is_some_and(|c| c == "env_sprite"))
-        .filter_map(|e| {
+        .enumerate()
+        .filter(|(_, e)| e.get("classname").is_some_and(|c| c == "env_sprite"))
+        .filter_map(|(id, e)| {
             let flags: u32 = e.get("spawnflags").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
             // CSprite::Spawn: a named sprite without "Start on" spawns off.
             let named = e.get("targetname").is_some_and(|n| !n.is_empty());
@@ -99,9 +113,15 @@ pub(crate) fn sprites(entities: &[std::collections::BTreeMap<String, String>]) -
                 Vec3::new(color.red, color.green, color.blue) * amount * hdr * GLOW_GAIN,
                 scale,
                 proxy,
+                id,
             ))
         })
         .collect()
+}
+
+/// Whether the map entity is spawned and not killed.
+fn in_game(world: &l4d2r_game_core::entities::EntityWorld, id: usize) -> bool {
+    world.ents.get(id).is_none_or(|e| e.alive && !e.templated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,11 +131,12 @@ fn update(
     source: Option<Res<crate::game_ui::HudSource>>,
     collision: Option<Res<crate::collision::Collision>>,
     camera: Query<&GlobalTransform, With<crate::viewer::GameCamera>>,
+    logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     time: Res<Time>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut transforms: Query<&mut Transform, With<SpriteDraw>>,
+    mut transforms: Query<(&mut Transform, &mut Visibility), With<SpriteDraw>>,
     mut state: Local<State>,
 ) {
     let _timing = crate::performance::scope("env_sprites::update");
@@ -132,7 +153,7 @@ fn update(
         // Texture per sprite material: (image, width in texels).
         let mut textures: HashMap<String, Option<(Handle<Image>, f32)>> = HashMap::new();
         let quad = meshes.add(Rectangle::new(1., 1.));
-        for (position, model, color, scale, proxy) in sprites(&world.entities) {
+        for (position, model, color, scale, proxy, id) in sprites(&world.entities) {
             let texture = textures
                 .entry(model.clone())
                 .or_insert_with(|| {
@@ -168,12 +189,13 @@ fn update(
                     Mesh3d(quad.clone()),
                     MeshMaterial3d(material.clone()),
                     Transform::from_translation(position).with_scale(Vec3::splat(size)),
+                    Visibility::Hidden,
                     NoFrustumCulling,
                     RenderLayers::layer(1),
                     bevy::light::NotShadowCaster,
                 ))
                 .id();
-            state.glows.push(Glow { entity, material, position, color, proxy, visible: 0., target: 0. });
+            state.glows.push(Glow { entity, id, material, position, color, proxy, visible: 0., target: 0., seen: None });
         }
         if !state.glows.is_empty() {
             println!("Map sprites: {}", state.glows.len());
@@ -187,15 +209,23 @@ fn update(
     let step = (time.delta_secs() / FADE).min(1.);
     let count = state.glows.len();
     let first = state.cursor % count;
-    state.cursor = (first + TRACES_PER_FRAME) % count;
-    for (index, glow) in state.glows.iter_mut().enumerate() {
+    let now = time.elapsed_secs();
+    let started = std::time::Instant::now();
+    let mut traced = 0;
+    for offset in 0..count {
+        let index = (first + offset) % count;
+        let glow = &mut state.glows[index];
         let to_eye = eye - glow.position;
         let distance = to_eye.length();
-        let due = (index + count - first) % count < TRACES_PER_FRAME;
         // Behind the camera: not drawn, nothing to trace.
-        if forward.dot(-to_eye) <= 0. {
-            glow.target = 0.;
-        } else if due {
+        if forward.dot(-to_eye) > 0. && stale(glow.seen, eye, now) {
+            if traced >= TRACES_PER_FRAME || traced > 0 && started.elapsed() >= TRACE_BUDGET {
+                break;
+            }
+            traced += 1;
+            state.cursor = (index + 1) % count;
+            let glow = &mut state.glows[index];
+            glow.seen = Some((eye, now));
             glow.target = match collision.as_deref() {
             // A short way out of the lamp model so its own brush does not
             // block the line.
@@ -216,8 +246,26 @@ fn update(
             _ => 1.,
             };
         }
-        glow.visible += (glow.target - glow.visible).clamp(-step, step);
-        if let Ok(mut transform) = transforms.get_mut(glow.entity) {
+    }
+    for glow in &mut state.glows {
+        let to_eye = eye - glow.position;
+        let distance = to_eye.length();
+        // Not in this game: killed, or waiting in a point_template (the
+        // Scavenge generator's lamps outside Scavenge).
+        let alive = logic.as_ref().is_none_or(|l| in_game(&l.world, glow.id));
+        if !alive {
+            glow.visible = 0.;
+        }
+        let target = if alive && forward.dot(-to_eye) > 0. { glow.target } else { 0. };
+        glow.visible += (target - glow.visible).clamp(-step, step);
+        let Ok((mut transform, mut visibility)) = transforms.get_mut(glow.entity) else { continue };
+        // A fully faded glow adds nothing: no draw, no move.
+        let shown = if glow.visible > 0. { Visibility::Inherited } else { Visibility::Hidden };
+        visibility.set_if_neq(shown);
+        if glow.visible <= 0. {
+            continue;
+        }
+        {
             let half = transform.scale.x * 0.5;
             // Face the camera, pulled toward it so nearby geometry does not
             // cut the glow (retail draws world glows without a depth test).
@@ -246,6 +294,43 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
     #[test]
+    fn a_sight_line_is_kept_while_the_eye_is_still() {
+        let eye = Vec3::new(3., 1., 2.);
+        assert!(stale(None, eye, 1.), "never traced");
+        assert!(!stale(Some((eye, 1.)), eye, 1.2));
+        assert!(stale(Some((eye, 1.)), eye, 1.5), "doors move");
+        assert!(stale(Some((eye, 1.)), eye + Vec3::X * 0.02, 1.01), "the eye moved");
+        assert!(stale(Some((eye, 9.)), eye, 1.), "the clock restarted");
+    }
+    /// Installed maps: the Scavenge generator's lamps exist in Scavenge only.
+    #[test]
+    fn scavenge_generator_lamps_show_only_in_scavenge() {
+        use crate::bsp::MapMode;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c2m1_highway.bsp");
+        if !path.exists() {
+            return;
+        }
+        for mode in [MapMode::Campaign, MapMode::Versus, MapMode::Survival, MapMode::Scavenge] {
+            let bytes = crate::bsp::load_bytes_for_mode(&path, root, mode).unwrap();
+            let bsp = std::sync::Arc::new(l4d2_formats::bsp::Bsp::parse(bytes).unwrap());
+            let entities = crate::bsp::load_file_mode(&path, root, mode).unwrap().entities;
+            let mut world = l4d2r_game_core::entities::EntityWorld::new(bsp.clone(), l4d2r_game_core::mapents::collect(&bsp), 1);
+            world.map_spawn(mode.output());
+            world.tick(1.);
+            let lamps: Vec<usize> = sprites(&entities)
+                .into_iter()
+                .map(|s| s.5)
+                .filter(|&id| entities[id].get("targetname").is_some_and(|n| n.starts_with("sprite_scvng_gen")))
+                .collect();
+            for id in &lamps {
+                assert!(world.ents[*id].me.targetname.starts_with("sprite_scvng_gen"), "indices line up");
+                assert_eq!(in_game(&world, *id), mode == MapMode::Scavenge, "{:?}", mode.output());
+            }
+            assert!(mode != MapMode::Scavenge || !lamps.is_empty());
+        }
+    }
+    #[test]
     fn sprites_follow_start_on_and_render_settings() {
         let list = sprites(&[
             entity(&[("classname", "env_sprite"), ("origin", "100 0 0"), ("model", "sprites/glow06.vmt"),
@@ -258,6 +343,7 @@ mod tests {
                 ("renderamt", "127"), ("HDRColorScale", "1")]),
         ]);
         assert_eq!(list.len(), 2);
+        assert_eq!((list[0].5, list[1].5), (0, 3), "map entity indices");
         assert!((list[0].0.x - 100. * UNIT).abs() < 1e-5);
         assert!((list[0].2.x - 0.7 * GLOW_GAIN).abs() < 1e-5, "default HDRColorScale 0.7");
         assert!((list[0].4 - 2. * UNIT).abs() < 1e-6, "default GlowProxySize 2");

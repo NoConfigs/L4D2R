@@ -1020,7 +1020,7 @@ pub fn setup(
         ));
     }
     commands.spawn((
-        Text::new("Click to play · Esc pauses"),
+        Text::new(""),
         hud_font(&native, 15.),
         Node {
             position_type: PositionType::Absolute,
@@ -1491,15 +1491,8 @@ pub fn update(
                     .map_or(String::new(), |g| g.ammo.to_string())
             }
             Label::Status => {
-                if s.dead {
+                if s.dead || s.paused {
                     String::new()
-                } else if s.paused {
-                    // Touch builds pause from the menu button, not Esc.
-                    if crate::game::ui_fit::touch_build() {
-                        String::new()
-                    } else {
-                        "Click to play · Esc pauses".into()
-                    }
                 } else if s.black_white && !s.incap {
                     "BLACK AND WHITE - heal before the next incapacitation".into()
                 } else if s.incap {

@@ -678,7 +678,13 @@ fn build(
             Part::Timer,
         ))
         .id();
-    commands.spawn((ImageNode::new(background), at(0., 0., 440., 100.), ChildOf(timer)));
+    // scaleImage 1: stretched over the panel. The default mode keeps the
+    // art's 4:1 shape, whose edges then showed inside the two frames.
+    commands.spawn((
+        ImageNode { image_mode: bevy::ui::widget::NodeImageMode::Stretch, ..ImageNode::new(background) },
+        at(0., 0., 440., 100.),
+        ChildOf(timer),
+    ));
     commands.spawn((sliced(&glow), at(2., 29., 180., 42.), ChildOf(timer)));
     commands.spawn((sliced(&glow), at(180., 29., 257., 42.), ChildOf(timer)));
     commands.spawn((Text::new("00:00.00"), text_font(28.), TextColor(white), at(25., 36., 150., 28.), Part::CurrentDigits, ChildOf(timer)));

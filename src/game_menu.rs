@@ -297,14 +297,23 @@ pub(crate) fn image(
         }
     }
 }
+/// Width of an open map select drop-down (wideatopen 160).
+const OPEN_DROP: f32 = 240.;
+/// Left edge of the map picture's frame on the map select page.
+const PREVIEW_FRAME_X: f32 = 707.5;
+/// Map select flyout width: retail's 156 lines (234) reach under the map
+/// picture's frame, so it stops just short of it.
+const DROP_FLYOUT: f32 = PREVIEW_FRAME_X - 4. - (265. + OPEN_DROP);
 /// A page-wide background band. Phone pages are scaled and moved inside
 /// the safe area (ui_fit), which left the band short of the screen edges
 /// (a bare strip beside the notch); there it runs well past both sides.
+/// On desktop it spans the window whatever its aspect ratio: layout units
+/// follow the height, so 1280 of them only reach the right edge at 16:9.
 fn band(y: f32, h: f32) -> Node {
     if crate::game::ui_fit::touch_build() {
         rect(-1280., y, 3840., h)
     } else {
-        rect(0., y, 1280., h)
+        Node { width: percent(100.), ..rect(0., y, 1280., h) }
     }
 }
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Node {
@@ -994,7 +1003,7 @@ pub fn setup(
         ));
     }
     commands.spawn((
-        rect(0., 282., 1280., 72.),
+        band(282., 72.),
         BackgroundColor(Color::srgba(0., 0., 0., 0.3)),
         ChildOf(home),
     ));
@@ -2556,7 +2565,7 @@ fn campaign_setup(
     let frame = image(assets, images, "materials/vgui/campaignframe.vtf");
     commands.spawn((
         ImageNode::new(frame),
-        rect(707.5, 169.5, 369., 184.5),
+        rect(PREVIEW_FRAME_X, 169.5, 369., 184.5),
         ChildOf(panel),
     ));
     // The drop-downs (gamesettings_coopcreate.res, PC): CAMPAIGN y 115,
@@ -2572,12 +2581,12 @@ fn campaign_setup(
         let button = hybrid_button(commands, panel, "", font, rect(265., 1.5 * y, 420., 22.5), ButtonAction::Select(field), Hybrid::Main);
         commands.entity(button).insert(CampaignDrop(field));
         commands.entity(button).insert(CampaignLabel(field));
-        // Flyout panels are 156 wide and five lines taller than their
-        // entries (DropDownMission / DropDownDifficulty / DropDownChapter).
+        // Flyout panels are five lines taller than their entries
+        // (DropDownMission / DropDownDifficulty / DropDownChapter).
         let flyout = flyout_panel(
             commands,
             panel,
-            Node { display: Display::None, ..rect(505., 1.5 * y, 234., 30. * rows as f32 + 7.5) },
+            Node { display: Display::None, ..rect(265. + OPEN_DROP, 1.5 * y, DROP_FLYOUT, 30. * rows as f32 + 7.5) },
             22.5,
         );
         commands.entity(flyout).insert((Flyout(field), GlobalZIndex(120)));
@@ -2683,7 +2692,7 @@ pub fn campaign_presentation(
         };
         set(children, &value);
         // wideatopen 160 while its flyout shows, 280 otherwise.
-        let width = vh(if sel.open == Some(label.0) { 240. } else { 420. } / 7.2);
+        let width = vh((if sel.open == Some(label.0) { OPEN_DROP } else { 420. }) / 7.2);
         if node.width != width {
             node.width = width;
         }

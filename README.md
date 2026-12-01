@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Left 4 Dead 2, rebuilt from scratch in Rust, for PC and iPhone.</b><br>
-  <sub>Early testing · about 70% of the way to matching the original game</sub>
+  <sub>Early testing · about 71% of the way to matching the original game</sub>
 </p>
 
 ---
@@ -34,11 +34,11 @@ Because the engine is new, the game also runs where Left 4 Dead 2 never did. The
 | Survivors (movement, weapons, items, bots) | 75% | `███████░░░` |
 | Menus and HUD | 69% | `██████░░░░` |
 | Rendering (lighting, particles, gore, glows) | 61% | `██████░░░░` |
-| Game modes (campaign, survival, versus, scavenge) | 56% | `█████░░░░░` |
+| Game modes (campaign, survival, versus, scavenge) | 69% | `███████░░░` |
 | Infected (commons, specials, Tank, Witch) | 55% | `█████░░░░░` |
 | Physics (props, ragdolls) | 50% | `█████░░░░░` |
 | Multiplayer | 50% | `█████░░░░░` |
-| **Overall** | **≈70%** | `███████░░░` |
+| **Overall** | **≈71%** | `███████░░░` |
 
 Each system counts as matched (100%), working but approximate (50%) or missing (0%). The percentage measures closeness to the original, not playability. Most of the game is already playable from start to finish.
 
@@ -55,6 +55,8 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 - Music: Tank, Witch, horde drums, grabs, downed, death, safe room and finale music.
 - Character dialogue from the original response rules.
 - Survival mode with timer and medals.
+- Realism, and Versus and Survival Versus against bots: you play a half as the survivors, then a half as the infected.
+- Scavenge halves as the survivors: generator, gas cans, clock and overtime.
 - Rescue closets: a survivor bot dead for a minute comes back in a nearby closet, waiting for a teammate to open the door.
 - Weapon spread, recoil and bullet penetration from the weapon scripts, the Witch's headshot stumble, and map colour correction.
 - Main menu, options, lobby, chat, scoreboard and HUD.
@@ -63,7 +65,7 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 
 ### Still to do
 
-- Versus and Scavenge modes, and infected players over the network.
+- Versus and Scavenge between players: teams and infected players over the network, and the Scavenge team swap and scoreboard.
 - Smarter special-infected AI (they use the original numbers but simpler decisions).
 - Original physics engine behaviour for props and ragdolls (currently a close reconstruction).
 - The flashlight's projected texture and full model lighting.
