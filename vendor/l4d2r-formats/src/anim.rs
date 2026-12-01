@@ -1565,6 +1565,53 @@ impl Skeleton {
         }
         if total > 0. { rate / total } else { 0. }
     }
+    /// Studio_CPS of `seq` at these pose parameters relative to the cycle
+    /// rate of `sequence_anim(seq)`, whose duration converts the playback
+    /// clock (seconds) into a cycle. Scaling the clock's advance by this
+    /// plays the blend at the engine's blended cycle rate while the clock
+    /// keeps its units. 1 when every blend shares the same rate.
+    pub fn sequence_rate_scale_params(&self, seq: usize, values: &[(&str, f32)]) -> f32 {
+        let Some(anim) = self.sequence_anim(seq).and_then(|a| self.anims.get(a)) else {
+            return 1.;
+        };
+        if anim.num_frames <= 1 || anim.fps <= 0. {
+            return 1.;
+        }
+        let own = anim.fps / (anim.num_frames - 1) as f32;
+        self.studio_cps(seq, values).map_or(1., |cps| cps / own)
+    }
+    /// Studio_CPS: sum over the (bilinear) blend cells of weight x fps /
+    /// (frames - 1). Unlike `sequence_cycle_rate_params` the sum is not
+    /// renormalized: single-frame cells (a 9-way grid's static centre)
+    /// contribute nothing, so a slow 9-way walk also cycles slower and the
+    /// feet keep their planted pace. None for a sequence without blends.
+    fn studio_cps(&self, seq: usize, values: &[(&str, f32)]) -> Option<f32> {
+        let s = self.sequences.get(seq)?;
+        let params = self.blend_axes(seq, values);
+        let (g0, g1) = (s.group_size[0].max(1) as usize, s.group_size[1].max(1) as usize);
+        let axis = |p: f32, g: usize| -> (usize, usize, f32) {
+            let x = p.clamp(0.0, 1.0) * (g - 1) as f32;
+            let i = (x.floor() as usize).min(g - 1);
+            (i, (i + 1).min(g - 1), x - i as f32)
+        };
+        let (c0, c1, fu) = axis(params[0], g0);
+        let (r0, r1, fv) = axis(params[1], g1);
+        let (mut cps, mut found) = (0., false);
+        for (c, r, w) in [
+            (c0, r0, (1.0 - fu) * (1.0 - fv)),
+            (c1, r0, fu * (1.0 - fv)),
+            (c0, r1, (1.0 - fu) * fv),
+            (c1, r1, fu * fv),
+        ] {
+            let Some(anim) = s.blend_anims.get(c + r * g0).copied()
+                .filter(|&a| a != usize::MAX).and_then(|a| self.anims.get(a)) else { continue };
+            found = true;
+            if w > 0. && anim.num_frames > 1 && anim.fps > 0. {
+                cps += w * anim.fps / (anim.num_frames - 1) as f32;
+            }
+        }
+        (found && cps.is_finite()).then_some(cps)
+    }
     /// `pose_view_sequence` with the viewmodel's pose parameters. L4D2 keeps
     /// the idle as the base sequence under paired action layers; the idle
     /// blends a_idle_1 / a_run by `move_x` at its own `idle_cycle`, and its
@@ -1715,6 +1762,21 @@ impl Skeleton {
         layers: &[(usize, f32, bool, f32)],
         values: &[(&str, f32)],
     ) -> Vec<Mat4> {
+        self.pose_transition_layers_params(base, base_time, looping, &[], layers, values)
+    }
+    /// C_BaseAnimating::StandardBlendingRules order: the main sequence, then
+    /// the outgoing sequences of MaintainSequenceTransitions (each still
+    /// playing at its own cycle, accumulated with its fade-out weight), then
+    /// the overlay layers (gesture slots) on top of the blended result.
+    pub fn pose_transition_layers_params(
+        &self,
+        base: usize,
+        base_time: f32,
+        looping: bool,
+        fading: &[(usize, f32, bool, f32)],
+        layers: &[(usize, f32, bool, f32)],
+        values: &[(&str, f32)],
+    ) -> Vec<Mat4> {
         let base_pose = self.pose_sequence_params(base, base_time, looping, values);
         let mut locals = Vec::with_capacity(self.bones.len());
         for (i, b) in self.bones.iter().enumerate() {
@@ -1726,7 +1788,7 @@ impl Skeleton {
             let (_, rotation, position) = local.to_scale_rotation_translation();
             locals.push((position, rotation));
         }
-        for &(sequence, time, looping, weight) in layers {
+        for &(sequence, time, looping, weight) in fading.iter().chain(layers) {
             self.accumulate_sequence(
                 &mut locals,
                 sequence,

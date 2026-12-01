@@ -150,9 +150,17 @@ struct Playback {
     last_pose: Vec<XMat>,
     gore_history: std::collections::VecDeque<GoreMotion>,
     gore_clock: f32,
+    /// Viewmodels only: the frozen pose the next sequence fades in from.
     transition_pose: Vec<XMat>,
     transition_time: f32,
     transition_duration: f32,
+    /// World models: outgoing sequences still fading out (client
+    /// CSequenceTransitioner queue, newest last).
+    fading: Vec<Fading>,
+    /// The main sequence's playback rate and looping on the last frame, kept
+    /// for the outgoing entry when the sequence changes.
+    rate: f32,
+    looping: bool,
     motion_velocity: Vec3,
     locomotion_sequence: usize,
     locomotion_clock: f32,
@@ -202,6 +210,37 @@ struct Playback {
     /// derived from (ZombieBotLocomotion lean).
     lean_yaw: f32,
     lean_velocity: Vec3,
+}
+/// An outgoing main sequence (client CSequenceTransitioner). It keeps
+/// playing at the rate it had and is layered over the new sequence with
+/// C_AnimationLayer::GetFadeout's weight until its fade time passes.
+#[derive(Clone, Copy, Debug)]
+struct Fading {
+    sequence: usize,
+    clock: f32,
+    rate: f32,
+    looping: bool,
+    age: f32,
+    fade: f32,
+}
+impl Fading {
+    /// GetFadeout: 1 - age / fade, eased with 3s^2 - 2s^3.
+    fn weight(&self) -> f32 {
+        if self.fade <= 0. {
+            return 0.;
+        }
+        let s = (1. - self.age / self.fade).clamp(0., 1.);
+        3. * s * s - 2. * s * s * s
+    }
+}
+/// At most this many outgoing sequences are kept (oldest dropped first).
+const MAX_FADING: usize = 4;
+/// CSequenceTransitioner::CheckForSequenceChange fade time: the shorter of
+/// the old sequence's fade-out and the new one's fade-in; a SNAP sequence
+/// cuts (None).
+fn transition_fade(sk: &Skeleton, old: usize, new: usize) -> Option<f32> {
+    let (old, new) = (sk.sequences().get(old)?, sk.sequences().get(new)?);
+    (!new.snap()).then(|| old.fade_out.min(new.fade_in).max(0.))
 }
 /// Survivor gesture slots (server CTerrorPlayerAnimState::DoAnimationEvent
 /// 1033cb40): firing, reloads, shoves and item use share slot 0; grenade
@@ -1122,6 +1161,7 @@ impl AnimationLibrary {
         p.activity = path.into();
         p.gore_history.clear();
         p.transition_pose.clear();
+        p.fading.clear();
     }
     pub(crate) fn corpse_center(&self, root: Entity, playback: &PlaybackState) -> Option<Vec3> {
         Some(playback.0.get(&root)?.ragdoll.as_ref()?.center())
@@ -4719,6 +4759,7 @@ pub fn update(
             "ACT_IDLE",
         ];
         let old_sequence = p.sequence;
+        let old_clock = p.clock;
         // Set by the branches that layer gesture slots (living survivors, AI
         // specials).
         let mut layer_gestures = false;
@@ -5360,13 +5401,38 @@ pub fn update(
         if sequence != p.sequence {
             p.clock = 0.;
         }
-        if sequence != old_sequence || p.clock == 0. && p.initialized {
-            p.transition_pose = p.last_pose.clone();
-            p.transition_time = 0.;
-            p.transition_duration = sk.sequences()[sequence]
-                .fade_in
-                .max(sk.sequences()[old_sequence].fade_out)
-                .max(0.);
+        if weapon.is_some() {
+            if sequence != old_sequence || p.clock == 0. && p.initialized {
+                p.transition_pose = p.last_pose.clone();
+                p.transition_time = 0.;
+                p.transition_duration = sk.sequences()[sequence]
+                    .fade_in
+                    .max(sk.sequences()[old_sequence].fade_out)
+                    .max(0.);
+            }
+        } else if p.initialized
+            && old_sequence < sk.sequences().len()
+            && (sequence != old_sequence || p.clock == 0. && old_clock != 0.)
+        {
+            // A new (or restarted) main sequence: the old one keeps playing
+            // and fades out over it rather than blending from a frozen pose.
+            match transition_fade(sk, old_sequence, sequence) {
+                None => p.fading.clear(),
+                Some(fade) if fade > 0. => {
+                    if p.fading.len() >= MAX_FADING {
+                        p.fading.remove(0);
+                    }
+                    p.fading.push(Fading {
+                        sequence: old_sequence,
+                        clock: old_clock,
+                        rate: p.rate,
+                        looping: p.looping,
+                        age: 0.,
+                        fade,
+                    });
+                }
+                Some(_) => {}
+            }
         }
         p.sequence = sequence;
         let before = p.clock;
@@ -5395,7 +5461,15 @@ pub fn update(
         } else {
             1.
         };
-        p.clock += dt * playback_rate;
+        // The cycle advances at Studio_CPS of the current blend (looping
+        // blends only; one-shot clips keep their authored length).
+        let cycle_scale = if weapon.is_none() && sk.sequences()[sequence].looping() {
+            sk.sequence_rate_scale_params(sequence, &parameters)
+        } else {
+            1.
+        };
+        p.clock += dt * playback_rate * cycle_scale;
+        p.rate = playback_rate * cycle_scale;
         // `L4D2R_COMMON_LOG=1`: the retail parity probe's line
         // (l4d2r_common_anim_1112.nut) for every common, ten times a second.
         let dying_common = enemy.is_some_and(|e| e.health <= 0.) && path.contains("/common_");
@@ -5449,6 +5523,7 @@ pub fn update(
         if let Some((_, time)) = sample {
             p.clock = *time;
             p.transition_pose.clear();
+            p.fading.clear();
         }
         if enemy.is_some() {
             p.locomotion_clock += dt * playback_rate;
@@ -5545,6 +5620,20 @@ pub fn update(
                 )
             || weapon.is_some() && state.slot == 4 && state.action > 0.;
         let looping = !dead && (sk.sequences()[sequence].looping() || continuous);
+        p.looping = looping;
+        // Outgoing sequences advance on their own clocks and drop out once
+        // faded (CSequenceTransitioner::UpdateCurrent).
+        for f in p.fading.iter_mut() {
+            f.age += dt;
+            f.clock += dt * f.rate;
+        }
+        p.fading.retain(|f| f.sequence < sk.sequences().len() && f.weight() > 0.);
+        let fading: Vec<(usize, f32, bool, f32)> = p
+            .fading
+            .iter()
+            .map(|f| (f.sequence, f.clock, f.looping, f.weight()))
+            .collect();
+        let mut faded = fading.is_empty();
         let gestures: Vec<(usize, f32, bool, f32)> = if layer_gestures {
             p.gestures
                 .iter_mut()
@@ -5555,8 +5644,14 @@ pub fn update(
             p.gestures = Default::default();
             vec![]
         };
-        let mut pose = if !gestures.is_empty() {
-            sk.pose_weighted_layers_params(sequence, p.clock, looping, &gestures, &parameters)
+        let mut pose = if !gestures.is_empty() || !fading.is_empty() && weapon.is_none()
+            && p.activity != "hunter_victim_idle"
+            && !(enemy.is_some_and(|e| e.health > 0. && e.reaction == 2)
+                && (sk.sequences()[sequence].is_delta()
+                    || sk.sequences()[sequence].weight_list.iter().any(|w| *w < 0.99)))
+        {
+            faded = true;
+            sk.pose_transition_layers_params(sequence, p.clock, looping, &fading, &gestures, &parameters)
         } else if weapon.is_some() {
             let activity = &sk.sequences()[sequence].activity_name;
             if activity.starts_with("ACT_TERROR_HEAL") || activity == "ACT_TERROR_USE_DEFIBRILLATOR" {
@@ -5615,6 +5710,16 @@ pub fn update(
         } else {
             sk.pose_sequence_params(sequence, p.clock, looping, &parameters)
         };
+        // Branches that compose their own base (an infected flinch over its
+        // locomotion, the pounced survivor) take the outgoing sequences over
+        // the finished pose.
+        if !faded {
+            for &(seq, time, seq_looping, weight) in &fading {
+                let mut old = sk.pose_sequence_params(seq, time, seq_looping, &parameters);
+                blend_local_pose(sk, &pose, &mut old, weight);
+                pose = old;
+            }
+        }
         // Retail renders a survivor at its feet yaw; the actor root faces the
         // aim (eye) yaw, so turn the model-space pose (Source z up) by the
         // difference before transitions and IK.
@@ -6021,5 +6126,23 @@ mod viewmodel_motion_tests {
         let fire_still = sk.pose_view_sequence_params(fire, 0.05, false, 0.25, &still);
         let fire_run = sk.pose_view_sequence_params(fire, 0.05, false, 0.25, &run);
         assert!(moved(&fire_still, &fire_run) > 0.05);
+    }
+}
+#[cfg(test)]
+mod transition_tests {
+    use super::Fading;
+    fn fading(age: f32, fade: f32) -> Fading {
+        Fading { sequence: 0, clock: 0., rate: 1., looping: true, age, fade }
+    }
+    #[test]
+    fn outgoing_sequence_fades_with_the_engine_spline() {
+        assert_eq!(fading(0., 0.2).weight(), 1.);
+        assert!((fading(0.1, 0.2).weight() - 0.5).abs() < 1e-6);
+        // 3s^2 - 2s^3 at s = 0.75.
+        assert!((fading(0.05, 0.2).weight() - 0.84375).abs() < 1e-5);
+        assert_eq!(fading(0.2, 0.2).weight(), 0.);
+        assert_eq!(fading(0.3, 0.2).weight(), 0.);
+        // A zero fade time cuts.
+        assert_eq!(fading(0., 0.).weight(), 0.);
     }
 }
