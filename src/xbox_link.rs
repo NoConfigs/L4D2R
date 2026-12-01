@@ -18,7 +18,7 @@
 
 use bevy::prelude::*;
 use l4d2r_xbox_link::client::{Command, Config, Phase, XboxClient};
-use l4d2r_xbox_link::state::{survivor_name, weapon_name, weapon_slot, GameState, TEAM_SURVIVORS};
+use l4d2r_xbox_link::state::{survivor_name, weapon_name, weapon_slot, slowdown, GameState, PinHold, SpeedLimit, TEAM_SURVIVORS};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -250,6 +250,18 @@ fn voice_io(mut tried: Local<bool>) {
 /// True while in a game hosted by a real Xbox (it decides all damage).
 pub(crate) fn joined_xbox() -> bool {
     CLIENT.lock().unwrap().as_ref().is_some_and(|c| c.shared().phase == Phase::InGame)
+}
+
+/// When it was read, the run speed and the hit slowdown of our survivor on
+/// the Xbox (send_input writes it).
+static SPEED: Mutex<Option<(Instant, Option<f32>, f32)>> = Mutex::new(None);
+
+/// How fast an Xbox host lets our survivor move: its run speed (None: go by
+/// our own rules) and its hit slowdown (1: none). None outside its games.
+pub(crate) fn speed_limit() -> Option<(Option<f32>, f32)> {
+    let (at, run, slowdown) = (*SPEED.lock().unwrap())?;
+    // Stale once the link is gone, so it cannot slow us afterwards.
+    (at.elapsed().as_secs_f32() < 0.5).then_some((run, slowdown))
 }
 
 /// True while joined to, or hosting, a System Link game.
@@ -843,6 +855,14 @@ pub struct Bridge {
     /// When we made it: a pick the host has not confirmed after a few seconds
     /// was refused, so the lobby goes back to what the host has.
     our_pick_at: Option<Instant>,
+    /// What holds our own survivor on the Xbox (sent to our game as "pin").
+    our_pin: Option<&'static str>,
+    /// Keeps survivors pinned between a Charger's carry and its pummel.
+    pins: PinHold,
+    /// The Xbox round times last seen and the start/end already sent ("surv").
+    round_seen: (f32, f32),
+    round_start_sent: f32,
+    round_end_sent: bool,
 }
 
 /// Our survivor in the Xbox lobby as the host has it ("" if none yet).
@@ -914,6 +934,7 @@ struct Horde {
     next_id: u32,
     serial: u64,
     last: Option<Instant>,
+    unnamed_logged: bool,
 }
 
 struct Tracked {
@@ -926,7 +947,7 @@ struct Tracked {
 
 impl Horde {
     /// One snapshot from the Xbox state (None when it is not time yet).
-    fn snapshot(&mut self, gs: &GameState) -> Option<Value> {
+    fn snapshot(&mut self, gs: &GameState, ours: Option<u32>) -> Option<Value> {
         use crate::net_infected::{Death, Infected, Kind, Spawn};
         if self.last.is_some_and(|t| t.elapsed().as_secs_f64() < 1.0 / 15.0) {
             return None;
@@ -937,14 +958,31 @@ impl Horde {
         // Commons, Witches and living special infected (team 3 players).
         let mut actors: Vec<(u32, String, Kind, [f32; 3], f32, f32, bool, i64)> = Vec::new();
         for i in &gs.infected {
-            let Some(model) = i.model.clone() else { continue };
             let kind = if i.class == "Witch" { Kind::Witch } else { Kind::Common };
+            // A model index the string tables could not name (a precache made
+            // after we joined): draw a generic one rather than skip the infected.
+            let model = i.model.clone().unwrap_or_else(|| {
+                if !self.unnamed_logged {
+                    self.unnamed_logged = true;
+                    log(&format!("infected #{} has no model name; drawing a generic one", i.entity));
+                }
+                if kind == Kind::Witch { "models/infected/witch.mdl" } else { "models/infected/common_male_tshirt_cargos.mdl" }.to_string()
+            });
             let health = if kind == Kind::Witch { 1000.0 } else { 50.0 };
             actors.push((i.entity, model, kind, i.origin, i.yaw, health, i.burning, i.sequence));
         }
         for p in gs.players.iter().filter(|p| p.team == 3 && p.alive && !p.ghost) {
             let Some(model) = p.model.clone() else { continue };
-            actors.push((p.entity, model, Kind::Special, p.origin, p.yaw, p.health.max(1) as f32, false, p.sequence));
+            // A riding Jockey's origin is relative to its victim. While we do
+            // not have the victim, leave it where it was last drawn.
+            let at = match gs.position_of(p, ours) {
+                Some(at) => at,
+                None => match self.tracked.get(&p.entity).filter(|t| t.model == model) {
+                    Some(t) => [t.state.position.x / 0.0254, -t.state.position.z / 0.0254, t.state.position.y / 0.0254],
+                    None => continue,
+                },
+            };
+            actors.push((p.entity, model, Kind::Special, at, p.yaw, p.health.max(1) as f32, false, p.sequence));
         }
         let mut spawns = Vec::new();
         let mut out = Vec::new();
@@ -998,7 +1036,7 @@ impl Horde {
 
 impl Bridge {
     pub fn new() -> Bridge {
-        Bridge { welcomed: false, started: false, left: false, sent_members: Value::Null, sent_settings: Value::Null, last_serial: 0, last_sample: Instant::now(), outbox: VecDeque::new(), horde: Horde::default(), map: None, map_seen: None, survivor_announced: false, our_pick: None, our_pick_at: None }
+        Bridge { welcomed: false, started: false, left: false, sent_members: Value::Null, sent_settings: Value::Null, last_serial: 0, last_sample: Instant::now(), outbox: VecDeque::new(), horde: Horde::default(), map: None, map_seen: None, survivor_announced: false, our_pick: None, our_pick_at: None, our_pin: None, pins: PinHold::default(), round_seen: (0.0, 0.0), round_start_sent: 0.0, round_end_sent: false }
     }
 
     fn push(&mut self, v: Value) {
@@ -1157,7 +1195,18 @@ impl Bridge {
             if let Some(name) = ours.clone().filter(|n| n != "?") {
                 *OUR_SURVIVOR.lock().unwrap() = Some(name);
             }
-            let ready = ours.as_deref().is_some_and(|n| n != "?") || waited;
+            // The host streams the sign-on at ~4.3 KB/s (it chokes 6 of 7 packets
+            // to a connecting client, a native 360 takes as long), so the world
+            // arrives 25-40 s after svc_ServerInfo names the map. The server
+            // loads us as the lobby avatar we connect with, so start loading the
+            // map now as that survivor instead of after the transfer.
+            let lobby_pick = g.members.iter().find(|m| m.xuid == our_xuid).map(|m| avatar_survivor(&m.avatar)).filter(|n| !n.is_empty());
+            if ours.is_none() {
+                if let Some(name) = lobby_pick {
+                    *OUR_SURVIVOR.lock().unwrap() = Some(name.to_string());
+                }
+            }
+            let ready = ours.as_deref().is_some_and(|n| n != "?") || lobby_pick.is_some() || waited;
             if let (Some(map), Phase::SigningOn | Phase::InGame, true) = (g.map.clone(), g.phase, ready) {
                 if let Some((campaign, chapter)) = chapter_of(&map, survival) {
                     self.started = true;
@@ -1205,10 +1254,56 @@ impl Bridge {
                     .collect();
                 drop(g);
                 drop(guard);
-                for msg in samples(&gs, ours, our_xuid, &humans, &shots) {
+                for msg in samples(&gs, ours, our_xuid, &humans, &shots, &mut self.pins) {
                     self.push(msg);
                 }
-                if let Some(m) = self.horde.snapshot(&gs) {
+                // Survival clock: the 360's game rules round times. Our game
+                // runs the timer as a net-play guest does from a host's "surv".
+                let (start, end) = (gs.round_start, gs.round_end);
+                if (start, end) != self.round_seen {
+                    self.round_seen = (start, end);
+                    log(&format!("round times: start {start:.1} end {end:.1} (server time {:.1})", gs.server_time));
+                }
+                if start > 0.0 && end <= start && start != self.round_start_sent && gs.server_time >= start {
+                    self.round_start_sent = start;
+                    self.round_end_sent = false;
+                    let ago = (gs.server_time - start).max(0.0);
+                    log(&format!("survival round running ({ago:.0} s in)"));
+                    self.push(json!({"t": "g", "from": 0, "m": {"k": "surv", "s": ago}}));
+                }
+                if start > 0.0 && end > start && !self.round_end_sent {
+                    self.round_end_sent = true;
+                    if self.round_start_sent != start {
+                        // Joined after the start: the clock needs a start first.
+                        self.round_start_sent = start;
+                        self.push(json!({"t": "g", "from": 0, "m": {"k": "surv", "s": (gs.server_time - start).max(0.0)}}));
+                    }
+                    log(&format!("survival round over at {:.1} s", end - start));
+                    self.push(json!({"t": "g", "from": 0, "m": {"k": "surv", "e": end - start}}));
+                }
+                // Our own survivor pinned on the Xbox: our game shows the pin
+                // (locked movement, pinned view) and puts us where the 360 has us,
+                // as a net-play host does for a guest's survivor.
+                let me = gs.players.iter().find(|p| Some(p.entity) == ours || (p.xuid != 0 && p.xuid == our_xuid));
+                if let Some(me) = me.filter(|p| p.team == TEAM_SURVIVORS) {
+                    let name = survivor_name(me.character);
+                    // Our own health: the Xbox decides it, and no "p" sample
+                    // carries it (those are the other survivors').
+                    self.push(json!({"t": "g", "from": 0, "m": vitals(me, name)}));
+                    let pin = self.pins.resolve(&gs, me);
+                    if pin.is_some() {
+                        let at = crate::binary::source_position(me.precise_origin.unwrap_or(me.origin));
+                        self.push(json!({"t": "g", "from": 0, "m": {"k": "pin", "s": name, "by": pin,
+                            "f": pin == Some("smoker"), "p": at}}));
+                    } else if self.our_pin.is_some() {
+                        self.push(json!({"t": "g", "from": 0, "m": {"k": "pin", "s": name, "by": null}}));
+                    }
+                    if pin != self.our_pin {
+                        log(&format!("our survivor {}", pin.map_or("released".to_string(), |k| format!("pinned by a {k}"))));
+                    }
+                    self.our_pin = pin;
+                }
+                if let Some(m) = self.horde.snapshot(&gs, ours) {
                     self.push(json!({"t": "g", "from": 0, "m": m}));
                 }
             }
@@ -1229,6 +1324,23 @@ fn source_aim(pitch: f32, yaw: f32) -> Vec3 {
     Vec3::from_array(crate::binary::source_normal(f))
 }
 
+/// Our own survivor's state on the Xbox ("vit", net_infected::own_player).
+/// While down or hanging the 360 counts the bleed-out / hang health in
+/// m_iHealth; the game keeps it apart from the standing health.
+fn vitals(me: &l4d2r_xbox_link::state::Player, name: &str) -> Value {
+    let down = me.incapacitated || me.hanging;
+    json!({
+        "k": "vit",
+        "s": name,
+        "h": if down { 0 } else { me.health },
+        "t": if down { 0.0 } else { me.temp_health },
+        "ih": down.then_some(me.health),
+        "d": !me.alive,
+        "lg": me.hanging,
+        "p": crate::binary::source_position(me.precise_origin.unwrap_or(me.origin)),
+    })
+}
+
 /// Rewrite "p" samples for every Xbox survivor except ours.
 /// A lobby member and its session id.
 struct Human {
@@ -1238,7 +1350,7 @@ struct Human {
 }
 
 fn samples(gs: &GameState, ours: Option<u32>, our_xuid: u64, humans: &[Human],
-           shots: &std::collections::HashMap<i32, u64>) -> Vec<Value> {
+           shots: &std::collections::HashMap<i32, u64>, pins: &mut PinHold) -> Vec<Value> {
     let mut out = Vec::new();
     for p in gs.players.iter().filter(|p| p.team == TEAM_SURVIVORS) {
         if Some(p.entity) == ours || (p.xuid != 0 && p.xuid == our_xuid) {
@@ -1253,14 +1365,19 @@ fn samples(gs: &GameState, ours: Option<u32>, our_xuid: u64, humans: &[Human],
         let pistol = names.iter().find(|n| weapon_slot(n) == 1).cloned().unwrap_or_else(|| "weapon_pistol".into());
         let active = p.active_weapon.as_deref().map(weapon_name);
         let slot = active.as_deref().map(|n| weapon_slot(n) + 1).unwrap_or(2);
-        let pinned = p.pinned_by.and_then(|e| gs.players.iter().find(|q| q.entity == e)).map(|q| q.class.clone());
+        let pinned = pins.resolve(gs, p);
+        // Carried by something we have not received: no position to show yet.
+        let Some(at) = gs.position_of(p, ours) else { continue };
+        let down = p.incapacitated || p.hanging;
         let mut m = json!({
             "k": "p",
             "s": survivor,
-            "p": crate::binary::source_position(p.origin),
+            "p": crate::binary::source_position(at),
             "a": source_aim(p.pitch, p.yaw).to_array(),
-            "h": p.health,
-            "t": p.temp_health,
+            // Down: m_iHealth is the bleed-out health ("ih"), not the standing one.
+            "h": if down { 0 } else { p.health },
+            "t": if down { 0.0 } else { p.temp_health },
+            "ih": down.then_some(p.health),
             "i": p.incapacitated,
             "d": !p.alive,
             "w": slot,
@@ -1373,6 +1490,7 @@ fn send_input(
     state: Option<Res<crate::game_state::Match>>,
     mut last_slot: Local<u8>,
     mut history: Local<VecDeque<(f64, Vec3)>>,
+    mut limit: Local<SpeedLimit>,
 ) {
     let guard = CLIENT.lock().unwrap();
     let Some(client) = guard.as_ref() else { return };
@@ -1389,6 +1507,10 @@ fn send_input(
         return;
     }
     let Some(body) = body.as_deref_mut() else { return };
+    let slow_input = body.crouched || keys.pressed(KeyCode::ControlLeft);
+    *SPEED.lock().unwrap() = me.as_ref().filter(|(p, _)| p.alive && p.team == TEAM_SURVIVORS).map(|(p, _)| {
+        (Instant::now(), limit.run_speed(time.elapsed_secs_f64(), p.max_speed, slow_input), slowdown(p.velocity_modifier))
+    });
     let (pitch, yaw) = source_angles(body.yaw, body.pitch);
     // In a menu (pause, scoreboard...): stand still on the Xbox. The client
     // repeats our last command, so a held key would otherwise keep going.
@@ -1493,7 +1615,18 @@ fn send_input(
             .unwrap_or((body.feet, flat(body.feet - server).length()));
         let vertical = (past.y - server.y).abs();
         let moving = forward != 0.0 || side != 0.0;
-        if error > 2.0 || vertical > 2.0 {
+        if error > 0.15 && error <= 4.0 && vertical <= 2.0 {
+            // Drift (speed or collision differences): pull towards the server a
+            // little each frame instead of letting it grow to a visible snap.
+            // History moves with us so the next comparison does not count the
+            // same error again.
+            let k = (time.delta_secs() * if moving { 3.0 } else { 5.0 }).min(1.0);
+            let d = flat(server - past) * k;
+            body.feet += d;
+            for h in history.iter_mut() {
+                h.1 += d;
+            }
+        } else if error > 4.0 || vertical > 2.0 {
             // Real disagreement (blocked, teleported, pushed): shift by the
             // difference so movement since then is kept; height only when far off.
             let mut shift = flat(server - past);
@@ -1503,18 +1636,16 @@ fn send_input(
             }
             body.feet += shift;
             history.clear();
-        } else if error > 0.05 && !moving {
-            // Standing still: ease sideways onto the server position.
-            let k = (time.delta_secs() * 4.0).min(1.0);
-            let target = Vec3::new(server.x, body.feet.y, server.z);
-            body.feet = body.feet.lerp(target, k);
         }
+        // Under 15 cm: leave it (the 360's origin is quantised and a constant
+        // tug fought local collision every frame, a visible jitter).
         let now = time.elapsed_secs_f64();
         if now - *last_log > if walk_test { 1.0 } else { 5.0 } {
             *last_log = now;
             log(&format!("server origin ({:.0}, {:.0}, {:.0})", origin[0], origin[1], origin[2]));
 
-            log(&format!("input: view ({pitch:.0}, {yaw:.0}) move ({forward:.0}, {side:.0}) buttons {buttons:#x}; position error {error:.2} m"));
+            let speed = me.as_ref().map(|(p, _)| (p.max_speed, p.velocity_modifier));
+            log(&format!("input: view ({pitch:.0}, {yaw:.0}) move ({forward:.0}, {side:.0}) buttons {buttons:#x}; position error {error:.2} m; Xbox speed {speed:?}"));
         }
     }
 }

@@ -2553,15 +2553,29 @@ pub(crate) fn move_player(
     if s.infected {
         speed = s.special_class.speed() * UNIT * if duck || body.crouched { 0.25 } else { 1. };
     }
-    if s.adrenaline_time > 0. && !body.crouched && !duck {
-        speed = 260. * UNIT;
-    } else if !s.infected && s.health + s.temporary < 40. && !body.crouched {
-        speed = speed.min(85. * UNIT);
+    // In an Xbox host's game it decides how fast we move; going by our own
+    // rules alone made it pull us back (rubberbanding).
+    let xbox = if s.infected { None } else { crate::xbox_link::speed_limit() };
+    if !s.infected && !body.crouched && !duck {
+        speed = crate::player_movement::survivor_run_speed(
+            speed / UNIT,
+            s.health + s.temporary,
+            s.black_white && s.temporary <= 0. && s.health < 2.,
+            s.adrenaline_time > 0.,
+            xbox.and_then(|(run, _)| run),
+        ) * UNIT;
     }
-    // Original +speed (Shift) caps ground wishes at 85 Source units/sec.
-    let walk_key = keys.pressed(KeyCode::ShiftLeft) || fixture.as_ref().is_some_and(|f| f.case == "slowhold");
+    // Original +speed (Shift) caps ground wishes at 85 Source units/sec. The
+    // 360 has no walk button, so in an Xbox host's game Shift does nothing:
+    // the host would keep running us at full speed.
+    let walk_key = keys.pressed(KeyCode::ShiftLeft) && !crate::xbox_link::joined_xbox()
+        || fixture.as_ref().is_some_and(|f| f.case == "slowhold");
     if walk_key {
         speed = speed.min(85. * UNIT);
+    }
+    // Slowed by a hit, as the Xbox has it: on the ground only (server 10238e20).
+    if let Some((_, slowdown)) = xbox.filter(|_| body.grounded) {
+        speed *= slowdown;
     }
     if walk_key || duck || body.crouched {
         s.walk_flag = true;

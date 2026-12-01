@@ -54,6 +54,22 @@ impl Stance {
         (62. - 18. * f) * UNIT
     }
 }
+/// Upright survivor run speed in Source units/sec (server 102c9940):
+/// adrenaline 260, else 220, 150 below survivor_limp_health (40, temporary
+/// health included), 85 on the last point of health of the last life.
+/// `weapon` is the held weapon's own limit. `server` is an Xbox host's word
+/// for it (it knows things we do not), which replaces the health rules.
+pub fn survivor_run_speed(weapon: f32, health: f32, dying: bool, adrenaline: bool, server: Option<f32>) -> f32 {
+    match server {
+        // Only adrenaline runs faster than the weapon allows.
+        Some(speed) if speed > 220. => speed,
+        Some(speed) => weapon.min(speed),
+        None if adrenaline => 260.,
+        None if dying => weapon.min(85.),
+        None if health < 40. => weapon.min(150.),
+        None => weapon.min(220.),
+    }
+}
 pub fn horizontal(velocity: Vec3, wish: Vec3, speed: f32, ground: bool, dt: f32) -> Vec3 {
     horizontal_with_acceleration(velocity, wish, speed, speed, ground, dt)
 }
@@ -84,6 +100,23 @@ pub fn horizontal_with_acceleration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn survivors_limp_at_150_and_follow_an_xbox_hosts_speed() {
+        let run = |health, dying, adrenaline, server| survivor_run_speed(220., health, dying, adrenaline, server);
+        assert_eq!(run(100., false, false, None), 220.);
+        assert_eq!(run(40., false, false, None), 220.);
+        assert_eq!(run(39.9, false, false, None), 150.);
+        assert_eq!(run(1., true, false, None), 85.);
+        assert_eq!(run(1., true, true, None), 260.);
+        // A slow weapon stays slow.
+        assert_eq!(survivor_run_speed(100., 100., false, false, None), 100.);
+        assert_eq!(survivor_run_speed(100., 100., false, false, Some(220.)), 100.);
+        // The host's value replaces ours in both directions.
+        assert_eq!(run(100., false, false, Some(150.)), 150.);
+        assert_eq!(run(10., false, false, Some(220.)), 220.);
+        assert_eq!(run(10., false, false, Some(260.)), 260.);
+        assert_eq!(run(100., false, true, Some(220.)), 220.);
+    }
     #[test]
     fn stairs_ease_both_directions_and_reset_for_air_crouch_platforms_and_teleports() {
         let feet = |units| Vec3::Y * (units * UNIT);

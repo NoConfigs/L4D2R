@@ -52,8 +52,6 @@ pub struct ServerInfo {
     pub map: Vec<u8>,
     pub sky: Vec<u8>,
     pub host_name: Vec<u8>,
-    /// Two 360-only words after the host name.
-    pub extra: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,8 +162,9 @@ fn skip_raw(r: &mut BitReader, kind: u64) -> Option<()> {
             r.skip(len)?;
         }
         SVC_TEMP_ENTITIES => {
+            // 18-bit length (title update 0.0.6.3; the 2009 base engine had 17).
             r.u(8)?;
-            let len = r.u(17)? as usize;
+            let len = r.u(18)? as usize;
             r.skip(len)?;
         }
         SVC_CMD_KEY_VALUES => {
@@ -175,9 +174,10 @@ fn skip_raw(r: &mut BitReader, kind: u64) -> Option<()> {
         STRING_CMD => {
             cstr(r)?;
         }
-        // svc_Prefetch (360 type 28): a 14-bit sound index.
+        // svc_Prefetch (360 type 28): a 15-bit sound index (title update
+        // 0.0.6.3; the 2009 base engine had 14).
         28 => {
-            r.u(14)?;
+            r.u(15)?;
         }
         _ => return None,
     }
@@ -222,7 +222,6 @@ pub fn read(r: &mut BitReader, kind: u64) -> Option<Svc> {
             map: cstr(r)?,
             sky: cstr(r)?,
             host_name: cstr(r)?,
-            extra: r.u(64)?,
         }),
         SVC_CREATE_STRING_TABLE => {
             let name = cstr(r)?;
@@ -331,7 +330,6 @@ pub fn write(w: &mut BitWriter, m: &Svc) {
             put_cstr(w, &i.map);
             put_cstr(w, &i.sky);
             put_cstr(w, &i.host_name);
-            w.u(64, i.extra);
         }
         Svc::CreateStringTable(t) => {
             w.u(6, SVC_CREATE_STRING_TABLE);

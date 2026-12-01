@@ -62,6 +62,9 @@ pub(crate) struct Sample {
     /// Hanging from a ledge: (seconds since the grab, hang health). The
     /// aim then points at the wall, so others draw the hang facing it.
     pub hang: Option<(f32, f32)>,
+    /// Bleed-out health while down, when the sender tells it (an Xbox host
+    /// does); None leaves our own count running.
+    pub incap_health: Option<f32>,
     /// Crouched (others draw the crouch idle / crouch run).
     pub crouched: bool,
 }
@@ -84,6 +87,7 @@ impl Sample {
             "f": self.shots,
             "pn": self.pinned_by.map(|c| c.name()),
             "lg": self.hang.map(|(t, h)| [r(t), r(h)]),
+            "ih": self.incap_health.map(r),
             "c": self.crouched,
         })
     }
@@ -120,6 +124,7 @@ impl Sample {
                     let h = a.get(1)?.as_f64()? as f32;
                     (t.is_finite() && h.is_finite()).then_some((t.max(0.), h.max(0.)))
                 }),
+                incap_health: m.get("ih").and_then(Value::as_f64).map(|h| h as f32).filter(|h| h.is_finite()),
                 crouched: b("c"),
             },
         ))
@@ -448,6 +453,7 @@ pub(crate) fn exchange(
         shots: state.shot_serial,
         pinned_by: if state.pinned { state.pinned_by } else { None },
         hang: state.ledge.map(|h| ((state.elapsed - h.grabbed).max(0.), state.incap_health)),
+        incap_health: None,
         crouched: body.crouched,
     };
     if std::env::var_os("L4D2R_NET_DEBUG").is_some() && (now * 20.) as u64 % 40 == 0 {
@@ -476,6 +482,7 @@ pub(crate) fn exchange(
                     shots: s.shot_serial,
                     pinned_by: if s.pinned { s.pinned_by } else { None },
                     hang: s.ledge.map(|h| ((s.elapsed - h.grabbed).max(0.), s.incap_health)),
+                    incap_health: None,
                     crouched: false,
                 }
                 .to_json(name);
@@ -588,6 +595,9 @@ fn apply(
             if s.incap {
                 m.incap_health = 300.;
             }
+        }
+        if let (true, Some(h)) = (m.incap, s.incap_health) {
+            m.incap_health = h.clamp(0., 300.);
         }
         m.dead = s.dead;
         // Hanging from a ledge in the owner's game: hang health and the time
@@ -763,6 +773,7 @@ mod tests {
             shots: 3,
             pinned_by: Some(crate::special_infected::SpecialClass::Hunter),
             hang: Some((1.5, 210.)),
+            incap_health: Some(175.),
             crouched: false,
         }
     }

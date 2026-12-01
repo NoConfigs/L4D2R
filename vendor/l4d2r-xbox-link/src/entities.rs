@@ -671,6 +671,16 @@ pub struct Entity {
     pub props: HashMap<usize, Value>,
 }
 
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// Rotate around z by `yaw` degrees (Source axes).
+fn turn(v: [f32; 3], yaw: f32) -> [f32; 3] {
+    let (s, c) = yaw.to_radians().sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateStats {
     pub entered: u32,
@@ -846,7 +856,18 @@ impl World {
     /// player who owns this entity (localdata). For our own player the cell
     /// origin's in-cell offset is not sent at all, so `origin` would be
     /// stuck on a 32-unit grid; this is the one to use there.
+    /// Attached entities (a survivor a Charger carries) send theirs relative
+    /// to the parent; this is the world position either way.
     pub fn precise_origin(&self, id: u32) -> Option<[f32; 3]> {
+        let local = self.local_precise_origin(id)?;
+        if !self.attached(id) {
+            return Some(local);
+        }
+        let parent = self.parent(id)?;
+        Some(add(self.origin(parent)?, self.parent_offset(id, parent, local)))
+    }
+
+    fn local_precise_origin(&self, id: u32) -> Option<[f32; 3]> {
         let e = self.entities.get(&id)?;
         let flat = self.schema.flat(e.class)?;
         let mut v: [Option<f32>; 3] = [None; 3];
@@ -867,7 +888,68 @@ impl World {
         }
     }
 
+    /// World origin, following `moveparent`: the server sends an attached
+    /// entity's origin relative to its parent (a Jockey riding a survivor is
+    /// at 0 0 0). None while the parent itself is not known to us.
     pub fn origin(&self, id: u32) -> Option<[f32; 3]> {
+        self.world_origin(id, 0)
+    }
+
+    fn world_origin(&self, id: u32, depth: u32) -> Option<[f32; 3]> {
+        let local = self.local_origin(id)?;
+        if depth >= 8 || !self.attached(id) {
+            return Some(local);
+        }
+        let parent = self.parent(id)?;
+        Some(add(self.world_origin(parent, depth + 1)?, self.parent_offset(id, parent, local)))
+    }
+
+    fn move_parent(&self, id: u32) -> Option<u32> {
+        let h = self.prop(id, "moveparent")?.as_int()? as u32 & 0x1F_FFFF;
+        // All ones: no parent. Index 0 is the world.
+        (h != 0x1F_FFFF && h & 0x7FF != 0).then_some(h)
+    }
+
+    /// Whether the server has this entity attached to another one.
+    pub fn attached(&self, id: u32) -> bool {
+        self.move_parent(id).is_some()
+    }
+
+    /// The entity this one is attached to, when we have it (the handle's
+    /// serial must match, so a reused entity slot is not taken for it).
+    pub fn parent(&self, id: u32) -> Option<u32> {
+        let h = self.move_parent(id)?;
+        let parent = h & 0x7FF;
+        (parent != id && self.entities.get(&parent)?.serial & 0x3FF == h >> 11).then_some(parent)
+    }
+
+    /// Facing (Source yaw, degrees): players by their eyes.
+    fn facing(&self, id: u32) -> f32 {
+        let float = |n: &str| self.prop(id, n).and_then(Value::as_float);
+        float("m_angEyeAngles[1]").or_else(|| float("m_angRotation[1]")).unwrap_or(match self.prop(id, "m_angRotation") {
+            Some(Value::Vector(v)) => v[1],
+            _ => 0.0,
+        })
+    }
+
+    /// `local` (relative to `parent`) turned into world axes. On an attachment
+    /// point the offset is in that bone's axes, which we do not have: none.
+    fn parent_offset(&self, id: u32, parent: u32, local: [f32; 3]) -> [f32; 3] {
+        if self.prop(id, "m_iParentAttachment").and_then(Value::as_int).unwrap_or(0) != 0 {
+            return [0.0; 3];
+        }
+        turn(local, self.facing(parent))
+    }
+
+    /// Offset from the parent in world axes ([0, 0, 0] when not attached).
+    pub fn offset_from_parent(&self, id: u32) -> [f32; 3] {
+        match (self.parent(id), self.local_origin(id)) {
+            (Some(parent), Some(local)) => self.parent_offset(id, parent, local),
+            _ => [0.0; 3],
+        }
+    }
+
+    fn local_origin(&self, id: u32) -> Option<[f32; 3]> {
         let e = self.entities.get(&id)?;
         let flat = self.schema.flat(e.class)?;
         let mut precise: [Option<f32>; 3] = [None; 3];

@@ -36,6 +36,7 @@ pub mod id {
     pub const SVC_GAME_EVENT: u64 = 25;
     pub const SVC_PACKET_ENTITIES: u64 = 26;
     pub const SVC_TEMP_ENTITIES: u64 = 27;
+    pub const SVC_PREFETCH: u64 = 28;
     pub const SVC_CMD_KEY_VALUES: u64 = 32;
     // client -> server
     pub const CLC_CLIENT_INFO: u64 = 8;
@@ -193,7 +194,6 @@ fn read_msg(r: &mut BitReader, kind: u64, lobby: bool) -> Option<Msg> {
             let map = read_string(r)?;
             let sky = read_string(r)?;
             let host_name = read_string(r)?;
-            r.u(64)?; // two 360-specific words
             Msg::ServerInfo(ServerInfo { protocol, server_count, dedicated, max_classes, player_slot,
                 max_clients, tick_interval, game_dir, map, sky, host_name })
         }
@@ -314,10 +314,16 @@ fn read_msg(r: &mut BitReader, kind: u64, lobby: bool) -> Option<Msg> {
             Msg::PacketEntities { delta_from, baseline, updated, update_baseline, data, bits: len }
         }
         SVC_TEMP_ENTITIES => {
+            // 18-bit length (title update 0.0.6.3; the 2009 base engine had 17).
             r.u(8)?;
-            let len = r.u(17)? as usize;
+            let len = r.u(18)? as usize;
             r.skip(len)?;
             Msg::Other(kind, len)
+        }
+        SVC_PREFETCH => {
+            // 15-bit sound index (title update 0.0.6.3; the 2009 base engine had 14).
+            r.u(15)?;
+            Msg::Other(kind, 15)
         }
         SVC_CMD_KEY_VALUES => {
             let len = r.u(32)? as usize;

@@ -801,6 +801,33 @@ fn update_puppet(
     puppet.expected = health;
 }
 
+/// The loaded model to draw a host's infected with: its own, else (an Xbox
+/// host precaches models our map did not load) the nearest loaded common of
+/// the same gender, so the infected is still drawn rather than missing.
+fn resolve_model(models: &crate::viewer::RenderModels, wanted: &str) -> Option<String> {
+    if models.0.contains_key(&(wanted.to_string(), 0, 0)) {
+        return Some(wanted.to_string());
+    }
+    let lower = wanted.to_ascii_lowercase().replace('\\', "/");
+    let mut keys: Vec<&String> = models.0.keys().filter(|k| k.1 == 0 && k.2 == 0).map(|k| &k.0).collect();
+    keys.sort();
+    if let Some(k) = keys.iter().find(|k| k.to_ascii_lowercase() == lower) {
+        return Some((*k).clone());
+    }
+    if !lower.contains("/common_") {
+        return None;
+    }
+    let female = lower.contains("common_female");
+    let common = |k: &&&String| k.contains("/common_male") || k.contains("/common_female");
+    let pick = keys.iter().filter(common).find(|k| k.contains("common_female") == female)
+        .or_else(|| keys.iter().find(common))?;
+    static SHOWN: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    if SHOWN.lock().unwrap().get_or_insert_with(HashSet::new).insert(wanted.to_string()) {
+        crate::xbox_link::log(&format!("infected model {wanted} is not loaded here; drawn as {pick}"));
+    }
+    Some((*pick).clone())
+}
+
 fn spawn_puppet(
     commands: &mut Commands,
     models: &crate::viewer::RenderModels,
@@ -808,7 +835,9 @@ fn spawn_puppet(
     state: &Infected,
     now: f64,
 ) -> Option<Entity> {
-    let draws = models.0.get(&(spawn.model.clone(), 0, 0))?;
+    let model = resolve_model(models, &spawn.model)?;
+    let draws = models.0.get(&(model.clone(), 0, 0))?;
+    let spawn = &Spawn { model, ..spawn.clone() };
     let mut path = Path::default();
     path.push(now, state.position, state.yaw);
     let mut actor = commands.spawn((
@@ -872,6 +901,117 @@ fn spawn_puppet(
     Some(actor)
 }
 
+/// Our own survivor as an Xbox host has it ("vit").
+#[derive(Clone, Debug, PartialEq)]
+struct Vitals {
+    health: f32,
+    temporary: f32,
+    /// Bleed-out or hang health; None while standing.
+    down: Option<f32>,
+    dead: bool,
+    hanging: bool,
+    position: Vec3,
+}
+
+/// Smaller drops between two updates are bleeding out, temporary health
+/// decay or rounding (the Xbox sends whole numbers), not a hit.
+const HIT: f32 = 1.5;
+
+impl Vitals {
+    fn from_json(m: &Value) -> Option<Self> {
+        let f = |k: &str| m.get(k).and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite());
+        let b = |k: &str| m.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let p = m.get("p")?.as_array()?;
+        let at = |i: usize| p.get(i).and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite());
+        Some(Self {
+            health: f("h")?,
+            temporary: f("t")?,
+            down: f("ih"),
+            dead: b("d"),
+            hanging: b("lg"),
+            position: Vec3::new(at(0)?, at(1)?, at(2)?),
+        })
+    }
+
+    fn apply(&self, s: &mut crate::game_state::Match) {
+        if s.infected {
+            return;
+        }
+        let total = |s: &crate::game_state::Match| if s.incap { s.incap_health } else { s.health + s.temporary };
+        let (was_down, before) = (s.incap, total(&*s));
+        if self.dead {
+            if !s.dead {
+                s.damage_flash = 0.4;
+                s.damage_serial = s.damage_serial.wrapping_add(1);
+            }
+            s.dead = true;
+            s.incap = false;
+            s.incap_health = 0.;
+            s.health = 0.;
+            s.temporary = 0.;
+            s.ledge = None;
+            s.pinned = false;
+            s.pinned_by = None;
+            s.pin_allows_fire = false;
+            return;
+        }
+        if s.dead {
+            // Rescued, or the round restarted on the Xbox.
+            s.resuscitate();
+            s.ledge = None;
+        }
+        match self.down {
+            Some(health) => {
+                if !s.incap {
+                    s.incap = true;
+                    s.reload = 0.;
+                    s.action = 0.;
+                    s.burst_left = 0;
+                    s.medical_kind = 0;
+                    if !self.hanging {
+                        s.slot = 2;
+                    }
+                }
+                // Above zero: at zero our own clock would declare us dead.
+                s.incap_health = health.clamp(0.5, 300.);
+                if self.hanging {
+                    match s.ledge.as_mut() {
+                        Some(h) => h.hang = self.position,
+                        None => {
+                            s.ledge = Some(crate::ledge_hang::Hang {
+                                hang: self.position,
+                                stand: self.position,
+                                health: s.health,
+                                temporary: s.temporary,
+                                stage: 0,
+                                grabbed: s.elapsed,
+                            })
+                        }
+                    }
+                } else {
+                    s.ledge = None;
+                    s.health = 0.;
+                    s.temporary = 0.;
+                }
+            }
+            None => {
+                if s.incap {
+                    s.incap = false;
+                    s.incap_health = 300.;
+                }
+                s.ledge = None;
+                s.health = self.health.clamp(0., 100.);
+                s.temporary = self.temporary.clamp(0., 100.);
+            }
+        }
+        let fell = !was_down && s.incap && !self.hanging;
+        if fell || was_down == s.incap && before - total(&*s) > HIT {
+            s.damage_flash = 0.4;
+            s.damage_serial = s.damage_serial.wrapping_add(1);
+        }
+    }
+}
+
 /// Update (guest): the host's damage, pins and revives of our survivor.
 fn own_player(
     mut play: ResMut<crate::net_play::NetPlay>,
@@ -887,7 +1027,7 @@ fn own_player(
         return;
     };
     let me = settings.survivor.name();
-    for (_, m) in std::mem::take(&mut play.other) {
+    for (from, m) in std::mem::take(&mut play.other) {
         if m.get("s").and_then(Value::as_str) != Some(me) {
             continue;
         }
@@ -897,6 +1037,12 @@ fn own_player(
                 state.damage(amount);
                 if debug() {
                     println!("Net infected: the host's infected hit us for {amount}");
+                }
+            }
+            // An Xbox host's word on our survivor (rewrite hosts send "dmg").
+            Some("vit") if from == 0 && crate::xbox_link::joined_xbox() => {
+                if let Some(v) = Vitals::from_json(&m) {
+                    v.apply(&mut state);
                 }
             }
             Some("vom") => {
@@ -970,6 +1116,47 @@ pub fn install(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vitals(health: f32, down: Option<f32>) -> Vitals {
+        Vitals { health, temporary: 0., down, dead: false, hanging: false, position: Vec3::ZERO }
+    }
+
+    #[test]
+    fn xbox_vitals_drive_our_own_health() {
+        let weapon = crate::game_state::tests_weapon();
+        let mut s = crate::game_state::Match::new(&weapon);
+        let m = json!({"k": "vit", "s": "Ellis", "h": 82, "t": 4.5, "ih": null, "d": false, "lg": false, "p": [1.0, 2.0, 3.0]});
+        let v = Vitals::from_json(&m).unwrap();
+        assert_eq!(v, Vitals { temporary: 4.5, position: Vec3::new(1., 2., 3.), ..vitals(82., None) });
+        v.apply(&mut s);
+        assert_eq!((s.health, s.temporary, s.incap, s.dead), (82., 4.5, false, false));
+        let hits = s.damage_serial;
+        assert!(hits > 0, "losing 13.5 health is a hit");
+        // Decay and rounding are not hits.
+        Vitals { temporary: 3.6, ..vitals(82., None) }.apply(&mut s);
+        assert_eq!(s.damage_serial, hits);
+        // Down, bleeding out, then back up.
+        vitals(0., Some(300.)).apply(&mut s);
+        assert!(s.incap && !s.dead && s.slot == 2);
+        assert_eq!(s.damage_serial, hits + 1);
+        vitals(0., Some(299.)).apply(&mut s);
+        assert_eq!((s.incap_health, s.damage_serial), (299., hits + 1));
+        vitals(0., Some(0.)).apply(&mut s);
+        assert!(s.incap_health > 0. && !s.dead, "only the Xbox declares us dead");
+        Vitals { temporary: 30., ..vitals(1., None) }.apply(&mut s);
+        assert_eq!((s.health, s.temporary, s.incap), (1., 30., false));
+        // Dead, then rescued.
+        s.pinned = true;
+        Vitals { dead: true, ..vitals(0., None) }.apply(&mut s);
+        assert!(s.dead && !s.incap && !s.pinned);
+        vitals(50., None).apply(&mut s);
+        assert!(!s.dead && s.health == 50.);
+        // Hanging, then pulled up.
+        Vitals { hanging: true, ..vitals(0., Some(290.)) }.apply(&mut s);
+        assert!(s.incap && s.ledge.is_some() && s.incap_health == 290.);
+        vitals(50., None).apply(&mut s);
+        assert!(!s.incap && s.ledge.is_none() && s.health == 50.);
+    }
 
     fn infected(id: u32) -> Infected {
         Infected {

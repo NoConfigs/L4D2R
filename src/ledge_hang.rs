@@ -281,6 +281,10 @@ pub fn detect(
         return false;
     }
     let Some(last_ground) = tracker.last_ground else { return false };
+    // In an Xbox host's game it decides who hangs (net_infected "vit").
+    if crate::xbox_link::joined_xbox() {
+        return false;
+    }
     if tracker.ended.is_some_and(|t| s.elapsed - t < REGRAB_DELAY) {
         return false;
     }

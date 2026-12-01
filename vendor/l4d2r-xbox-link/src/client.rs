@@ -346,6 +346,7 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
     let mut next_search = Instant::now();
     let mut world: Option<World> = None;
     let mut session: Option<Joined> = None;
+    let mut tick_interval = 1.0f32 / 30.0;
 
     struct Joined {
         assoc: Association,
@@ -773,6 +774,9 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                                     // dictionary-encoded), and reset on a chapter change.
                                     Msg::ServerInfo(info) if !info.map.is_empty() => {
                                         let map = &info.map;
+                                        if info.tick_interval > 0.0 && info.tick_interval < 1.0 {
+                                            tick_interval = info.tick_interval;
+                                        }
                                         let old = s.lock().unwrap().map.clone();
                                         if old.as_deref().is_some_and(|m| m != map) {
                                             note(&s, format!("The host changed map to {map}"));
@@ -799,6 +803,9 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                                     Msg::CreateStringTable { name, max_entries, entries, user_data_fixed, user_data_bits, compressed, data, bits } => {
                                         let t = j.tables.create(name, *max_entries, *entries, user_data_fixed.then_some(*user_data_bits),
                                             *compressed, data, *bits);
+                                        if let Some(why) = j.tables.tables[t].undecoded.as_deref() {
+                                            note(&s, format!("string table {name} not decoded: {why}"));
+                                        }
                                         if name == "instancebaseline" {
                                             let e: Vec<StringEntry> = j.tables.tables[t].entries.iter().enumerate()
                                                 .map(|(k, (n, d))| StringEntry { index: k as u32, name: n.clone(), data: d.clone() }).collect();
@@ -806,7 +813,11 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                                         }
                                     }
                                     Msg::UpdateStringTable { table, changed: n, data, bits } => {
-                                        let _ = j.tables.update(*table, *n, data, *bits);
+                                        if let Err(e) = j.tables.update(*table, *n, data, *bits) {
+                                            // Late precaches (models of infected spawned after we
+                                            // joined) live here; a failure leaves them unnamed.
+                                            note(&s, format!("string table {table} update not decoded: {e:?}"));
+                                        }
                                         // Classes that appear later (bots, specials) get their
                                         // instance baselines here.
                                         if let Some(t) = j.tables.tables.get(*table as usize).filter(|t| t.name == "instancebaseline") {
@@ -820,15 +831,26 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                                         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 150 == 0 {
                                             note(&s, format!("snapshot tick {} delta_from {:?} we acked {} cmd {}", j.tick, delta_from, j.signon.snapshot_tick, j.command));
                                         }
-                                        if w.apply_with(data, *bits, *updated, *delta_from, j.tick, *baseline, *update_baseline).is_ok() {
-                                            changed = true;
+                                        match w.apply_with(data, *bits, *updated, *delta_from, j.tick, *baseline, *update_baseline) {
+                                            Ok(_) => changed = true,
+                                            Err(e) => {
+                                                // A failed snapshot loses every entity in it (missing
+                                                // infected); say so, a few times.
+                                                static E: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                                let n = E.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                if n < 10 || n % 200 == 0 {
+                                                    note(&s, format!("snapshot tick {} not decoded ({} so far): {e:?}", j.tick, n + 1));
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {}
                                 }
                             }
                             if changed {
-                                let gs = game_state(w, &j.tables);
+                                let mut gs = game_state(w, &j.tables);
+                                gs.server_time = j.tick as f32 * tick_interval;
+                                gs.settle();
                                 let ours = gs.players.iter().find(|p| p.xuid == xuid).map(|p| p.entity);
                                 // Joined in progress: we start as a spectator; take over a survivor bot.
                                 let me = gs.players.iter().find(|p| p.xuid == xuid).map(|p| p.entity as i64);

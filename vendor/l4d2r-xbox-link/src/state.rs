@@ -47,7 +47,10 @@ pub struct Player {
     pub zombie_class: i64,
     pub health: i64,
     pub max_health: i64,
+    /// Temporary health. The server sends the amount at `temp_health_time`
+    /// and lets clients decay it; `GameState::settle` does that.
     pub temp_health: f32,
+    pub temp_health_time: f32,
     pub incapacitated: bool,
     pub hanging: bool,
     pub alive: bool,
@@ -58,6 +61,20 @@ pub struct Player {
     pub active_weapon: Option<String>,
     /// Special infected currently holding this survivor.
     pub pinned_by: Option<u32>,
+    /// What holds them: "hunter", "smoker", "charger" or "jockey".
+    pub pinned_kind: Option<&'static str>,
+    /// The hold is a Charger's carry (the pummel follows about a second later).
+    pub carried: bool,
+    /// Attached to another entity (a Jockey riding, a survivor carried);
+    /// `parent` is None while we do not have that entity.
+    pub attached: bool,
+    pub parent: Option<u32>,
+    /// Offset from the parent, in world axes.
+    pub parent_offset: [f32; 3],
+    /// m_flMaxspeed: the speed the server moves them at now (units/s).
+    pub max_speed: Option<f32>,
+    /// m_flVelocityModifier (0..1): slowed by a hit. Our own player only.
+    pub velocity_modifier: Option<f32>,
     /// Model path (modelprecache), when the dictionary is loaded.
     pub model: Option<String>,
     /// Weapon classes this player owns (weapon entities whose m_hOwner is them).
@@ -95,9 +112,121 @@ pub struct Infected {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GameState {
     pub tick: u32,
+    /// Server time of this snapshot (tick x interval; set by the client).
+    pub server_time: f32,
+    /// Game rules round times (server time; 0 = not set): Survival's clock.
+    pub round_start: f32,
+    pub round_end: f32,
     pub players: Vec<Player>,
     pub infected: Vec<Infected>,
     pub doors: Vec<Door>,
+}
+
+/// pain_pills_decay_rate: temporary health lost per second.
+pub const TEMP_HEALTH_DECAY: f32 = 0.27;
+
+/// Temporary health left at `now` of `amount` at `since` (server times).
+pub fn temp_health_left(amount: f32, since: f32, now: f32) -> f32 {
+    if since <= 0.0 || now <= since {
+        return amount.max(0.0);
+    }
+    (amount - (now - since) * TEMP_HEALTH_DECAY).max(0.0)
+}
+
+impl GameState {
+    /// Decay everyone's temporary health to `server_time` (call once).
+    pub fn settle(&mut self) {
+        let now = self.server_time;
+        for p in &mut self.players {
+            p.temp_health = temp_health_left(p.temp_health, p.temp_health_time, now);
+        }
+    }
+
+    /// Where to draw a player. Whoever rides `ours` goes by our exact origin:
+    /// our own cell origin sits on a 32-unit grid. None while they are
+    /// attached to something we do not have (their origin is then an offset).
+    pub fn position_of(&self, p: &Player, ours: Option<u32>) -> Option<[f32; 3]> {
+        if !p.attached {
+            return Some(p.origin);
+        }
+        let parent = p.parent?;
+        if Some(parent) == ours {
+            if let Some(me) = self.players.iter().find(|m| m.entity == parent) {
+                let base = me.precise_origin.unwrap_or(me.origin);
+                return Some([0, 1, 2].map(|i| base[i] + p.parent_offset[i]));
+            }
+        }
+        Some(p.origin)
+    }
+}
+
+/// Our own run speed as the server has it, from m_flMaxspeed.
+///
+/// That value follows our own input too (75 crouched, 85 walking) a round trip
+/// late: taken as it is, it would keep us slow after letting go of crouch. So
+/// the slow values count only once we have not been slow ourselves for a while.
+#[derive(Debug, Clone, Default)]
+pub struct SpeedLimit {
+    /// When we were last crouched or walking.
+    slow_at: Option<f64>,
+}
+
+impl SpeedLimit {
+    /// Crouched 75, walking (or on the last health) 85.
+    const SLOW: f32 = 85.5;
+    /// Longer than a round trip.
+    const SETTLE: f64 = 0.5;
+
+    /// Run speed to use now, or None to go by our own rules.
+    pub fn run_speed(&mut self, now: f64, max: Option<f32>, slow_input: bool) -> Option<f32> {
+        if slow_input {
+            self.slow_at = Some(now);
+        }
+        // Outside this range it is not a run: 1 while held, 900 as a spectator.
+        let max = max.filter(|m| (50.0..=300.0).contains(m))?;
+        let settling = self.slow_at.is_some_and(|t| now - t < Self::SETTLE);
+        (max > Self::SLOW || !settling).then_some(max)
+    }
+}
+
+/// The hit slowdown to move with: 1 when none was sent.
+pub fn slowdown(modifier: Option<f32>) -> f32 {
+    modifier.filter(|m| m.is_finite()).unwrap_or(1.0).clamp(0.1, 1.0)
+}
+
+/// Between a Charger's carry and its pummel neither attacker prop is set for
+/// about a second (1.05 s measured), while the survivor still cannot move.
+pub const CARRY_HOLD: f32 = 1.5;
+
+/// Keeps a carried survivor pinned until the pummel starts.
+#[derive(Debug, Clone, Default)]
+pub struct PinHold {
+    /// Survivor entity -> (Charger entity, server time of the last carry).
+    carried: std::collections::HashMap<u32, (u32, f32)>,
+}
+
+impl PinHold {
+    /// What holds `p` now, if anything.
+    pub fn resolve(&mut self, gs: &GameState, p: &Player) -> Option<&'static str> {
+        if !p.alive {
+            self.carried.remove(&p.entity);
+            return None;
+        }
+        if let Some(kind) = p.pinned_kind {
+            match p.pinned_by.filter(|_| p.carried) {
+                Some(by) => self.carried.insert(p.entity, (by, gs.server_time)),
+                None => self.carried.remove(&p.entity),
+            };
+            return Some(kind);
+        }
+        let (by, at) = *self.carried.get(&p.entity)?;
+        let lives = gs.players.iter().any(|c| c.entity == by && c.alive && c.team == TEAM_INFECTED);
+        if lives && (0.0..=CARRY_HOLD).contains(&(gs.server_time - at)) {
+            return Some("charger");
+        }
+        self.carried.remove(&p.entity);
+        None
+    }
 }
 
 /// A prop door (prop_door_rotating, checkpoint doors).
@@ -140,9 +269,17 @@ pub fn game_state(w: &World, tables: &StringTables) -> GameState {
         if PLAYER_CLASSES.contains(&class) {
             let info = infos.get(id as usize - 1).cloned().flatten();
             let weapon = int(w, id, "m_hActiveWeapon").and_then(handle_index).and_then(|i| w.class_name(i)).map(str::to_string);
-            let pinned_by = ["m_pounceAttacker", "m_tongueOwner", "m_pummelAttacker", "m_jockeyAttacker", "m_carryAttacker"]
+            // Which attacker prop is set says what holds them (all specials are
+            // CTerrorPlayer, so the class name cannot).
+            let pin = [("m_pounceAttacker", "hunter"), ("m_tongueOwner", "smoker"), ("m_pummelAttacker", "charger"),
+                       ("m_jockeyAttacker", "jockey"), ("m_carryAttacker", "charger")]
                 .iter()
-                .find_map(|n| int(w, id, n).and_then(handle_index));
+                .find_map(|(n, kind)| int(w, id, n).and_then(handle_index).map(|e| (e, *kind)));
+            let pinned_by = pin.map(|(e, _)| e);
+            let pinned_kind = pin.map(|(_, k)| k);
+            let carried = pinned_by.is_some()
+                && int(w, id, "m_carryAttacker").and_then(handle_index) == pinned_by
+                && int(w, id, "m_pummelAttacker").and_then(handle_index).is_none();
             gs.players.push(Player {
                 entity: id,
                 class: class.to_string(),
@@ -157,6 +294,7 @@ pub fn game_state(w: &World, tables: &StringTables) -> GameState {
                 health: int(w, id, "m_iHealth").unwrap_or(0),
                 max_health: int(w, id, "m_iMaxHealth").unwrap_or(0),
                 temp_health: float(w, id, "m_healthBuffer").unwrap_or(0.0),
+                temp_health_time: float(w, id, "m_healthBufferTime").unwrap_or(0.0),
                 incapacitated: int(w, id, "m_isIncapacitated").unwrap_or(0) != 0,
                 hanging: int(w, id, "m_isHangingFromLedge").unwrap_or(0) != 0,
                 alive: int(w, id, "m_lifeState").unwrap_or(0) == 0,
@@ -170,6 +308,13 @@ pub fn game_state(w: &World, tables: &StringTables) -> GameState {
                 yaw: float(w, id, "m_angEyeAngles[1]").unwrap_or(0.0),
                 active_weapon: weapon,
                 pinned_by,
+                pinned_kind,
+                carried,
+                attached: w.attached(id),
+                parent: w.parent(id),
+                parent_offset: w.offset_from_parent(id),
+                max_speed: float(w, id, "m_flMaxspeed"),
+                velocity_modifier: float(w, id, "m_flVelocityModifier"),
                 model: model(w, tables, id),
                 weapons: Vec::new(),
                 weapon_ids: Vec::new(),
@@ -177,6 +322,9 @@ pub fn game_state(w: &World, tables: &StringTables) -> GameState {
         } else if class.contains("Door") && w.prop(id, "m_eDoorState").is_some() {
             gs.doors.push(Door { entity: id, class: class.to_string(), origin: w.origin(id).unwrap_or_default(),
                 state: int(w, id, "m_eDoorState").unwrap_or(0) });
+        } else if class == "CTerrorGameRulesProxy" {
+            gs.round_start = float(w, id, "m_flRoundStartTime").unwrap_or(0.0);
+            gs.round_end = float(w, id, "m_flRoundEndTime").unwrap_or(0.0);
         } else if class == "Infected" || class == "Witch" {
             gs.infected.push(Infected { entity: id, class: class.to_string(), origin: w.origin(id).unwrap_or_default(),
                 model: model(w, tables, id),
