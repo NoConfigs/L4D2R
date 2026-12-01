@@ -244,6 +244,26 @@ fn frame_mode(picture: &[u8], size: [u32; 2], border: &[u8], border_size: [u32; 
     }
     out
 }
+/// Every frame of an animated texture.
+pub(crate) fn image_frames(
+    assets: &mut SourceAssets,
+    images: &mut Assets<Image>,
+    path: &str,
+) -> Vec<Handle<Image>> {
+    let frames = assets.read(path).and_then(|b| {
+        (0..vtf::frame_count(&b)?)
+            .map(|frame| vtf::decode_frame(&b, 2048, frame))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    match frames {
+        Ok(frames) => frames
+            .into_iter()
+            .map(|t| upload(images, t.width, t.height, t.rgba))
+            .collect(),
+        // Reports the failure and gives the placeholder.
+        Err(_) => vec![image(assets, images, path)],
+    }
+}
 pub(crate) fn image(
     assets: &mut SourceAssets,
     images: &mut Assets<Image>,

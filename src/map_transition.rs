@@ -117,8 +117,6 @@ struct Overlay;
 #[derive(Component)]
 struct Status;
 #[derive(Component)]
-struct LoadingSpinner;
-#[derive(Component)]
 struct Fill;
 pub fn install(app: &mut App) {
     app.init_resource::<Requests>()
@@ -175,7 +173,7 @@ pub(crate) fn overlay(world: &mut World, root: &std::path::Path, map: &std::path
         (
             crate::game_menu::image(&mut assets, &mut images, "materials/vgui/loadingbar_bg.vtf"),
             crate::game_menu::image(&mut assets, &mut images, "materials/vgui/loadingbar.vtf"),
-            crate::game_menu::image(&mut assets, &mut images, "materials/engine/l4d_spinner.vtf"),
+            crate::game_menu::image_frames(&mut assets, &mut images, "materials/engine/l4d_spinner.vtf"),
         )
     };
     let map = map.file_stem().unwrap_or_default().to_string_lossy();
@@ -292,20 +290,7 @@ pub(crate) fn overlay(world: &mut World, root: &std::path::Path, map: &std::path
         },
         ChildOf(clip),
     ));
-    world.spawn((
-        ImageNode::new(spinner),
-        Node {
-            position_type: PositionType::Absolute,
-            right: vh(60. / 4.8),
-            top: vh(45. / 4.8),
-            width: vh(45. / 4.8),
-            height: vh(45. / 4.8),
-            ..default()
-        },
-        LoadingSpinner,
-        UiTransform::default(),
-        ChildOf(root),
-    ));
+    world.spawn((crate::game_loading::Spinner::bundle(spinner), ChildOf(root)));
 }
 pub(crate) fn remove_overlay(world: &mut World) {
     let ids = world
@@ -604,12 +589,11 @@ fn poll(world: &mut World) {
                 "local-research/same-window-loading.png",
             ));
     }
-    let dt = world.resource::<Time>().delta_secs();
-    for mut transform in world
-        .query_filtered::<&mut UiTransform, With<LoadingSpinner>>()
+    for (spinner, mut node) in world
+        .query::<(&crate::game_loading::Spinner, &mut ImageNode)>()
         .iter_mut(world)
     {
-        transform.rotation *= Rot2::radians(dt * 3.);
+        spinner.show(&mut node);
     }
 
     for mut node in world

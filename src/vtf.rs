@@ -95,6 +95,13 @@ fn decode_world_limit(b: &[u8], limit: u32, mobile: bool) -> io::Result<Texture>
     Ok(texture)
 }
 pub fn decode(b: &[u8], max_dimension: u32) -> io::Result<Texture> {
+    decode_frame(b, max_dimension, 0)
+}
+/// How many frames an animated texture has.
+pub fn frame_count(b: &[u8]) -> io::Result<usize> {
+    Ok(u16_at(b, 24)?.max(1) as usize)
+}
+pub fn decode_frame(b: &[u8], max_dimension: u32, frame: usize) -> io::Result<Texture> {
     let max_dimension = if cfg!(any(target_os = "ios", target_os = "android"))
         || std::env::args().any(|a| a == "--profile-mobile-memory")
     {
@@ -123,6 +130,7 @@ pub fn decode(b: &[u8], max_dimension: u32) -> io::Result<Texture> {
         || w > 16384
         || h > 16384
         || frames > 256
+        || frame >= frames
         || depth > 256
         || !(1..=15).contains(&levels)
     {
@@ -176,11 +184,13 @@ pub fn decode(b: &[u8], max_dimension: u32) -> io::Result<Texture> {
     let mut smaller_blocks: Vec<&[u8]> = vec![];
     for level in (target + 1..levels).rev() {
         let size = bytes_for(format, (w >> level).max(1), (h >> level).max(1))?;
+        // Each mip holds every frame, and each frame every face and slice.
+        let image = range(b, offset + frame * size * faces * (depth >> level).max(1), size)?;
         if compressed {
-            smaller_blocks.push(range(b, offset, size)?);
+            smaller_blocks.push(image);
         } else {
             smaller.push(decode_pixels(
-                range(b, offset, size)?,
+                image,
                 format,
                 (w >> level).max(1),
                 (h >> level).max(1),
@@ -192,7 +202,8 @@ pub fn decode(b: &[u8], max_dimension: u32) -> io::Result<Texture> {
     }
     let w = (w >> target).max(1);
     let h = (h >> target).max(1);
-    let data = range(b, offset, bytes_for(format, w, h)?)?;
+    let size = bytes_for(format, w, h)?;
+    let data = range(b, offset + frame * size * faces * (depth >> target).max(1), size)?;
     let rgba = decode_pixels(data, format, w, h)?;
     // NOMIP palettes can contain stored mip data, but those levels average
     // unrelated colour rows and must never be exposed to the GPU sampler.
@@ -381,6 +392,29 @@ fn decode_pixels(b: &[u8], format: u32, w: usize, h: usize) -> io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_frame_of_an_animated_texture_is_its_own_picture() {
+        // RGBA8888 4x4, two mips, three frames: mip 1 of every frame, then mip 0.
+        let mut b = vec![0u8; 80];
+        b[..4].copy_from_slice(b"VTF\0");
+        for (at, v) in [(4, 7u32), (8, 2), (12, 80), (57, u32::MAX)] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        (b[16], b[18], b[24], b[56], b[63]) = (4, 4, 3, 2, 1);
+        for mip in 0..2u8 {
+            for frame in 0..3u8 {
+                b.extend(std::iter::repeat_n(10 * frame + mip, if mip == 0 { 16 } else { 64 }));
+            }
+        }
+        assert_eq!(frame_count(&b).unwrap(), 3);
+        for frame in 0..3 {
+            let t = decode_frame(&b, 2048, frame).unwrap();
+            assert_eq!(t.rgba, vec![10 * frame as u8 + 1; 64]);
+            assert_eq!(t.mips[1], vec![10 * frame as u8; 16]);
+        }
+        assert_eq!(decode(&b, 2048).unwrap().rgba, vec![1; 64]);
+        assert!(decode_frame(&b, 2048, 3).is_err());
+    }
     #[test]
     fn world_nomip_budget_preserves_mapping_and_does_not_change_ui_decode() {
         let mut b = vec![0; 80];

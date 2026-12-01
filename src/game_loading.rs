@@ -28,8 +28,42 @@ impl Drop for Loading {
 }
 #[derive(Component)]
 struct Fill;
+/// The loading spinner: a still emblem with an arc going round it, as ten frames
+/// (the texture is a flipbook; the picture itself never turns).
 #[derive(Component)]
-struct Spinner;
+pub(crate) struct Spinner {
+    frames: Vec<Handle<Image>>,
+    /// Wall clock: the game clock is slowed by long frames while loading.
+    started: std::time::Instant,
+}
+impl Spinner {
+    /// 10163574: retail LoadingProgress (10065c40) steps a frame every 0.1 s.
+    const STEP: u128 = 100;
+    fn index(elapsed: std::time::Duration, frames: usize) -> usize {
+        (elapsed.as_millis() / Self::STEP % frames.max(1) as u128) as usize
+    }
+    pub(crate) fn show(&self, node: &mut Mut<ImageNode>) {
+        let frame = &self.frames[Self::index(self.started.elapsed(), self.frames.len())];
+        if node.image != *frame {
+            node.image = frame.clone();
+        }
+    }
+    /// 10066410 (Paint): 45 square, centred 85 from the right and 70 down.
+    pub(crate) fn bundle(frames: Vec<Handle<Image>>) -> impl Bundle {
+        (
+            ImageNode::new(frames[0].clone()),
+            Node {
+                position_type: PositionType::Absolute,
+                right: vh((85. - 22.5) / 4.8),
+                top: vh((70. - 22.5) / 4.8),
+                width: vh(45. / 4.8),
+                height: vh(45. / 4.8),
+                ..default()
+            },
+            Spinner { frames, started: std::time::Instant::now() },
+        )
+    }
+}
 #[derive(Component)]
 struct Caption;
 #[derive(Resource)]
@@ -298,20 +332,8 @@ fn setup(
         ChildOf(clip),
     ));
     let spinner =
-        crate::game_menu::image(&mut assets, &mut images, "materials/engine/l4d_spinner.vtf");
-    commands.spawn((
-        ImageNode::new(spinner),
-        Node {
-            position_type: PositionType::Absolute,
-            right: vh(60. / 4.8),
-            top: vh(45. / 4.8),
-            width: vh(45. / 4.8),
-            height: vh(45. / 4.8),
-            ..default()
-        },
-        Spinner,
-        ChildOf(root),
-    ));
+        crate::game_menu::image_frames(&mut assets, &mut images, "materials/engine/l4d_spinner.vtf");
+    commands.spawn((Spinner::bundle(spinner), ChildOf(root)));
     if loading.capture.is_none() {
         let mut child = Command::new(std::env::current_exe().expect("Game executable"));
         child
@@ -342,8 +364,7 @@ fn tick(
     mut captions: Query<&mut Text, With<Caption>>,
     target: Option<Res<CaptureTarget>>,
     mut frames: Local<u32>,
-    time: Res<Time>,
-    mut spinners: Query<&mut UiTransform, With<Spinner>>,
+    mut spinners: Query<(&Spinner, &mut ImageNode)>,
     keys: Res<ButtonInput<KeyCode>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -352,8 +373,8 @@ fn tick(
         exit.write(AppExit::Success);
         return;
     }
-    for mut spinner in &mut spinners {
-        *spinner = UiTransform::from_rotation(Rot2::degrees(time.elapsed_secs() * 90.));
+    for (spinner, mut node) in &mut spinners {
+        spinner.show(&mut node);
     }
     if let Some(path) = loading.capture.clone() {
         loading.progress = 0.55;
@@ -439,6 +460,12 @@ pub fn visible(windows: Query<&Window>, warm: Option<Res<crate::render_warmup::W
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_spinner_steps_a_frame_every_tenth_of_a_second() {
+        let at = |ms| Spinner::index(std::time::Duration::from_millis(ms), 10);
+        assert_eq!([0, 99, 100, 950, 1000, 1250].map(at), [0, 0, 1, 9, 0, 2]);
+        assert_eq!(Spinner::index(std::time::Duration::from_secs(9), 1), 0);
+    }
     #[test]
     fn campaign_posters_match_map_prefixes() {
         assert_eq!(poster("c1m1_hotel"), "campaign1");
