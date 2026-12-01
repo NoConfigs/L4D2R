@@ -2016,11 +2016,10 @@ pub fn update(
             ButtonAction::LobbyCharacter(row) => {
                 if let (Some(l), Some(sel), Some(cat)) = (game_lobby.as_mut(), selection.as_mut(), catalog.as_ref()) {
                     let original = cat.campaigns.get(sel.campaign).is_some_and(|c| c.original);
-                    let seed = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.subsec_nanos() as u64);
-                    if let Some(survivor) = lobby::pick_character(l, original, row, seed) {
+                    if let Some(survivor) = lobby::pick_character(l, original, row, lobby::pick_seed()) {
                         sel.survivor = survivor;
+                        l.chosen = row != lobby::RANDOM_ROW;
+                        l.rolled = Some(original);
                     }
                     l.open = None;
                 }
@@ -2164,6 +2163,7 @@ pub fn update(
                     }
                     {
                         if let Some(requests) = requests.as_mut() {
+                            println!("Lobby: starting as {:?}", sel.survivor);
                             requests.0 = Some((
                                 source.0.clone(),
                                 crate::campaign_settings::SessionSettings {

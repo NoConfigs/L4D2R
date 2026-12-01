@@ -33,6 +33,9 @@ pub struct Member {
     pub name: String,
     /// Chosen survivor's name ("Nick"), if any.
     pub survivor: String,
+    /// Their lobby choice is Random (shown as "?"); `survivor` is the pick
+    /// made for them.
+    pub random: bool,
     /// SteamID64 for the lobby avatar (PnlGamerPic); 0 when none.
     pub steam: u64,
 }
@@ -144,6 +147,8 @@ pub struct SessionCore {
     pub settings: Settings,
     pub name: String,
     pub survivor: String,
+    /// Our lobby choice is Random.
+    pub random: bool,
     pub address: Option<SocketAddr>,
     /// Host: a game is running (`settings` is its current chapter), so a
     /// late joiner is sent straight into it.
@@ -161,6 +166,7 @@ impl SessionCore {
             settings: Settings::default(),
             name: name.into(),
             survivor: survivor.into(),
+            random: false,
             address: None,
             playing: false,
             pending: Vec::new(),
@@ -197,6 +203,7 @@ impl SessionCore {
             id: 0,
             name: self.name.clone(),
             survivor: self.survivor.clone(),
+            random: self.random,
             steam: crate::steam::me().unwrap_or(0),
         }];
         self.address = Some(addr);
@@ -211,6 +218,7 @@ impl SessionCore {
             "v": PROTOCOL,
             "name": self.name,
             "survivor": self.survivor,
+            "rnd": self.random,
             "steam": crate::steam::me().unwrap_or(0),
         });
         let _ = peer.queue(hello.to_string().as_bytes());
@@ -249,7 +257,7 @@ impl SessionCore {
         Value::Array(
             self.members
                 .iter()
-                .map(|m| json!({"id": m.id, "name": m.name, "survivor": m.survivor, "steam": m.steam}))
+                .map(|m| json!({"id": m.id, "name": m.name, "survivor": m.survivor, "rnd": m.random, "steam": m.steam}))
                 .collect(),
         )
     }
@@ -318,19 +326,21 @@ impl SessionCore {
     }
 
     /// Our survivor changed.
-    pub fn set_survivor(&mut self, survivor: &str) {
-        if self.survivor == survivor {
+    pub fn set_survivor(&mut self, survivor: &str, random: bool) {
+        if self.survivor == survivor && self.random == random {
             return;
         }
         self.survivor = survivor.into();
+        self.random = random;
         if self.is_host() {
             if let Some(m) = self.members.iter_mut().find(|m| m.id == 0) {
                 m.survivor = survivor.into();
+                m.random = random;
             }
             let members = json!({"t": "members", "members": self.members_json()});
             self.broadcast(&members);
         } else {
-            self.send_to_host(&json!({"t": "survivor", "survivor": survivor}));
+            self.send_to_host(&json!({"t": "survivor", "survivor": survivor, "rnd": random}));
         }
     }
 
@@ -483,7 +493,8 @@ impl SessionCore {
                     .collect();
                 let survivor = message.get("survivor").and_then(Value::as_str).unwrap_or("").to_string();
                 let steam = message.get("steam").and_then(Value::as_u64).unwrap_or(0);
-                self.members.push(Member { id, name: name.clone(), survivor, steam });
+                let random = flag(message, "rnd");
+                self.members.push(Member { id, name: name.clone(), survivor, random, steam });
                 let welcome = json!({
                     "t": "welcome",
                     "id": id,
@@ -531,6 +542,7 @@ impl SessionCore {
                 let survivor = message.get("survivor").and_then(Value::as_str).unwrap_or("").to_string();
                 if let Some(m) = self.members.iter_mut().find(|m| m.id == id) {
                     m.survivor = survivor;
+                    m.random = flag(message, "rnd");
                 }
                 let members = json!({"t": "members", "members": self.members_json()});
                 self.broadcast(&members);
@@ -645,10 +657,16 @@ impl SessionCore {
                 id: m.get("id").and_then(Value::as_u64).unwrap_or(0) as u32,
                 name: m.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 survivor: m.get("survivor").and_then(Value::as_str).unwrap_or("").to_string(),
+                random: flag(m, "rnd"),
                 steam: m.get("steam").and_then(Value::as_u64).unwrap_or(0),
             })
             .collect();
     }
+}
+
+/// A boolean field; peers that predate it send none (false).
+fn flag(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Parses "host", "host:port", "1.2.3.4", "1.2.3.4:27016"; the default port
@@ -754,9 +772,10 @@ mod tests {
     #[test]
     fn characters_settings_and_the_start_reach_every_member() {
         let (mut host, mut client) = joined("Host", "Guest");
-        client.set_survivor("Coach");
+        client.set_survivor("Coach", true);
         pump(&mut host, &mut client, |_, _| false);
         assert_eq!(host.members.iter().find(|m| m.id == 1).unwrap().survivor, "Coach");
+        assert!(host.members.iter().find(|m| m.id == 1).unwrap().random);
         assert_eq!(client.members, host.members);
         let settings = Settings { campaign: 2, chapter: 1, difficulty: 3, survival: false, mode: 0 };
         host.set_settings(settings);
@@ -1114,6 +1133,16 @@ pub(crate) fn run(
             Err(e) => set_status(&format!("Could not connect to {address}: {e}")),
         }
     }
+    // Random (the lobby's default): our pick is made now and shown as "?".
+    // An Xbox lobby would take it as a choice.
+    if let (Some(sel), Some(catalog), false) = (sel.as_mut(), catalog.as_ref(), crate::xbox_link::in_xbox_lobby()) {
+        if let Some(campaign) = catalog.campaigns.get(sel.campaign) {
+            if let Some(survivor) = crate::game_menu::lobby::roll(&mut lobby, campaign.original, crate::game_menu::lobby::pick_seed()) {
+                sel.survivor = survivor;
+            }
+        }
+    }
+    let random = lobby.joined && !lobby.chosen && !crate::xbox_link::in_xbox_lobby();
     // Lobby signals from the menu.
     // With Steam every lobby hosts (Private is invite-only on Steam);
     // without it a Private lobby takes no one in.
@@ -1152,7 +1181,7 @@ pub(crate) fn run(
     }
     if session.core.online() {
         if let Some(sel) = sel.as_ref() {
-            session.core.set_survivor(sel.survivor.name());
+            session.core.set_survivor(sel.survivor.name(), random);
             if session.core.is_host() {
                 // In a game: the chapter being played (late joiners go
                 // there); in the lobby: the chosen one.
@@ -1311,12 +1340,14 @@ pub(crate) fn run(
         }
     }
     *crate::game_menu::browser::ADVERT.lock().unwrap() = advert;
-    // Members for the lobby screen, leader first.
-    if session.core.online() {
+    // Members for the lobby screen, leader first (`--capture-lobby-members` keeps its own).
+    if lobby.joined && std::env::args().any(|a| a == "--capture-lobby-members") {
+    } else if session.core.online() {
         let mut members: Vec<&Member> = session.core.members.iter().collect();
         members.sort_by_key(|m| m.id);
         lobby.members = members.iter().map(|m| (m.name.clone(), m.survivor.clone(), m.steam)).collect();
         lobby.member_ids = members.iter().map(|m| m.id).collect();
+        lobby.member_random = members.iter().map(|m| m.random).collect();
         lobby.my_id = session.core.me;
         lobby.leader = session.core.leader().map(|m| m.name.clone()).unwrap_or_default();
         lobby.client = session.core.is_client();
@@ -1324,7 +1355,12 @@ pub(crate) fn run(
         // to the first free one.
         if let (Some(sel), Some(catalog)) = (sel.as_mut(), catalog.as_ref()) {
             let me = session.core.me;
-            let clash = session.core.members.iter().any(|m| m.id < me && m.survivor == sel.survivor.name());
+            // A Random pick gives way to a player who chose that survivor.
+            let clash = session
+                .core
+                .members
+                .iter()
+                .any(|m| m.id != me && (m.random, m.id) < (random, me) && m.survivor == sel.survivor.name());
             if clash && sel.campaign < catalog.campaigns.len() {
                 let roster = crate::campaign_settings::Survivor::roster(catalog.campaigns[sel.campaign].original);
                 let taken = |s: &crate::campaign_settings::Survivor| {
@@ -1344,6 +1380,7 @@ pub(crate) fn run(
     } else if !lobby.members.is_empty() {
         lobby.members.clear();
         lobby.member_ids.clear();
+        lobby.member_random.clear();
         lobby.leader.clear();
         lobby.address.clear();
     }

@@ -177,6 +177,13 @@ pub(crate) struct Lobby {
     pub address: String,
     /// Session ids of `members` (same order) and our own, for Kick Player.
     pub member_ids: Vec<u32>,
+    /// Which of `members` have Random: shown as "?", holding nobody.
+    pub member_random: Vec<bool>,
+    /// We chose a survivor; until then (and after choosing Random) we are
+    /// "random", the lobby's default Game/avatar.
+    pub chosen: bool,
+    /// The cast our Random pick was made from (`roll`).
+    pub rolled: Option<bool>,
     pub my_id: u32,
     /// Players the leader kicked, for multiplayer.rs.
     pub kick: Vec<u32>,
@@ -205,14 +212,49 @@ pub(crate) fn set_access(lobby: &mut Lobby, access: Access, now: f64) {
     });
 }
 
+/// A seed for a Random pick. Windows' clock steps in 100 ns, so plain
+/// nanoseconds are always a multiple of four (always the first survivor).
+pub(crate) fn pick_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100)
+}
+
+/// Makes our Random pick, once for each lobby and cast: the survivor we
+/// play unless we choose one.
+pub(crate) fn roll(lobby: &mut Lobby, original: bool, seed: u64) -> Option<crate::campaign_settings::Survivor> {
+    if !lobby.joined || lobby.chosen || lobby.rolled == Some(original) {
+        return None;
+    }
+    lobby.rolled = Some(original);
+    let pick = pick_character(lobby, original, RANDOM_ROW, seed);
+    println!("Lobby: Random is {pick:?}");
+    pick
+}
+
+/// How many player rows are filled; offline the lobby holds just us.
+fn player_count(lobby: &Lobby) -> usize {
+    lobby.members.len().max(1)
+}
+
+/// The survivor a player row shows; None for Random.
+fn shown_survivor(lobby: &Lobby, mine: crate::campaign_settings::Survivor, slot: usize) -> Option<crate::campaign_settings::Survivor> {
+    let Some((_, name, _)) = lobby.members.get(slot) else {
+        return lobby.chosen.then_some(mine);
+    };
+    if lobby.member_random.get(slot) == Some(&true) {
+        return None;
+    }
+    crate::campaign_settings::Survivor::parse(name)
+}
+
 /// Survivors other players hold (online), which CHOOSE CHARACTER refuses.
 pub(crate) fn taken(lobby: &Lobby) -> Vec<String> {
     lobby
         .members
         .iter()
         .zip(&lobby.member_ids)
-        .filter(|(_, id)| **id != lobby.my_id)
-        .map(|((_, survivor, _), _)| survivor.to_ascii_lowercase())
+        .enumerate()
+        .filter(|(i, (_, id))| **id != lobby.my_id && lobby.member_random.get(*i) != Some(&true))
+        .map(|(_, ((_, survivor, _), _))| survivor.to_ascii_lowercase())
         .collect()
 }
 
@@ -253,16 +295,25 @@ pub(crate) struct LobbyPoster;
 #[derive(Component)]
 pub(crate) struct LobbySlot(usize);
 #[derive(Component)]
-pub(crate) struct LobbySlotPortrait(usize);
-#[derive(Component)]
 pub(crate) struct LobbyChatLine(usize);
-/// Speaker and avatar of a player row (hidden on open slots).
+/// Ready box and speaker of a player row (hidden on open slots).
 #[derive(Component)]
 pub(crate) struct LobbySlotPart(usize);
-/// The Steam avatar picture inside a player row's avatar square
-/// (PnlGamerPic); transparent until the avatar is loaded.
+/// A player row's portrait (ImgPlayerPortrait) or avatar (PnlGamerPic) box.
 #[derive(Component)]
-pub(crate) struct LobbySlotAvatar(usize);
+pub(crate) struct LobbySlotBox {
+    slot: usize,
+    avatar: bool,
+}
+/// The picture in that box.
+#[derive(Component)]
+pub(crate) struct LobbySlotPicture {
+    slot: usize,
+    avatar: bool,
+}
+/// "Player Slot Available" on an open row.
+#[derive(Component)]
+pub(crate) struct LobbySlotAd(usize);
 #[derive(Component)]
 pub(crate) struct LobbyChatInput;
 #[derive(Component)]
@@ -315,8 +366,13 @@ fn line_px(n: f32) -> Val {
 
 /// l4d360uischeme TextYellow.
 const TEXT_YELLOW: Color = Color::srgb(110. / 255., 110. / 255., 84. / 255.);
-/// Player names and the ready box (retail capture: grey ~140).
+/// Player names (retail capture: grey ~140).
 const SLOT_GREY: Color = Color::srgb(145. / 255., 145. / 255., 145. / 255.);
+/// CPlayerItem::Paint: the portrait and avatar boxes (80 grey, two 1-pixel
+/// outlines), and the empty slot's and voice status's text (100 grey).
+const BOX_GREY: Color = Color::srgb(80. / 255., 80. / 255., 80. / 255.);
+const BOX_LINE: f32 = 2.;
+const EMPTY_GREY: Color = Color::srgb(100. / 255., 100. / 255., 100. / 255.);
 /// Chat box outline and divider (retail capture: grey ~60).
 const CHAT_LINE: Color = Color::srgb(64. / 255., 64. / 255., 64. / 255.);
 /// Player row: SurvivorListItem is 28 tall; rows are 32 apart. The first
@@ -516,37 +572,46 @@ pub(super) fn setup(
     // (20, 10), ImgPlayerPortrait (40, 0) 28 x 28, PnlGamerPic (72, 11)
     // 16 x 16, and the name drop-down (91, 12) with its ">" indicator.
     let voice = image(assets, images, "materials/vgui/icon_button_voice.vtf");
+    let ready = image(assets, images, "materials/vgui/icon_ready_no.vtf");
     for slot in 0..SLOTS {
         let y = ROW_Y + slot as f32 * ROW_STEP;
-        // Ready box: an empty grey square (nobody readies in a campaign lobby).
+        // ImgReady: icon_ready_no, players only (nobody readies in a
+        // campaign lobby).
+        commands.spawn((ImageNode::new(ready.clone()), r(ROW_X + 2., y + 8., 12., 12.), LobbySlotPart(slot), ChildOf(panel)));
+        // The voice status, drawn 100 grey.
         commands.spawn((
-            Node { border: UiRect::all(line_px(1.5)), ..r(ROW_X + 1.5, y + 8., 8., 8.) },
-            BorderColor::all(SLOT_GREY),
-            ChildOf(panel),
-        ));
-        commands.spawn((
-            ImageNode::new(voice.clone()).with_color(Color::srgb(150. / 255., 150. / 255., 150. / 255.)),
+            ImageNode::new(voice.clone()).with_color(EMPTY_GREY),
             r(ROW_X + 18., y + 6., 14., 14.),
             LobbySlotPart(slot),
             ChildOf(panel),
         ));
-        commands.spawn((ImageNode::default(), r(ROW_X + 40., y, 28., 28.), LobbySlotPortrait(slot), ChildOf(panel)));
-        // The avatar square (PnlGamerPic): grey until `avatars` puts the
-        // player's Steam picture in it.
-        let square = commands
-            .spawn((
-                Node { border: UiRect::all(line_px(1.)), ..r(ROW_X + 72., y + 6., 16., 16.) },
-                BackgroundColor(Color::srgb(0.17, 0.17, 0.17)),
-                BorderColor::all(Color::srgb(0.35, 0.35, 0.35)),
-                LobbySlotPart(slot),
-                ChildOf(panel),
-            ))
-            .id();
+        // The portrait and the avatar (centred on the row) in their boxes.
+        for (avatar, node) in [(false, r(ROW_X + 40., y, 28., 28.)), (true, r(ROW_X + 72., y + 6., 16., 16.))] {
+            let frame = commands
+                .spawn((
+                    Node { border: UiRect::all(px(BOX_LINE)), ..node },
+                    BorderColor::all(BOX_GREY),
+                    BackgroundColor(Color::NONE),
+                    LobbySlotBox { slot, avatar },
+                    ChildOf(panel),
+                ))
+                .id();
+            commands.spawn((
+                ImageNode { color: Color::NONE, ..default() },
+                Node { width: percent(100.), height: percent(100.), ..default() },
+                LobbySlotPicture { slot, avatar },
+                ChildOf(frame),
+            ));
+        }
+        // LblEmptySlotAd, drawn DefaultBold at 100 grey.
         commands.spawn((
-            ImageNode { color: Color::NONE, ..default() },
-            Node { width: percent(100.), height: percent(100.), ..default() },
-            LobbySlotAvatar(slot),
-            ChildOf(square),
+            Text::new("Player Slot Available"),
+            small(font, 21.7),
+            TextColor(EMPTY_GREY),
+            TextLayout::linebreak(bevy::text::LineBreak::NoWrap),
+            r(ROW_X + 91., y + 4., 180., 18.),
+            LobbySlotAd(slot),
+            ChildOf(panel),
         ));
         commands.spawn((
             Text::new(""),
@@ -763,6 +828,12 @@ pub(crate) fn chat_keys(
     if !lobby.joined && std::env::args().any(|a| a == "--capture-lobby") {
         let now = time.elapsed_secs_f64();
         open(&mut lobby, now);
+        // `--capture-lobby-members`: a chosen survivor, a Random and an open slot.
+        if std::env::args().any(|a| a == "--capture-lobby-members") {
+            lobby.members = [("Chosen", "Coach"), ("Random", "Nick"), ("Other", "Rochelle")].map(|(n, s)| (n.into(), s.into(), 0)).into();
+            lobby.member_ids = vec![0, 1, 2];
+            lobby.member_random = vec![false, true, false];
+        }
         let me = crate::game_chat::local_name();
         lobby.chat.push(crate::game_chat::compose(crate::game_chat::Mode::All, Team::Survivor, false, &me, "ready when you are", now));
     }
@@ -858,17 +929,11 @@ pub(crate) fn presentation(
         Option<&LobbyChatLine>,
         Option<&LobbyChatInput>,
     )>,
-    mut poster: Query<&mut ImageNode, (With<LobbyPoster>, Without<LobbySlotPortrait>)>,
-    mut portraits: Query<(&LobbySlotPortrait, &mut ImageNode, &mut Node), (Without<LobbyPoster>, Without<LobbySlotPart>)>,
-    mut parts: Query<(&LobbySlotPart, &mut Node), (Without<LobbySlotPortrait>, Without<LobbyDrop>)>,
+    mut poster: Query<&mut ImageNode, With<LobbyPoster>>,
+    mut parts: Query<(&LobbySlotPart, &mut Node), Without<LobbyDrop>>,
     start: Query<&Children, With<LobbyStartButton>>,
     mut colors: Query<&mut TextColor, Without<Glow>>,
-    mut assets: Local<Option<SourceAssets>>,
-    mut images: ResMut<Assets<Image>>,
-    mut portrait_cache: Local<std::collections::HashMap<String, Handle<Image>>>,
-    source: Option<Res<crate::game_ui::HudSource>>,
 ) {
-    use crate::campaign_settings::Survivor;
     if frontend.page != Page::Lobby {
         return;
     }
@@ -897,17 +962,16 @@ pub(crate) fn presentation(
                 n => summary.get((n - SUMMARY) as usize).cloned().unwrap_or_default(),
             }
         } else if let Some(slot) = slot {
-            // The name with the drop-down's ">" (ShowDropDownIndicator);
-            // L4D360UI_Lobby_EmptySlotAd on open slots.
+            // The name with the drop-down's ">" (ShowDropDownIndicator).
             if !lobby.members.is_empty() {
                 match lobby.members.get(slot.0) {
                     Some((name, _, _)) => format!("{name} >"),
-                    None => "Player Slot Available".to_string(),
+                    None => String::new(),
                 }
             } else if slot.0 == 0 {
                 format!("{me} >")
             } else {
-                "Player Slot Available".to_string()
+                String::new()
             }
         } else if let Some(chat) = chat {
             // Newest line at the bottom.
@@ -928,39 +992,7 @@ pub(crate) fn presentation(
             }
         }
     }
-    // Each player's survivor portrait (the HUD panel art). Offline the
-    // lobby holds just us.
-    let survivors: Vec<Option<Survivor>> = if lobby.members.is_empty() {
-        vec![Some(sel.survivor)]
-    } else {
-        lobby.members.iter().map(|(_, s, _)| Survivor::parse(s)).collect()
-    };
-    for (slot, mut image, mut node) in &mut portraits {
-        let survivor = survivors.get(slot.0).copied().flatten();
-        let display = if survivor.is_some() { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
-        let Some(survivor) = survivor else { continue };
-        let key = format!("s_panel_{}", survivor.character());
-        if !portrait_cache.contains_key(&key) {
-            if let Some(source) = &source {
-                if assets.is_none() {
-                    *assets = SourceAssets::new(&source.0, vec![]).ok();
-                }
-                if let Some(assets) = assets.as_mut() {
-                    let handle = super::image(assets, &mut images, &format!("materials/vgui/{key}.vtf"));
-                    portrait_cache.insert(key.clone(), handle);
-                }
-            }
-        }
-        if let Some(handle) = portrait_cache.get(&key) {
-            if image.image != *handle {
-                image.image = handle.clone();
-            }
-        }
-    }
-    let filled = survivors.len();
+    let filled = player_count(&lobby);
     for (part, mut node) in &mut parts {
         let display = if part.0 < filled { Display::Flex } else { Display::None };
         if node.display != display {
@@ -1060,9 +1092,8 @@ pub(crate) fn flyouts(
             }
         }
     }
-    // The portrait follows the entry under the pointer, else the survivor
-    // being played.
-    let key = hero_key(hovered.unwrap_or(Some(sel.survivor)));
+    // The portrait follows the entry under the pointer, else our choice.
+    let key = hero_key(hovered.unwrap_or(lobby.chosen.then_some(sel.survivor)));
     for (pictures, mut image) in &mut hero {
         if let Some(handle) = pictures.0.get(&key) {
             if image.image != *handle {
@@ -1077,16 +1108,26 @@ pub(crate) fn flyouts(
 #[derive(Default)]
 pub(crate) struct AvatarCache {
     images: std::collections::HashMap<u64, Handle<Image>>,
+    /// Lobby portraits by name (`hero_key`).
+    portraits: std::collections::HashMap<String, Handle<Image>>,
     last_try: Option<std::time::Instant>,
 }
 
-/// Shows each player's Steam avatar in their row (retail PnlGamerPic).
+/// The player rows' portraits and Steam avatars (retail ImgPlayerPortrait
+/// and PnlGamerPic), their boxes and the open slots' text.
 /// Steam may still be downloading an avatar; missing ones are retried about
-/// once a second. Without Steam or an avatar the grey square stays.
+/// once a second. Without Steam or an avatar the empty box stays.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn avatars(
     frontend: Res<Frontend>,
     lobby: Res<Lobby>,
-    mut slots: Query<(&LobbySlotAvatar, &mut ImageNode), (Without<LobbyPoster>, Without<LobbySlotPortrait>)>,
+    sel: Res<crate::campaign_settings::Selection>,
+    source: Option<Res<crate::game_ui::HudSource>>,
+    time: Res<Time<Real>>,
+    names: Query<(&LobbySlot, &Interaction)>,
+    mut slots: Query<(&LobbySlotPicture, &mut ImageNode), Without<LobbyPoster>>,
+    mut boxes: Query<(&LobbySlotBox, &mut BackgroundColor)>,
+    mut ads: Query<(&LobbySlotAd, &mut Node)>,
     mut images: ResMut<Assets<Image>>,
     mut cache: Local<AvatarCache>,
 ) {
@@ -1123,22 +1164,53 @@ pub(crate) fn avatars(
             cache.images.insert(id, images.add(image));
         }
     }
-    for (slot, mut node) in &mut slots {
-        let handle = ids.get(slot.0).and_then(|id| cache.images.get(id));
-        match handle {
+    // Portraits (the avatar table, gameui 101f79f0): the lobby art.
+    let players = player_count(&lobby);
+    let keys: Vec<String> = (0..players).map(|slot| hero_key(shown_survivor(&lobby, sel.survivor, slot))).collect();
+    for key in &keys {
+        if !cache.portraits.contains_key(key) {
+            if let Some(mut assets) = source.as_ref().and_then(|s| SourceAssets::new(&s.0, vec![]).ok()) {
+                let handle = super::image(&mut assets, &mut images, &format!("materials/vgui/{key}.vtf"));
+                cache.portraits.insert(key.clone(), handle);
+            }
+        }
+    }
+    let picture = |slot: usize, avatar: bool| -> Option<&Handle<Image>> {
+        if avatar {
+            ids.get(slot).and_then(|id| cache.images.get(id))
+        } else {
+            keys.get(slot).and_then(|key| cache.portraits.get(key))
+        }
+    };
+    // CPlayerItem::Paint (gameui 1004be70): a box with no picture is a
+    // hollow 2-pixel outline; with one it is filled and the picture drawn 2
+    // pixels inside it at 200, or pulsing 200 + 55 sin 4t under focus.
+    let pulse = 200. + 55. * (time.elapsed_secs() * 4.).sin();
+    for (part, mut node) in &mut slots {
+        let shade = if names.iter().any(|(n, i)| n.0 == part.slot && *i != Interaction::None) { pulse } else { 200. };
+        let color = match picture(part.slot, part.avatar) {
             Some(handle) => {
                 if node.image != *handle {
                     node.image = handle.clone();
                 }
-                if node.color != Color::WHITE {
-                    node.color = Color::WHITE;
-                }
+                Color::srgb(shade / 255., shade / 255., shade / 255.)
             }
-            None => {
-                if node.color != Color::NONE {
-                    node.color = Color::NONE;
-                }
-            }
+            None => Color::NONE,
+        };
+        if node.color != color {
+            node.color = color;
+        }
+    }
+    for (frame, mut fill) in &mut boxes {
+        let color = if picture(frame.slot, frame.avatar).is_some() { BOX_GREY } else { Color::NONE };
+        if fill.0 != color {
+            fill.0 = color;
+        }
+    }
+    for (ad, mut node) in &mut ads {
+        let display = if ad.0 < players { Display::None } else { Display::Flex };
+        if node.display != display {
+            node.display = display;
         }
     }
 }
@@ -1217,6 +1289,26 @@ mod tests {
         assert_eq!(hero_key(None), "select_random");
         assert_eq!(hero_key(Some(Survivor::Coach)), "s_panel_lobby_coach");
         assert_eq!(hero_key(Some(Survivor::Zoey)), "select_zoey");
+    }
+
+    #[test]
+    fn random_players_show_a_question_mark_and_hold_nobody() {
+        use crate::campaign_settings::Survivor;
+        let mut lobby = Lobby { joined: true, ..default() };
+        assert_eq!(hero_key(shown_survivor(&lobby, Survivor::Ellis, 0)), "select_random", "nobody chosen yet");
+        assert!(roll(&mut lobby, false, 1).is_some());
+        assert!(roll(&mut lobby, false, 2).is_none(), "once");
+        assert!(roll(&mut lobby, true, 2).is_some(), "again for the other cast");
+        lobby.chosen = true;
+        assert_eq!(hero_key(shown_survivor(&lobby, Survivor::Ellis, 0)), "s_panel_lobby_mechanic");
+        assert!(roll(&mut lobby, false, 3).is_none());
+        lobby.members = vec![("Host".into(), "Nick".into(), 0), ("Me".into(), "Ellis".into(), 0)];
+        lobby.member_ids = vec![0, 1];
+        lobby.my_id = 1;
+        lobby.member_random = vec![true, false];
+        assert_eq!(shown_survivor(&lobby, Survivor::Ellis, 0), None);
+        assert_eq!(shown_survivor(&lobby, Survivor::Ellis, 1), Some(Survivor::Ellis));
+        assert_eq!(pick_character(&lobby, false, 0, 0), Some(Survivor::Nick), "a Random player does not hold Nick");
     }
 
     #[test]

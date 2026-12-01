@@ -744,7 +744,7 @@ mod tests {
         world.run_system_once(team_names).unwrap();
         assert_eq!(world.get::<Text>(overhead).unwrap().0, "Coach");
         world.resource_mut::<Session>().core.members.push(crate::multiplayer::Member {
-            id: 7, name: "Steam Friend 🎮".into(), survivor: "Coach".into(), steam: 76561190000000007,
+            id: 7, name: "Steam Friend 🎮".into(), survivor: "Coach".into(), random: false, steam: 76561190000000007,
         });
         world.resource_mut::<NetPlay>().tracks.insert(7, Track { survivor: "Coach".into(), ..default() });
         for expected in ["Steam Friend 🎮", "Renamed Friend"] {
