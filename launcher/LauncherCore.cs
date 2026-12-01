@@ -193,6 +193,17 @@ namespace L4D2R.Launcher
             if (!Path.IsPathRooted(target)) target = Path.Combine(Root, target);
             return Path.GetFullPath(Path.Combine(target, "release/l4d2-rewrite.exe"));
         }
+        private bool updating;
+        /// Brings the source up to GitHub main; see SourceUpdater.
+        internal async Task UpdateAsync(Action<string> log)
+        {
+            if (BuildProcess != null || updating) throw new InvalidOperationException("A build is already running.");
+            if (Running()) throw new InvalidOperationException("Close the game before rebuilding it.");
+            Cancelled = false; updating = true;
+            try { await Task.Run(() => new SourceUpdater(Root, log, () => Cancelled).Run()); }
+            finally { updating = false; }
+            if (Cancelled) throw new OperationCanceledException("Build cancelled. Your previous playable build is kept.");
+        }
         internal async Task BuildAsync(Action<string> log, string testTool = null, string testArguments = null)
         {
             if (BuildProcess != null) throw new InvalidOperationException("A build is already running.");
@@ -288,6 +299,7 @@ namespace L4D2R.Launcher
         }
         internal void CancelBuild()
         {
+            if (updating) Cancelled = true;
             Process process = BuildProcess;
             if (process == null) return;
             Cancelled = true;

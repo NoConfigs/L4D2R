@@ -103,6 +103,50 @@ namespace L4D2R.Launcher
             }
             catch (Exception error) { Files.Write(report, "FAIL " + error); return 1; }
         }
+        /// The updater against in-memory archives: no network, no real source.
+        private static void Updates(string fixture)
+        {
+            string root = Path.Combine(fixture, "source"), a = new string('a', 40), b = new string('b', 40);
+            Action<string, string> put = (p, t) => Files.Write(Path.Combine(root, p), t);
+            Func<string, string> get = p => Files.Read(Path.Combine(root, p));
+            Func<string[], byte[]> zip = files =>
+            {
+                using (var memory = new MemoryStream())
+                {
+                    using (var archive = new System.IO.Compression.ZipArchive(memory, System.IO.Compression.ZipArchiveMode.Create, true))
+                        for (int i = 0; i < files.Length; i += 2)
+                            using (var w = new StreamWriter(archive.CreateEntry("L4D2R-x/" + files[i]).Open())) w.Write(files[i + 1]);
+                    return memory.ToArray();
+                }
+            };
+            bool cancel = false;
+            Action<string, byte[]> run = (commit, data) => new SourceUpdater(root, s => { }, () => cancel) { Latest = () => commit, Archive = c => data }.Run();
+            Func<Action, bool> throws = action => { try { action(); return false; } catch (InvalidOperationException) { return true; } };
+            put("Cargo.toml", "v0"); put("src/main.rs", "same\r\n"); put("README.md", "mine");
+            run(a, zip(new[] { "Cargo.toml", "v1", "src/main.rs", "same\n", "src/edit.rs", "e1", "src/gone.rs", "g", "README.md", "public" }));
+            Assert(get("Cargo.toml") == "v1" && get("src/gone.rs") == "g", "First update replaces old files and adds new ones");
+            Assert(get("src/main.rs") == "same\r\n" && get("README.md") == "mine", "Line endings and the local README are left alone");
+            Assert(Directory.GetFiles(Path.Combine(root, "local-research/source-backups"), "Cargo.toml", SearchOption.AllDirectories).Any(f => Files.Read(f) == "v0"), "Replaced file backed up");
+            put("src/edit.rs", "local edit"); put("src/own.rs", "own");
+            run(a, null); // same commit: no download
+            string[] next = { "Cargo.toml", "v2", "src/main.rs", "same\n", "src/edit.rs", "e1", "src/new.rs", "n" };
+            string before = get("runtime/source-sync.txt");
+            cancel = true;
+            try { run(b, zip(next)); throw new Exception("Cancelled update applied"); } catch (OperationCanceledException) { }
+            cancel = false;
+            Assert(throws(() => run(b, zip(new[] { "Cargo.toml", "v2", "src/main.rs", "same", "src/edit.rs", "e2" }))), "Edited on both sides stops");
+            Assert(throws(() => run(b, zip(new[] { "Cargo.toml", "v2", "src/main.rs", "same\n", "src/edit.rs", "e1", "src/own.rs", "theirs" }))), "New upstream file does not replace a local one");
+            Assert(throws(() => run(b, zip(new[] { "Cargo.toml", "v2", "src/main.rs", "same\n", "src/edit.rs", "e1", "../outside.rs", "x" }))), "Path escape refused");
+            Assert(throws(() => run(b, new byte[] { 1, 2, 3 })), "Damaged download refused");
+            using (File.Open(Path.Combine(root, "src/gone.rs"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                bool failed = false; try { run(b, zip(next)); } catch (IOException) { failed = true; }
+                Assert(failed && get("Cargo.toml") == "v1" && !File.Exists(Path.Combine(root, "src/new.rs")), "Failed write rolls back");
+            }
+            Assert(get("Cargo.toml") == "v1" && get("runtime/source-sync.txt") == before && !File.Exists(Path.Combine(fixture, "outside.rs")), "Refused updates change nothing");
+            run(b, zip(next));
+            Assert(get("Cargo.toml") == "v2" && get("src/new.rs") == "n" && get("src/edit.rs") == "local edit" && get("src/own.rs") == "own" && !File.Exists(Path.Combine(root, "src/gone.rs")), "Update keeps local edits and removes dropped files");
+        }
         internal static int Run()
         {
             string project = Path.GetDirectoryName(Application.ExecutablePath);
@@ -189,6 +233,9 @@ namespace L4D2R.Launcher
                 Assert(service.BuildOutput() == Path.GetFullPath(Path.Combine(fixture, "absolute target/release/l4d2-rewrite.exe")), "Absolute Cargo target override");
                 Environment.SetEnvironmentVariable("CARGO_TARGET_DIR", null);
                 report.Add("PASS Cargo target directory overrides");
+
+                Updates(fixture);
+                report.Add("PASS source update: local edits kept; conflicts, cancellation, damage, rollback and path escapes");
 
                 using (var form = new LauncherForm(fixture))
                 {

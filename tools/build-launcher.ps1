@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $launcherCompiler)) {
 }
 if (-not (Test-Path -LiteralPath $launcherCompiler)) { throw 'The launcher compiler requires the Windows .NET Framework 4.x development compiler.' }
 $launcherSources = Get-ChildItem -LiteralPath (Join-Path $launcherRoot 'launcher') -Filter '*.cs' -File | Select-Object -ExpandProperty FullName
-& $launcherCompiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$OutputPath" "/win32manifest:$(Join-Path $launcherRoot 'launcher/app.manifest')" "/win32icon:$(Join-Path $launcherRoot 'launcher/app.ico')" "/resource:$(Join-Path $launcherRoot 'launcher/assets/logo.png'),L4D2R.Launcher.logo.png" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Core.dll $launcherSources
+& $launcherCompiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$OutputPath" "/win32manifest:$(Join-Path $launcherRoot 'launcher/app.manifest')" "/win32icon:$(Join-Path $launcherRoot 'launcher/app.ico')" "/resource:$(Join-Path $launcherRoot 'launcher/assets/logo.png'),L4D2R.Launcher.logo.png" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Core.dll /reference:System.IO.Compression.dll $launcherSources
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
 Write-Host "Launcher created: $OutputPath"
 if ($Test) {

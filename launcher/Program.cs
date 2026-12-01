@@ -43,7 +43,7 @@ namespace L4D2R.Launcher
         private readonly ComboBox apkMode = new ChoiceBox();
         private readonly CheckBox apkInstall = new ModernSwitch();
         private readonly Panel androidPage = new Panel();
-        private readonly CheckBox lab = new ModernSwitch(), vsync = new ModernSwitch(), fps = new ModernSwitch();
+        private readonly CheckBox lab = new ModernSwitch(), update = new ModernSwitch(), vsync = new ModernSwitch(), fps = new ModernSwitch();
         private readonly Label status = new Label();
         private readonly RichTextBox log = new RichTextBox();
         private readonly Panel tabs = new Panel();
@@ -155,14 +155,17 @@ namespace L4D2R.Launcher
             videoLayout.Controls.Add(new Label { Text = "Applies on the next launch. MSAA falls back to the highest level your GPU supports.", Dock = DockStyle.Fill, Font = Theme.Body(9), ForeColor = Theme.Disabled, BackColor = Color.Transparent, TextAlign = ContentAlignment.BottomLeft }, 0, 2);
 
             // Build log page.
-            var logLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, BackColor = Color.Transparent };
+            var logLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, BackColor = Color.Transparent };
             logLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48)); logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            logLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             logLayout.Controls.Add(new SectionTitle("Build log") { Dock = DockStyle.Fill, Margin = Padding.Empty }, 0, 0);
             var logFrame = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(12, 10, 6, 8), Margin = new Padding(0, 6, 0, 0) };
             logFrame.Paint += (s, e) => { using (var pen = new Pen(Theme.Border)) e.Graphics.DrawRectangle(pen, 0, 0, logFrame.Width - 1, logFrame.Height - 1); };
             log.Dock = DockStyle.Fill; log.ReadOnly = true; log.BackColor = Theme.Card; log.ForeColor = Theme.Muted; log.BorderStyle = BorderStyle.None; log.Font = new Font("Consolas", 9);
-            log.Text = "Build output appears here.\n\nThe saved build is reused each time you play. Rebuild compiles updated source.";
-            logFrame.Controls.Add(log); logLayout.Controls.Add(logFrame, 0, 1); logPage.Controls.Add(logLayout);
+            log.Text = "Build output appears here.\n\nThe saved build is reused each time you play. Rebuild gets the newest source from GitHub, keeps your local edits, then compiles it.";
+            logFrame.Controls.Add(log); logLayout.Controls.Add(logFrame, 0, 1);
+            update.Text = "Update from GitHub before building"; update.Checked = true; update.Dock = DockStyle.Fill; logLayout.Controls.Add(update, 0, 2);
+            logPage.Controls.Add(logLayout);
 
             // Footer: status line, then the actions with PLAY on the right.
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0), BackColor = Color.Transparent };
@@ -308,6 +311,10 @@ namespace L4D2R.Launcher
                 service.SaveGame(game.Text); SaveSettings(); busy = true; save.Visible = rebuild.Visible = false;
                 play.Enabled = rebuild.Enabled = save.Enabled = videoPage.Enabled = game.Enabled = browse.Enabled = detect.Enabled = lab.Enabled = false;
                 cancel.Visible = cancel.Enabled = true; SelectPage(logPage); log.Clear(); SetStatus("Building… you can follow progress below.", false);
+                update.Enabled = false;
+                if (update.Checked) { SetStatus("Getting the newest source from GitHub…", false); await service.UpdateAsync(AppendLog); }
+                else AppendLog("Update from GitHub is off: building the source in this folder as it is.");
+                SetStatus("Building… you can follow progress below.", false);
                 await service.BuildAsync(AppendLog);
                 SetStatus(fromPlay ? "Build complete. Starting game…" : "Build complete. Ready to play.", false); return true;
             }
@@ -315,7 +322,7 @@ namespace L4D2R.Launcher
             catch (Exception ex) { Error(ex); return false; }
             finally
             {
-                busy = false; cancel.Visible = false; save.Visible = rebuild.Visible = true; lab.Enabled = true;
+                busy = false; cancel.Visible = false; save.Visible = rebuild.Visible = true; lab.Enabled = update.Enabled = true;
                 bool valid = Installation.Resolve(game.Text) != null;
                 play.Text = service.Built ? "Play" : "Build & play"; play.Enabled = rebuild.Enabled = valid;
                 save.Enabled = videoPage.Enabled = game.Enabled = browse.Enabled = detect.Enabled = true;
