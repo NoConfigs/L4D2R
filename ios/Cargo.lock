@@ -4003,12 +4003,14 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "cc",
+ "cpal",
  "crc32fast",
  "glam 0.30.10",
  "half",
  "l4d2-formats",
  "l4d2r-game-core",
  "l4d2r-steam-installer",
+ "l4d2r-xbox-link",
  "mimalloc",
  "serde_json",
  "tokio",
@@ -4025,6 +4027,13 @@ dependencies = [
  "steam-cdn",
  "steam-vent",
  "tokio",
+]
+
+[[package]]
+name = "l4d2r-xbox-link"
+version = "0.1.0"
+dependencies = [
+ "num-bigint 0.4.8",
 ]
 
 [[package]]
