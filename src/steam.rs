@@ -386,6 +386,29 @@ mod imp {
             s.client.friends().activate_invite_dialog(LobbyId::from_raw(lobby));
         }
     }
+    /// FRIENDS: the Steam friends list as (name, status), online first.
+    pub fn friends() -> Vec<(String, String)> {
+        use steamworks::{FriendFlags, FriendState};
+        let Some(s) = steam() else { return Vec::new() };
+        let mut list: Vec<(u8, String, String)> = s
+            .client
+            .friends()
+            .get_friends(FriendFlags::IMMEDIATE)
+            .into_iter()
+            .map(|f| {
+                let (rank, status) = match (f.game_played().is_some(), f.state()) {
+                    (true, _) => (0, "In-Game"),
+                    (_, FriendState::Offline | FriendState::Invisible) => (2, "Offline"),
+                    (_, FriendState::Away | FriendState::Snooze) => (1, "Away"),
+                    (_, FriendState::Busy) => (1, "Busy"),
+                    _ => (1, "Online"),
+                };
+                (rank, f.name(), status.to_string())
+            })
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        list.into_iter().map(|(_, n, s)| (n, s)).collect()
+    }
     /// Steam overlay on another player ("chat" for Send Message,
     /// "steamid" for View Steam ID: the lobby player flyout).
     pub fn overlay_to_user(dialog: &str, user: u64) {
@@ -446,6 +469,9 @@ mod imp {
     pub fn invite(_: u64) {}
     pub fn set_presence(_: Option<u64>) {}
     pub fn overlay_to_user(_: &str, _: u64) {}
+    pub fn friends() -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Lobby data "game" of rewrite lobbies (app 480 is shared by many games).

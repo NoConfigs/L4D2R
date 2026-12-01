@@ -46,6 +46,10 @@ pub enum Page {
     /// JOIN A GAME: LAN and Steam games (retail foundgames.res;
     /// game_browser.rs).
     Browser,
+    /// EXTRAS > Credits: credits.txt from the install (menu_extras.rs).
+    Credits,
+    /// ACHIEVEMENTS: the game's achievements (menu_extras.rs).
+    Achievements,
 }
 impl Frontend {
     #[cfg(test)]
@@ -147,6 +151,10 @@ pub(crate) enum ButtonAction {
     LobbyPlayer(u8),
     /// Lobby player flyout: 0 Send Message, 1 View Steam ID, 3 Kick Player.
     LobbyPlayerCmd(u8),
+    /// EXTRAS flyout: Credits.
+    Credits,
+    /// Main menu / pause ACHIEVEMENTS.
+    Achievements,
     /// Main menu JOIN A GAME.
     Browser,
     /// A game row in JOIN A GAME (a second press joins it).
@@ -154,6 +162,8 @@ pub(crate) enum ButtonAction {
     /// JOIN A GAME: JOIN GAME on the selected row.
     BrowserJoin,
 }
+#[path = "menu_extras.rs"]
+pub(crate) mod extras;
 #[path = "game_lobby.rs"]
 pub(crate) mod lobby;
 #[path = "game_browser.rs"]
@@ -205,6 +215,10 @@ pub(crate) struct MenuArt {
     /// Each mode's big picture with its border on it: [unfocused, focused].
     framed: Vec<[Handle<Image>; 2]>,
     chapters: std::collections::HashMap<String, Handle<Image>>,
+}
+/// The carousel name of mode `index` ("CAMPAIGN", "VERSUS").
+pub(crate) fn mode_name(index: usize) -> &'static str {
+    MODES[index % MODES.len()].0
 }
 const MODES: [(&str, &str); 8] = [
     ("CAMPAIGN", "campaign"),
@@ -359,6 +373,8 @@ fn label_size(action: ButtonAction) -> f32 {
             | ButtonAction::LobbyInvite
             | ButtonAction::LobbyStart
             | ButtonAction::LobbyCharacter(_)
+            | ButtonAction::Select(_)
+            | ButtonAction::Choose(..)
             | ButtonAction::LobbyPlayerCmd(_)
             | ButtonAction::BrowserJoin
             | ButtonAction::SetDifficulty(_)
@@ -633,6 +649,7 @@ pub fn hybrid_paint(
     buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>), With<Hybrid>>,
     mut texts: Query<(&mut TextColor, &ComputedNode, Has<Glow>)>,
     game_lobby: Option<Res<lobby::Lobby>>,
+    selection: Option<Res<crate::campaign_settings::Selection>>,
     mut open_parts: Query<&mut Node, (With<OpenPart>, Without<Blotch>)>,
     mut blotches: Query<&mut Node, (With<Blotch>, Without<OpenPart>)>,
 ) {
@@ -647,15 +664,31 @@ pub fn hybrid_paint(
             && matches!(a.0, ButtonAction::Audio | ButtonAction::Video | ButtonAction::TouchHud | ButtonAction::Glows)
     });
     let lobby_open = game_lobby.as_ref().and_then(|l| l.open);
+    // Map select: the open drop-down, and its flyout's focus: the chosen
+    // entry until the pointer is on another (retail InitialFocus).
+    let map_open = selection.as_ref().filter(|_| frontend.page == Page::Campaign).and_then(|s| s.open);
+    let map_hover = buttons.iter().any(|(i, a, _, _)| {
+        matches!(i, Interaction::Hovered | Interaction::Pressed) && matches!(a.0, ButtonAction::Choose(f, _) if Some(f) == map_open)
+    });
+    let map_focus = match (map_open, selection.as_ref()) {
+        (Some(field), Some(sel)) if !map_hover => {
+            let access = game_lobby.as_ref().map_or(lobby::Access::Public, |l| l.access);
+            Some((field, map_select_current(sel, access, field)))
+        }
+        _ => None,
+    };
     let lobby_guest = game_lobby.as_ref().is_some_and(|l| l.client);
     for (interaction, action, children, leader_only) in &buttons {
         let open = matches!(action.0, ButtonAction::Options) && frontend.page == Page::Options
             || matches!(action.0, ButtonAction::Vote) && frontend.page == Page::Vote
-            || matches!(action.0, ButtonAction::LobbyDrop(d) if Some(d) == lobby_open) && frontend.page == Page::Lobby;
+            || matches!(action.0, ButtonAction::Extras) && frontend.page == Page::Extras
+            || matches!(action.0, ButtonAction::LobbyDrop(d) if Some(d) == lobby_open) && frontend.page == Page::Lobby
+            || matches!(action.0, ButtonAction::Select(f) if Some(f) == map_open);
         // Lobby guests: the leader's buttons are disabled (no focus glow).
         let disabled = leader_only && lobby_guest;
         let focused = !disabled && matches!(interaction, Interaction::Hovered | Interaction::Pressed)
-            || matches!(action.0, ButtonAction::Video) && frontend.page == Page::Options && !flyout_hover;
+            || matches!(action.0, ButtonAction::Video) && frontend.page == Page::Options && !flyout_hover
+            || matches!(action.0, ButtonAction::Choose(f, i) if Some((f, i)) == map_focus);
         let (grey, blur) = if open {
             (200., 30.)
         } else if focused {
@@ -699,7 +732,7 @@ pub fn hybrid_paint(
     }
 }
 /// ADD-ONS & MODS content: two tabs (Steam add-ons placeholder, mods list).
-fn addons_page(commands: &mut Commands, panel: Entity, font: &Handle<Font>) {
+fn addons_page(commands: &mut Commands, panel: Entity, font: &Handle<Font>, root: &std::path::Path) {
     let text = |commands: &mut Commands, parent: Entity, value: &str, size: f32, color: Color, node: Node| {
         commands.spawn((
             Text::new(value),
@@ -723,12 +756,11 @@ fn addons_page(commands: &mut Commands, panel: Entity, font: &Handle<Font>) {
         ));
     }
     let grey = Color::srgb(0.7, 0.7, 0.7);
-    // Steam add-ons (placeholder).
+    // Steam add-ons: the ones the game has installed.
     let steam = commands
         .spawn((rect(0., 0., 1280., 463.), AddonsPanel(0), ChildOf(panel)))
         .id();
-    text(commands, steam, "No Steam add-ons installed.", 21., Color::WHITE, rect(150., 200., 900., 30.));
-    text(commands, steam, "Steam Workshop add-on support is coming later.", 17., grey, rect(150., 235., 900., 26.));
+    extras::steam_addons(commands, steam, font, root);
     // Mods.
     let mods = commands
         .spawn((rect(0., 0., 1280., 463.), AddonsPanel(1), ChildOf(panel)))
@@ -994,7 +1026,7 @@ pub fn setup(
         ("OPTIONS", ButtonAction::Options),
         ("ADD-ONS & MODS", ButtonAction::Addons),
         ("EXTRAS", ButtonAction::Extras),
-        ("ACHIEVEMENTS", ButtonAction::Extras),
+        ("ACHIEVEMENTS", ButtonAction::Achievements),
     ];
     if cfg!(target_os = "ios") {
         home_buttons.push(("GAME FILES", ButtonAction::GameFiles));
@@ -1028,6 +1060,8 @@ pub fn setup(
         Page::Advanced,
         Page::Addons,
         Page::Friends,
+        Page::Credits,
+        Page::Achievements,
     ] {
         let panel = commands
             .spawn((
@@ -1042,6 +1076,17 @@ pub fn setup(
                 ChildOf(root),
             ))
             .id();
+        if page == Page::Extras {
+            // Retail ExtrasFlyout.res at the EXTRAS button's top right (the
+            // fifth home entry; see the home list's layout).
+            let place = if crate::game::ui_fit::touch_build() {
+                (150. + 570. + 300., 369., 38.)
+            } else {
+                (150. + 270., 369. + 30. * 4., 30.)
+            };
+            extras::extras_flyout(&mut commands, panel, &font, place);
+            continue;
+        }
         if page == Page::Vote {
             // The flyout opens at the CALL A VOTE button's top right; the
             // button itself paints the open state (`Hybrid`).
@@ -1234,7 +1279,7 @@ pub fn setup(
             ));
             for (label, y, action) in [
                 ("RETURN TO GAME", 201., ButtonAction::Resume),
-                ("ACHIEVEMENTS", 386., ButtonAction::Extras),
+                ("ACHIEVEMENTS", 386., ButtonAction::Achievements),
                 ("OPTIONS", 423., ButtonAction::Options),
                 ("CALL A VOTE", 275., ButtonAction::Vote),
                 ("EXIT TO MAIN MENU", 479., ButtonAction::Home),
@@ -1293,6 +1338,8 @@ pub fn setup(
             Page::Advanced => "ADVANCED VIDEO",
             Page::Addons => "ADD-ONS & MODS",
             Page::Friends => "FRIENDS",
+            Page::Credits => "CREDITS",
+            Page::Achievements => "ACHIEVEMENTS",
             _ => "EXTRAS",
         };
         commands.spawn((
@@ -1313,9 +1360,11 @@ pub fn setup(
             } else if page == Page::Addons {
                 "Steam add-ons and local mods."
             } else if page == Page::Friends {
-                "Friends who play the rewrite and their status."
+                "Your Steam friends and what they are doing."
+            } else if page == Page::Credits {
+                "The people who made Left 4 Dead 2."
             } else {
-                "Campaign mode is available locally."
+                "Achievements from your copy of the game. Unlocks are not recorded yet."
             }),
             TextFont {
                 font: bevy::text::FontSource::Handle(font.clone()),
@@ -1473,20 +1522,13 @@ pub fn setup(
                 );
             }
         } else if page == Page::Addons {
-            addons_page(&mut commands, panel, &font);
+            addons_page(&mut commands, panel, &font, &source.0);
         } else if page == Page::Friends {
-            // Placeholder until the friends book is connected to the menu.
-            commands.spawn((
-                Text::new("No friends yet."),
-                TextFont {
-                    font: bevy::text::FontSource::Handle(font.clone()),
-                    font_size: FontSize::Vh((21.) / 7.2),
-                    ..default()
-                },
-                TextColor(Color::srgb(0.6, 0.6, 0.6)),
-                rect(335., 180., 600., 35.),
-                ChildOf(panel),
-            ));
+            extras::friends_content(&mut commands, panel, &font);
+        } else if page == Page::Credits {
+            extras::credits_content(&mut commands, panel, &font, &mut assets);
+        } else if page == Page::Achievements {
+            extras::achievements_content(&mut commands, panel, &font, &mut assets, &mut images);
         } else if page == Page::Audio {
             commands.spawn((
                 Text::new("MASTER VOLUME"),
@@ -1814,13 +1856,10 @@ pub fn update(
                 frontend.mode = (frontend.mode + MODES.len() - 1) % MODES.len()
             }
             ButtonAction::Campaign => {
-                // Campaign and Survival pick a map on the campaign page
-                // (survival.rs swaps in the Survival map list).
-                if frontend.mode == 0 || frontend.mode == crate::survival::MODE_INDEX {
-                    frontend.page = Page::Campaign;
-                } else {
-                    frontend.page = Page::Extras;
-                }
+                // Every mode picks its map on the map select page, then
+                // creates a lobby (retail gamesettings_<mode>create);
+                // survival.rs swaps in the Survival map list.
+                frontend.page = Page::Campaign;
             }
             ButtonAction::Options => {
                 frontend.page = if frontend.page == Page::Options {
@@ -1901,7 +1940,13 @@ pub fn update(
             ButtonAction::Video => frontend.page = Page::Video,
             ButtonAction::TouchHud => frontend.page = Page::Touch,
             ButtonAction::Glows => frontend.page = Page::Glow,
-            ButtonAction::Extras => frontend.page = Page::Extras,
+            // EXTRAS opens its flyout over the main menu (a second press
+            // closes it), like OPTIONS.
+            ButtonAction::Extras => {
+                frontend.page = if frontend.page == Page::Extras { Page::Home } else { Page::Extras }
+            }
+            ButtonAction::Credits => frontend.page = Page::Credits,
+            ButtonAction::Achievements => frontend.page = Page::Achievements,
             ButtonAction::Friends => frontend.page = Page::Friends,
             ButtonAction::Addons => frontend.page = Page::Addons,
             ButtonAction::GameFiles => {
@@ -2062,6 +2107,15 @@ pub fn update(
                     } else {
                         Some(field)
                     };
+                }
+            }
+            ButtonAction::Choose(ACCESS_FIELD, index) => {
+                // Map select PERMISSIONS: the lobby opens with this access.
+                if let Some(l) = game_lobby.as_mut() {
+                    l.access = lobby::Access::FLYOUT[index.min(lobby::Access::FLYOUT.len() - 1)];
+                }
+                if let Some(sel) = selection.as_mut() {
+                    sel.open = None;
                 }
             }
             ButtonAction::Choose(field, index) => {
@@ -2264,6 +2318,7 @@ pub fn presentation(
     for (page, mut node) in &mut pages {
         let display = if frontend.page == page.0
             || (frontend.page == Page::Vote && page.0 == Page::Pause)
+            || (frontend.page == Page::Extras && page.0 == Page::Home)
             || (frontend.page == Page::Options
                 && page.0
                     == if frontend.started {
@@ -2445,8 +2500,14 @@ pub(crate) struct CampaignPreview;
 pub(crate) struct Flyout(usize);
 #[derive(Component)]
 pub(crate) struct ChoiceRow(usize, usize);
+/// A map select drop-down button (field), narrowed to wideatopen while open.
 #[derive(Component)]
-pub(crate) struct ChoiceLabel(usize, usize);
+pub(crate) struct CampaignDrop(usize);
+/// Map select field of the PERMISSIONS drop-down (lobby::Access::FLYOUT).
+pub(crate) const ACCESS_FIELD: usize = 4;
+/// Flyout entries allocated for campaigns and chapters.
+const CAMPAIGN_ROWS: usize = 16;
+const CHAPTER_ROWS: usize = 8;
 #[derive(Component)]
 pub(crate) struct LaunchError;
 fn campaign_setup(
@@ -2498,102 +2559,51 @@ fn campaign_setup(
         rect(707.5, 169.5, 369., 184.5),
         ChildOf(panel),
     ));
-    let arrow = image(assets, images, "materials/vgui/icon_arrow_down.vtf");
-    for field in 0..4 {
-        let y = 172.5 + field as f32 * 30.;
-        let button = commands
-            .spawn((
-                Button,
-                rect(265., y, 420., 29.),
-                Action(ButtonAction::Select(field)),
-                BackgroundColor(Color::NONE),
-                ChildOf(panel),
-            ))
-            .id();
-        commands.spawn((
-            Text::new(""),
-            TextFont {
-                font: bevy::text::FontSource::Handle(font.clone()),
-                font_size: FontSize::Vh((22.) / 7.2),
-                ..default()
-            },
-            CampaignLabel(field),
-            ChildOf(button),
-        ));
-        commands.spawn((
-            ImageNode::new(arrow.clone()),
-            rect(398., 3., 18., 18.),
-            ChildOf(button),
-        ));
-        let list = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: vh((265.) / 7.2),
-                    top: vh((y + 29.) / 7.2),
-                    width: vh((420.) / 7.2),
-                    flex_direction: FlexDirection::Column,
-                    display: Display::None,
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.08, 0.08, 0.08)),
-                GlobalZIndex(120),
-                Flyout(field),
-                ChildOf(panel),
-            ))
-            .id();
-        for index in 0..if field == 0 {
-            14
-        } else if field == 1 {
-            8
-        } else {
-            4
-        } {
-            let row = commands
-                .spawn((
-                    Button,
-                    Node {
-                        width: percent(100.),
-                        height: vh((28.) / 7.2),
-                        min_height: vh((28.) / 7.2),
-                        padding: UiRect::horizontal(vh((8.) / 7.2)),
-                        ..default()
-                    },
-                    Action(ButtonAction::Choose(field, index)),
-                    ChoiceRow(field, index),
-                    BackgroundColor(Color::NONE),
-                    ChildOf(list),
-                ))
-                .id();
-            commands.spawn((
-                Text::new(""),
-                TextFont {
-                    font: bevy::text::FontSource::Handle(font.clone()),
-                    font_size: FontSize::Vh((21.) / 7.2),
-                    ..default()
-                },
-                ChoiceLabel(field, index),
-                ChildOf(row),
-            ));
+    // The drop-downs (gamesettings_coopcreate.res, PC): CAMPAIGN y 115,
+    // DIFFICULTY 135, PERMISSIONS 155, then CHAPTER in the row the server
+    // type uses (we always host); 280 x 15 at c-250. Each opens its flyout at
+    // the top right of the button once it has narrowed to wideatopen 160.
+    for (field, y, rows) in [
+        (0usize, 115., CAMPAIGN_ROWS),
+        (2, 135., 4),
+        (ACCESS_FIELD, 155., lobby::Access::FLYOUT.len()),
+        (1, 175., CHAPTER_ROWS),
+    ] {
+        let button = hybrid_button(commands, panel, "", font, rect(265., 1.5 * y, 420., 22.5), ButtonAction::Select(field), Hybrid::Main);
+        commands.entity(button).insert(CampaignDrop(field));
+        commands.entity(button).insert(CampaignLabel(field));
+        // Flyout panels are 156 wide and five lines taller than their
+        // entries (DropDownMission / DropDownDifficulty / DropDownChapter).
+        let flyout = flyout_panel(
+            commands,
+            panel,
+            Node { display: Display::None, ..rect(505., 1.5 * y, 234., 30. * rows as f32 + 7.5) },
+            22.5,
+        );
+        commands.entity(flyout).insert((Flyout(field), GlobalZIndex(120)));
+        for index in 0..rows {
+            let row = hybrid_button(
+                commands,
+                flyout,
+                "",
+                font,
+                rect(12., FLYOUT_TEXT + 4.5 + index as f32 * 30., 210., 30.),
+                ButtonAction::Choose(field, index),
+                Hybrid::Flyout,
+            );
+            commands.entity(row).insert(ChoiceRow(field, index));
         }
     }
-    // Retail gamesettings_coopcreate: settings first, then the lobby.
-    button(
-        commands,
-        panel,
-        "CREATE LOBBY",
-        font,
-        rect(265., 292.5, 420., 29.),
-        ButtonAction::CreateLobby,
-    );
-    button(
-        commands,
-        panel,
-        "‹ BACK",
-        font,
-        rect(265., 322.5, 420., 29.),
-        ButtonAction::Back,
-    );
+    // CREATE LOBBY (c-250/195, the forward arrow at c-265) and BACK
+    // (c-250/215, the back arrow).
+    for (icon, label, y, action) in [
+        ("icon_button_arrow_right", "CREATE LOBBY", 195., ButtonAction::CreateLobby),
+        ("icon_button_arrow_left", "BACK", 215., ButtonAction::Back),
+    ] {
+        let icon = image(assets, images, &format!("materials/vgui/{icon}.vtf"));
+        commands.spawn((ImageNode::new(icon), rect(242.5, 1.5 * y, 22.5, 22.5), ChildOf(panel)));
+        hybrid_button(commands, panel, label, font, rect(265., 1.5 * y, 330., 22.5), action, Hybrid::Flyout);
+    }
     commands.spawn((
         Text::new(""),
         TextFont {
@@ -2633,72 +2643,66 @@ fn choose_setting(
     sel.open = None;
     sel.error.clear();
 }
+#[allow(clippy::too_many_arguments)]
 pub fn campaign_presentation(
     frontend: Res<Frontend>,
     sel: Res<crate::campaign_settings::Selection>,
     catalog: Res<crate::campaign_settings::Catalog>,
+    game_lobby: Option<Res<lobby::Lobby>>,
     art: Res<MenuArt>,
-    mut text: Query<(
-        &mut Text,
-        Option<&CampaignLabel>,
-        Option<&ChoiceLabel>,
-        Option<&LaunchError>,
-    )>,
-    mut flyouts: Query<(&Flyout, &mut Node), Without<ChoiceRow>>,
-    mut rows: Query<(&ChoiceRow, &mut Node), Without<Flyout>>,
+    mut errors: Query<&mut Text, With<LaunchError>>,
+    mut labels: Query<&mut Text, Without<LaunchError>>,
+    mut drops: Query<(&CampaignLabel, &Children, &mut Node), (Without<Flyout>, Without<ChoiceRow>)>,
+    mut flyouts: Query<(&Flyout, &mut Node), (Without<ChoiceRow>, Without<CampaignLabel>)>,
+    mut rows: Query<(&ChoiceRow, &Children, &mut Node), (Without<Flyout>, Without<CampaignLabel>)>,
     mut previews: Query<&mut ImageNode, With<CampaignPreview>>,
 ) {
-    use crate::campaign_settings::{Difficulty, Survivor};
     if frontend.page != Page::Campaign {
         return;
     }
     let c = &catalog.campaigns[sel.campaign];
     let ch = &c.chapters[sel.chapter];
-    let options = [
-        catalog
-            .campaigns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<Vec<_>>(),
-        c.chapters.iter().map(|ch| ch.name.clone()).collect(),
-        Difficulty::ALL.iter().map(|d| d.name().into()).collect(),
-        Survivor::roster(c.original)
-            .iter()
-            .map(|s| s.name().into())
-            .collect(),
-    ];
-    for (mut text, label, choice, error) in &mut text {
-        let value = if let Some(label) = label {
-            match label.0 {
-                0 => format!("Campaign: {}", c.name),
-                1 if crate::survival::active() => format!("Map: {}", ch.name),
-                1 => format!("Chapter: {}", ch.name),
-                2 => format!("Difficulty: {}", sel.difficulty.name()),
-                _ => format!("Character: {}", sel.survivor.name()),
+    let access = game_lobby.as_ref().map_or(lobby::Access::Public, |l| l.access);
+    let options = map_select_options(&catalog, &sel);
+    let mut set = |children: &Children, value: &str| {
+        for child in children {
+            if let Ok(mut text) = labels.get_mut(*child) {
+                if text.0 != value {
+                    text.0 = value.to_string();
+                }
             }
-        } else if let Some(choice) = choice {
-            options[choice.0].get(choice.1).cloned().unwrap_or_default()
-        } else if error.is_some() {
-            sel.error.clone()
-        } else {
-            continue;
+        }
+    };
+    for (label, children, mut node) in &mut drops {
+        let value = match label.0 {
+            0 => format!("Campaign: {}", c.name),
+            1 if crate::survival::active() => format!("Map: {}", ch.name),
+            1 => format!("Chapter: {}", ch.name),
+            2 => format!("Difficulty: {}", sel.difficulty.name()),
+            _ => format!("Permissions: {}", access_label(access)),
         };
-        if text.0 != value {
-            text.0 = value;
+        set(children, &value);
+        // wideatopen 160 while its flyout shows, 280 otherwise.
+        let width = vh(if sel.open == Some(label.0) { 240. } else { 420. } / 7.2);
+        if node.width != width {
+            node.width = width;
+        }
+    }
+    for (row, children, mut node) in &mut rows {
+        let value = options[row.0.min(options.len() - 1)].get(row.1).cloned();
+        let display = if value.is_some() { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+        set(children, value.as_deref().unwrap_or(""));
+    }
+    for mut text in &mut errors {
+        if text.0 != sel.error {
+            text.0 = sel.error.clone();
         }
     }
     for (field, mut node) in &mut flyouts {
         let display = if sel.open == Some(field.0) {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if node.display != display {
-            node.display = display;
-        }
-    }
-    for (row, mut node) in &mut rows {
-        let display = if row.1 < options[row.0].len() {
             Display::Flex
         } else {
             Display::None
@@ -2713,6 +2717,45 @@ pub fn campaign_presentation(
                 image.image = handle.clone();
             }
         }
+    }
+}
+/// The map select flyouts' entries by field: campaigns, chapters,
+/// difficulties, (unused), permissions.
+fn map_select_options(
+    catalog: &crate::campaign_settings::Catalog,
+    sel: &crate::campaign_settings::Selection,
+) -> [Vec<String>; 5] {
+    use crate::campaign_settings::Difficulty;
+    let c = &catalog.campaigns[sel.campaign];
+    [
+        catalog.campaigns.iter().map(|c| c.name.clone()).collect(),
+        c.chapters.iter().map(|ch| ch.name.clone()).collect(),
+        Difficulty::ALL.iter().map(|d| d.name().into()).collect(),
+        Vec::new(),
+        lobby::Access::FLYOUT.iter().map(|a| access_label(*a).to_string()).collect(),
+    ]
+}
+/// The current entry of a map select flyout (its focus when it opens,
+/// retail InitialFocus on the chosen entry).
+fn map_select_current(
+    sel: &crate::campaign_settings::Selection,
+    access: lobby::Access,
+    field: usize,
+) -> usize {
+    use crate::campaign_settings::Difficulty;
+    match field {
+        0 => sel.campaign,
+        1 => sel.chapter,
+        2 => Difficulty::ALL.iter().position(|d| *d == sel.difficulty).unwrap_or(1),
+        _ => lobby::Access::FLYOUT.iter().position(|a| *a == access).unwrap_or(0),
+    }
+}
+/// L4D360UI_Access_Friends / _Public.
+fn access_label(access: lobby::Access) -> &'static str {
+    match access {
+        lobby::Access::Friends => "Friends-Only Game",
+        lobby::Access::Public => "Public Game",
+        lobby::Access::Private => "Private Game",
     }
 }
 #[cfg(test)]

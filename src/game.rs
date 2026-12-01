@@ -1554,7 +1554,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             game_audio::playback,
             game_audio::music_volume,
             game_menu::presentation,
-            (game_menu::volume_label, game_menu::hybrid_paint),
+            (game_menu::volume_label, game_menu::hybrid_paint, game_menu::extras::friends_refresh, game_menu::extras::scroll_lists),
             (game_menu::detail_labels, game_menu::addons_tabs),
             game_menu::campaign_presentation,
             crate::menu_video::update,

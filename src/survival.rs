@@ -356,12 +356,15 @@ pub(crate) fn menu_mode(
     }
 }
 
-/// The map picker's title follows the mode.
-fn picker_title(mut titles: Query<&mut Text, With<crate::game_menu::CampaignTitle>>) {
-    let value = if active() { "PLAY SURVIVAL" } else { "PLAY CAMPAIGN" };
+/// The map picker's title follows the mode ("PLAY VERSUS").
+fn picker_title(
+    frontend: Res<crate::game_menu::Frontend>,
+    mut titles: Query<&mut Text, With<crate::game_menu::CampaignTitle>>,
+) {
+    let value = if active() { "PLAY SURVIVAL".to_string() } else { format!("PLAY {}", crate::game_menu::mode_name(frontend.mode)) };
     for mut t in &mut titles {
         if t.0 != value {
-            t.0 = value.into();
+            t.0 = value.clone();
         }
     }
 }
