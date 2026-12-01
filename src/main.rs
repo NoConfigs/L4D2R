@@ -373,6 +373,7 @@ mod studio_ik;
 mod survivor_glow;
 mod survivor_names;
 mod survivor_items;
+mod rescue_closet;
 mod test_lab;
 mod uncommon_behaviour;
 mod upgrades;

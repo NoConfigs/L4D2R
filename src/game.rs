@@ -1247,6 +1247,7 @@ pub(crate) fn prepare(
     }
     // A new map brings back any survivor bot removed with `kick`.
     crate::game_state::clear_kicked();
+        crate::rescue_closet::clear();
     Ok(Some(Prepared {
         session,
         catalog,
@@ -1571,6 +1572,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     .init_resource::<crate::loot::scavenge::Scavenge>()
     .init_resource::<crate::l4d2r_cinematic::PlatformRiders>()
     .init_resource::<crate::ledge_hang::Tracker>()
+    .init_resource::<crate::rescue_closet::Closets>()
     .add_systems(
         FixedUpdate,
         (
@@ -1589,6 +1591,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             crate::loot::scavenge::update,
             crate::loot::bot_pickups,
             crate::survivor_items::bot_care,
+            crate::rescue_closet::update,
             squad_ai,
             enemy_ai,
             crate::uncommon_behaviour::clown_steps,
@@ -2268,6 +2271,7 @@ pub(crate) fn controls(
             }
         }
         crate::game_state::clear_kicked();
+        crate::rescue_closet::clear();
         for member in &mut squad.0 {
             member.state = Match::new(&rules.pistol);
             member.position = member.spawn;
@@ -5226,8 +5230,8 @@ fn squad_ai(
             recovery.reset(index);
             continue;
         }
-        if crate::game_state::bots_stopped() {
-            // sb_stop: stand in place under gravity; no moves, revives or attacks.
+        if crate::game_state::bots_stopped() || crate::rescue_closet::trapped(index) {
+            // sb_stop (or waiting in a rescue closet): stand in place under gravity; no moves, revives or attacks.
             recovery.reset(index);
             member.revive_time = 0.;
             let damage=crate::fall_damage::move_bot(member,&c,Vec3::ZERO,dt,native.as_ref().map_or_else(Default::default,|d|d.fall_damage));
