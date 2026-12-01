@@ -521,6 +521,7 @@ impl Vm {
         vm.number("Convar.fall_speed_fatal", 720.);
         vm.number("Convar.survivor_incap_max_fall_damage", 200.);
         vm.string("GameMode", "coop")?;
+        vm.string("GameModeBase", "coop")?;
         vm.string("Difficulty", "Normal")?;
         vm.string("MapName", "")?;
         vm.eval(0, "bootstrap", include_str!("vscript/bootstrap.nut"))?;

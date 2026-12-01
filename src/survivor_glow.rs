@@ -451,12 +451,13 @@ fn sync(
         } else {
             *alpha
         };
-        let tint = survivor_view_color(
-            &settings,
-            &member.state,
-            state.infected,
-            time.elapsed_secs(),
-        );
+        // sv_disable_glow_survivors (Realism): survivors see no teammate
+        // outlines; the infected still see the survivors.
+        let tint = if !state.infected && crate::game_modes::survivor_glows_disabled() {
+            None
+        } else {
+            survivor_view_color(&settings, &member.state, state.infected, time.elapsed_secs())
+        };
         if tint.is_some() && alpha > 0.001 {
             active.insert(entity);
         }

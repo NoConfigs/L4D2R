@@ -763,7 +763,9 @@ impl Match {
         self.temporary -= temporary;
         self.health = (self.health - (amount - temporary)).max(0.);
         if self.health <= 0. && self.temporary <= 0. {
-            self.dead = self.revives >= 2;
+            // survivor_max_incapacitated_count (2; community5 "Death's
+            // Door" 0).
+            self.dead = self.revives >= crate::game_modes::max_incaps().unwrap_or(2);
             self.incap = !self.dead;
             self.incap_health = 300.;
             self.slot = 2;
@@ -819,16 +821,22 @@ impl Match {
         };
         self.reload_total = self.reload;
     }
+    /// sv_infinite_primary_ammo (mutation14 "Gib Fest"): primary weapons
+    /// reload without spending reserve ammo.
+    fn infinite_reserve(&self, weapon: &Weapon) -> bool {
+        weapon.infinite() || (self.slot == 1 && self.primary.is_some() && crate::game_modes::infinite_primary_ammo())
+    }
     pub fn reload_complete(&mut self, weapon: &Weapon) {
+        let infinite = self.infinite_reserve(weapon);
         let gun = self.gun_mut();
         let missing = weapon.clip.saturating_sub(gun.ammo);
-        let added = if weapon.infinite() {
+        let added = if infinite {
             missing
         } else {
             missing.min(gun.reserve)
         };
         gun.ammo += added;
-        if !weapon.infinite() {
+        if !infinite {
             gun.reserve -= added;
         }
         self.reload = 0.;
@@ -850,14 +858,17 @@ impl Match {
             self.reload = 0.;
             return;
         }
+        let infinite = self.infinite_reserve(weapon);
         if self.reload_phase == 2 || weapon.measured_shell_reload() {
             let gun = self.gun_mut();
-            if gun.reserve > 0 && gun.ammo < weapon.clip {
+            if (gun.reserve > 0 || infinite) && gun.ammo < weapon.clip {
                 gun.ammo += 1;
-                gun.reserve -= 1;
+                if !infinite {
+                    gun.reserve -= 1;
+                }
             }
         }
-        if self.gun().ammo >= weapon.clip || self.gun().reserve == 0 {
+        if self.gun().ammo >= weapon.clip || (self.gun().reserve == 0 && !infinite) {
             self.reload_phase = 3;
             self.reload = weapon.reload_times[2];
         } else {
@@ -872,7 +883,7 @@ impl Match {
             return;
         }
         self.revives = self.revives.saturating_add(1);
-        self.black_white = self.revives >= 2;
+        self.black_white = self.revives >= crate::game_modes::max_incaps().unwrap_or(2);
         self.incap = false;
         self.incap_health = 300.;
         self.health = 1.;

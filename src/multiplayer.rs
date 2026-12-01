@@ -46,6 +46,9 @@ pub struct Settings {
     pub difficulty: usize,
     /// A Survival map (campaign/chapter index the Survival map list).
     pub survival: bool,
+    /// The leader's game mode (game_modes::code): campaign/chapter index
+    /// that mode's map list.
+    pub mode: u16,
 }
 
 /// What happened, for the game to act on.
@@ -251,7 +254,7 @@ impl SessionCore {
         )
     }
     fn settings_json(s: Settings) -> Value {
-        json!({"campaign": s.campaign, "chapter": s.chapter, "difficulty": s.difficulty, "sv": s.survival})
+        json!({"campaign": s.campaign, "chapter": s.chapter, "difficulty": s.difficulty, "sv": s.survival, "gm": s.mode})
     }
     fn parse_settings(v: &Value) -> Settings {
         let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -260,6 +263,10 @@ impl SessionCore {
             chapter: n("chapter"),
             difficulty: n("difficulty").min(3),
             survival: v.get("sv").and_then(Value::as_bool).unwrap_or(false),
+            // Older peers send only "sv": Survival or co-op.
+            mode: v.get("gm").and_then(Value::as_u64).map(|m| m as u16).unwrap_or_else(|| {
+                if v.get("sv").and_then(Value::as_bool).unwrap_or(false) { 3 } else { 0 }
+            }),
         }
     }
 
@@ -694,12 +701,12 @@ mod tests {
         let mut host = SessionCore::new("Host", "Nick");
         let addr = host.host(0).unwrap();
         host.playing = true;
-        host.settings = Settings { campaign: 1, chapter: 2, difficulty: 3, survival: true };
+        host.settings = Settings { campaign: 1, chapter: 2, difficulty: 3, survival: true, mode: 3 };
         let mut client = SessionCore::new("Late", "Ellis");
         client.join(Link::Tcp(Peer::connect(SocketAddr::from(([127, 0, 0, 1], addr.port()))).unwrap()));
         let (_, events) = pump(&mut host, &mut client, |_, b| b.iter().any(|e| matches!(e, Event::Start(_))));
         assert!(
-            events.iter().any(|e| matches!(e, Event::Start(s) if *s == Settings { campaign: 1, chapter: 2, difficulty: 3, survival: true })),
+            events.iter().any(|e| matches!(e, Event::Start(s) if *s == Settings { campaign: 1, chapter: 2, difficulty: 3, survival: true, mode: 3 })),
             "{events:?}"
         );
     }
@@ -751,7 +758,7 @@ mod tests {
         pump(&mut host, &mut client, |_, _| false);
         assert_eq!(host.members.iter().find(|m| m.id == 1).unwrap().survivor, "Coach");
         assert_eq!(client.members, host.members);
-        let settings = Settings { campaign: 2, chapter: 1, difficulty: 3, survival: false };
+        let settings = Settings { campaign: 2, chapter: 1, difficulty: 3, survival: false, mode: 0 };
         host.set_settings(settings);
         let (_, ce) = pump(&mut host, &mut client, |_, b| b.iter().any(|e| matches!(e, Event::Settings(_))));
         assert!(ce.contains(&Event::Settings(settings)));
@@ -938,6 +945,7 @@ fn settings_of(sel: &crate::campaign_settings::Selection) -> Settings {
         chapter: sel.chapter,
         difficulty: Difficulty::ALL.iter().position(|d| *d == sel.difficulty).unwrap_or(1),
         survival: crate::survival::active(),
+        mode: crate::game_modes::code(&crate::game_modes::current().name),
     }
 }
 
@@ -1217,15 +1225,15 @@ pub(crate) fn run(
             }
             Event::Notice(text) => notice(&mut lobby, &text, now),
             Event::Settings(s) => {
-                // The leader's mode: the Survival map list is swapped in
-                // (survival::menu_mode) before the menu reads it.
-                frontend.mode = crate::survival::lobby_mode(frontend.mode, s.survival);
+                // The leader's mode: its map list is swapped in
+                // (game_modes::menu_sync) before the menu reads it.
+                frontend.mode = crate::game_modes::follow_leader(s.mode);
                 if let (Some(sel), Some(catalog)) = (sel.as_mut(), catalog.as_ref()) {
                     apply_settings(s, sel, catalog);
                 }
             }
             Event::Start(s) => {
-                frontend.mode = crate::survival::lobby_mode(frontend.mode, s.survival);
+                frontend.mode = crate::game_modes::follow_leader(s.mode);
                 if let (Some(sel), Some(catalog)) = (sel.as_mut(), catalog.as_ref()) {
                     apply_settings(s, sel, catalog);
                     // In an Xbox's game, load as the survivor it gave us.

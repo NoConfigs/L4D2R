@@ -465,7 +465,8 @@ pub(crate) fn prepare(
     }
     crate::performance::memory_checkpoint("Prep: before BSP");
     // Survival maps load their holdout entity patch and OnSurvival outputs.
-    let mode = crate::survival::map_mode();
+    crate::game_modes::load(root);
+    let mode = crate::game_modes::map_mode();
     let mut world = bsp::load_file_mode(path, root, mode)?;
     crate::performance::memory_checkpoint("Prep: BSP loaded");
     let mut map_logic = crate::l4d2r_cinematic::MapLogic::load_mode(
@@ -829,13 +830,16 @@ pub(crate) fn prepare(
         native_director.session_start_map(true);
     }
     native_director.sync_world(&map_logic.world);
-    let runtime_args = std::env::args().collect::<Vec<_>>();
-    if let Some(name) = runtime_args
-        .windows(2)
-        .find(|a| a[0] == "--mutation")
-        .map(|a| a[1].as_str())
-    {
-        native_director.challenge_options(name)?;
+    // The game mode (game_modes): mp_gamemode for the scripts, its convar
+    // block over the defaults, and a mutation's own director script.
+    let game_mode = crate::game_modes::current();
+    native_director.apply_game_mode();
+    if game_mode.is_mutation() {
+        // A mutation whose script is missing or fails still plays on its
+        // base mode with its convars.
+        if let Err(e) = native_director.challenge_options(&game_mode.name) {
+            warn!("Mutation {} director script: {e}", game_mode.name);
+        }
     }
     native_director.flow_start(spawn);
     // Rotating doors are posed once at scene load (scene.rs posed_prop_keys,
@@ -1650,6 +1654,8 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     crate::xbox_link::install(&mut app);
     crate::net_play::install(&mut app);
     crate::net_flow::install(&mut app);
+    crate::game_modes::install(&mut app);
+    crate::versus::install(&mut app);
     crate::survival::install(&mut app);
     crate::scavenge_rules::install(&mut app);
     crate::survivor_music::install(&mut app);
@@ -2171,6 +2177,7 @@ pub(crate) fn controls(
         Option<ResMut<crate::source_director::Director>>,
         Option<Res<crate::game_console::Console>>,
         Option<Res<touch::TouchControls>>,
+        Option<Res<crate::versus::VersusMatch>>,
     ),
 ) {
     let (motion, mut focus, mut wheel, mut wheel_remainder, mut refocus) = mouse_state;
@@ -2188,7 +2195,7 @@ pub(crate) fn controls(
     } else {
         0.
     };
-    let (mut cinematic, mut native_director, console, touch_controls) = runtime;
+    let (mut cinematic, mut native_director, console, touch_controls, versus_spawns) = runtime;
     // `--capture-restart-at <seconds>`: one scripted map restart (captures
     // of effects and state after a restart).
     {
@@ -2236,6 +2243,8 @@ pub(crate) fn controls(
             logic.restart();
         }
         *s = Match::new(&rules.pistol);
+        // Versus: the second half of a map puts us on the infected team.
+        crate::versus::on_restart(&mut s, versus_spawns.as_ref().map_or(0, |v| v.spawns));
         body.feet = campaign.spawn;
         body.velocity = Vec3::ZERO;
         body.grounded = true;
@@ -4105,7 +4114,8 @@ fn director(
         return;
     }
     let alive = enemies.iter().filter(|(_, _, e, _, _)| e.health > 0.).count();
-    let mut survivors = vec![(0, body.feet)];
+    // An infected player is not on the survivor team (Versus).
+    let mut survivors = if s.infected { vec![] } else { vec![(0, body.feet)] };
     survivors.extend(
         squad
             .0
@@ -6419,9 +6429,9 @@ fn enemy_ai(
                 if let Some((index, _)) = bot {
                     squad.0[index]
                         .state
-                        .damage(session.as_ref().map_or(2., |s| s.difficulty.claw()));
+                        .damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
                 } else if !s.infected && !s.dead {
-                    s.damage(session.as_ref().map_or(2., |s| s.difficulty.claw()));
+                    s.damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
                     if kind == crate::infected_population::Kind::Mud {
                         s.mud_serial = s.mud_serial.wrapping_add(1);
                     }

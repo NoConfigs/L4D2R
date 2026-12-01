@@ -157,7 +157,12 @@ impl Catalog {
     /// The Survival maps of every installed campaign (missions/campaignN.txt
     /// "modes" "survival"), grouped by campaign like the co-op chapters.
     pub fn survival(root: &Path) -> Vec<Campaign> {
-        Self::load_mode(root, "survival").unwrap_or_default()
+        Self::mode_maps(root, "survival")
+    }
+    /// The maps a mission file lists for `mode` ("coop", "versus",
+    /// "survival", "scavenge"), grouped by campaign.
+    pub fn mode_maps(root: &Path, mode: &str) -> Vec<Campaign> {
+        Self::load_mode(root, mode).unwrap_or_default()
     }
     fn load_mode(root: &Path, mode: &str) -> io::Result<Vec<Campaign>> {
         let mut assets = SourceAssets::new(root, vec![])?;

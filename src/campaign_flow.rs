@@ -70,7 +70,8 @@ pub fn finale_won(
 ) {
     // Online, a guest's campaign ends with the host's (net_flow).
     let won = if crate::net_play::guest() { crate::net_flow::host_won() } else { logic.world.cine.finale_won };
-    if !won || !frontend.started {
+    // Versus scores the escape as a half and swaps teams (versus.rs).
+    if !won || !frontend.started || crate::versus::active() {
         *clock = 0.;
         return;
     }
@@ -212,6 +213,12 @@ pub fn update(
         checkpoint.exit = Some(id);
     }
     checkpoint.clock += time.delta_secs();
+    if checkpoint.clock >= 1. && crate::versus::active() {
+        // Versus: reaching the saferoom ends the survivors' half; the map
+        // is played again with the teams swapped (versus.rs).
+        crate::versus::survivors_reached();
+        return;
+    }
     if checkpoint.clock >= 1. {
         let mut next = session.clone();
         next.map = path;

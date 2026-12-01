@@ -308,8 +308,10 @@ impl Registry {
             }
             None => {
                 // Bullets: only dismembering ammo (z_head_damage_causes_wounds
-                // defaults to 0, so a pistol or SMG headshot cuts nothing).
-                if damage & DMG_DISMEMBER == 0 {
+                // defaults to 0, so a pistol or SMG headshot cuts nothing;
+                // Realism sets it, and any headshot can wound).
+                let head_wound = damage & DMG_HEADSHOT != 0 && crate::game_modes::head_damage_causes_wounds();
+                if damage & DMG_DISMEMBER == 0 && !head_wound {
                     return None;
                 }
                 let mut box_index = box_index;

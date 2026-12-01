@@ -137,7 +137,8 @@ fn flow(
             // L4D2R_WIPE_AT=<seconds>: debug, the team counts as wiped then.
             let forced = std::env::var("L4D2R_WIPE_AT").ok().and_then(|v| v.parse::<f32>().ok())
                 .is_some_and(|at| state.elapsed >= at);
-            if frontend.playing() && !crate::survival::active() && !state.infected
+            // Team-round modes end the half instead (versus.rs).
+            if frontend.playing() && !crate::survival::active() && !crate::versus::active() && !state.infected
                 && (all_down(&state, &squad) || forced) && !state.paused
             {
                 if clock.lost == 0. {
@@ -148,7 +149,15 @@ fn flow(
                 state.hint = lost_text;
                 if clock.lost >= LOST_DELAY {
                     clock.lost = 0.;
-                    frontend.restart = true;
+                    if crate::game_modes::permawipe() {
+                        // sv_permawipe (Iron Man): a wipe ends the campaign.
+                        println!("Mission lost: permawipe, back to the main menu");
+                        frontend.page = crate::game_menu::Page::Home;
+                        frontend.started = false;
+                        state.paused = true;
+                    } else {
+                        frontend.restart = true;
+                    }
                 }
             } else if clock.lost > 0. && !all_down(&state, &squad) {
                 clock.lost = 0.;

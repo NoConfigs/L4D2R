@@ -50,7 +50,7 @@ class Vector {
     function ToKVString() { return format("%g %g %g",x,y,z); }
 }
 Director <- {
-    function GetGameModeBase() { return __host("GameMode"); }
+    function GetGameModeBase() { return __host("GameModeBase"); }
     function GetGameMode() { return __host("GameMode"); }
     function GetMapName() { return __host("MapName"); }
     function IsSessionStartMap() { return __host("SessionStartMap")!=0; }

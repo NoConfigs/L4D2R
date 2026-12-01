@@ -496,10 +496,20 @@ impl Director {
                 self.report_script_error("reset", e);
             }
         }
+        self.apply_game_mode();
         if let Some(name) = self.challenge_script.clone() {
             if let Err(e) = self.challenge_options(&name) {
                 self.report_script_error("challenge reset", e);
             }
+        }
+    }
+    /// The current game mode (game_modes): mp_gamemode for the scripts and
+    /// the mode's convar block over the defaults.
+    pub fn apply_game_mode(&mut self) {
+        let mode = crate::game_modes::current();
+        self.set_game_mode(&mode.name, mode.base.name());
+        for (name, value) in &mode.convars {
+            self.convar(name, value);
         }
     }
     fn initialize_vm(&mut self) -> io::Result<()> {
@@ -666,6 +676,16 @@ impl Director {
     /// NAV flow distance (Source units from the start area) at `position`.
     pub fn flow_at(&self, position: Vec3) -> Option<f32> {
         self.nav_flow.as_ref()?.at(position)
+    }
+    /// The escape route's flow length (start area to the exit saferoom, or
+    /// the farthest area on a finale).
+    pub fn route_length(&self) -> Option<f32> {
+        self.nav_flow.as_ref()?.route_length()
+    }
+    /// World position of the escape route's last NAV area.
+    pub fn escape_goal(&self) -> Option<Vec3> {
+        let flow = self.nav_flow.as_ref()?;
+        flow.escape_route().last().map(|&i| flow.area_world(i))
     }
     /// Flow at an object's NAV area (the nearest within `max` units).
     pub fn flow_near(&self, position: Vec3, max: f32) -> Option<f32> {
@@ -1155,6 +1175,15 @@ impl Director {
             vm.lock()
                 .unwrap()
                 .number("SessionStartMap", if start { 1. } else { 0. });
+        }
+    }
+    /// mp_gamemode and its base for the director scripts
+    /// (Director.GetGameMode / GetGameModeBase).
+    pub fn set_game_mode(&mut self, name: &str, base: &str) {
+        if let Some(vm) = &self.vm {
+            let vm = vm.lock().unwrap();
+            let _ = vm.string("GameMode", name);
+            let _ = vm.string("GameModeBase", base);
         }
     }
     pub fn convar(&mut self, name: &str, value: &str) {

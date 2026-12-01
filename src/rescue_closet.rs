@@ -176,7 +176,8 @@ pub fn update(
     logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
 ) {
     let _timing = crate::performance::scope("rescue_closet::update");
-    if state.paused || crate::net_flow::online() {
+    // sv_rescue_disabled (Realism): the dead stay dead until a defibrillator.
+    if state.paused || crate::net_flow::online() || crate::game_modes::rescue_disabled() {
         return;
     }
     let Some(logic) = logic else { return };

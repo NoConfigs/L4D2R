@@ -17,12 +17,14 @@ pub fn body_damage_factor(difficulty: crate::campaign_settings::Difficulty) -> f
     // Recovered server.dll ConVar registrations, recorded in
     // local-research/recover-native-damage-defaults.py.
     use crate::campaign_settings::Difficulty::*;
-    match difficulty {
+    let factor = match difficulty {
         Easy => 2.,
         Normal => 1.,
         Advanced => 0.75,
         Expert => 0.5,
-    }
+    };
+    // z_non_head_damage_factor_multiplier (Realism 0.5).
+    factor * crate::game_modes::non_head_damage_multiplier()
 }
 impl Boxes {
     pub fn from_pose(sk: &Skeleton, pose: &[XMat], root: &Transform) -> Self {

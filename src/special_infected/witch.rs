@@ -786,7 +786,9 @@ pub fn strike(state: &mut Match, difficulty: Difficulty) {
         return;
     }
     state.damage(CLAW_DAMAGE);
-    if difficulty == Difficulty::Expert && state.incap {
+    // z_witch_always_kills (Realism): Expert's killing hit on every
+    // difficulty.
+    if (difficulty == Difficulty::Expert || crate::game_modes::witch_always_kills()) && state.incap {
         state.damage(state.incap_health.max(1.));
     }
 }

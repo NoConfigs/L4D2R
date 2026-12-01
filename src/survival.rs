@@ -66,21 +66,11 @@ fn tanks_for_stage(stage: u32) -> u32 {
     .min(4)
 }
 
-static SURVIVAL: AtomicBool = AtomicBool::new(false);
-/// The map being loaded/played is a Survival map.
+/// The map being loaded/played is a Survival map: a Survival-based mode
+/// (Survival, Survival Versus; game_modes). `--survival` with `--game <map>`
+/// picks it without the menu.
 pub fn active() -> bool {
-    // `--survival` with `--game <map>`: a Survival map without the menu.
-    static ARG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    SURVIVAL.load(Ordering::Relaxed) || *ARG.get_or_init(|| std::env::args().any(|a| a == "--survival"))
-}
-pub fn map_mode() -> crate::bsp::MapMode {
-    if crate::scavenge_rules::active() {
-        crate::bsp::MapMode::Scavenge
-    } else if active() {
-        crate::bsp::MapMode::Survival
-    } else {
-        crate::bsp::MapMode::Campaign
-    }
+    crate::game_modes::base() == crate::game_modes::Base::Survival
 }
 
 /// What the Survival director wants this tick.
@@ -312,56 +302,13 @@ pub(crate) fn remote_event(round: &mut Round, now: f64, started: Option<f32>, en
     }
 }
 
-/// The menu mode for a lobby leader's settings: SURVIVAL for a Survival
-/// map, otherwise Campaign when we were on SURVIVAL.
-pub(crate) fn lobby_mode(current: usize, survival: bool) -> usize {
-    match (survival, current == MODE_INDEX) {
-        (true, _) => MODE_INDEX,
-        (false, true) => 0,
-        (false, false) => current,
-    }
-}
-
-/// Menu: the map picker lists Survival maps while SURVIVAL is chosen, and
-/// the next map loads in Survival mode.
-pub(crate) fn menu_mode(
-    frontend: Res<crate::game_menu::Frontend>,
-    catalog: Option<ResMut<crate::campaign_settings::Catalog>>,
-    selection: Option<ResMut<crate::campaign_settings::Selection>>,
-    source: Option<Res<crate::game_ui::HudSource>>,
-    mut lists: Local<Option<(Vec<crate::campaign_settings::Campaign>, Vec<crate::campaign_settings::Campaign>)>>,
-    mut showing: Local<bool>,
-) {
-    if frontend.started {
-        return;
-    }
-    let (Some(mut catalog), Some(source)) = (catalog, source) else { return };
-    let want = frontend.mode == MODE_INDEX;
-    SURVIVAL.store(want, Ordering::Relaxed);
-    if want == *showing {
-        return;
-    }
-    let (coop, survival) = lists.get_or_insert_with(|| {
-        (catalog.campaigns.clone(), crate::campaign_settings::Catalog::survival(&source.0))
-    });
-    if want && survival.is_empty() {
-        return;
-    }
-    *showing = want;
-    catalog.campaigns = if want { survival.clone() } else { coop.clone() };
-    if let Some(mut sel) = selection {
-        sel.campaign = sel.campaign.min(catalog.campaigns.len().saturating_sub(1));
-        let chapters = catalog.campaigns.get(sel.campaign).map_or(1, |c| c.chapters.len());
-        sel.chapter = sel.chapter.min(chapters.saturating_sub(1));
-    }
-}
-
 /// The map picker's title follows the mode ("PLAY VERSUS").
 fn picker_title(
     frontend: Res<crate::game_menu::Frontend>,
     mut titles: Query<&mut Text, With<crate::game_menu::CampaignTitle>>,
 ) {
-    let value = if active() { "PLAY SURVIVAL".to_string() } else { format!("PLAY {}", crate::game_menu::mode_name(frontend.mode)) };
+    // The carousel's mode is the game mode (game_modes::menu_sync).
+    let value = format!("PLAY {}", crate::game_menu::mode_name(frontend.mode));
     for mut t in &mut titles {
         if t.0 != value {
             t.0 = value.clone();
@@ -849,7 +796,6 @@ pub fn install(app: &mut App) {
     app.init_resource::<Round>().add_systems(
         Update,
         (
-            menu_mode.after(crate::multiplayer::run).before(crate::game_menu::update),
             (round, count_kills, hud).chain(),
             picker_title,
         ),

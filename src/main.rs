@@ -145,6 +145,8 @@ mod xbox_link;
 mod net_play;
 mod net_flow;
 mod survival;
+mod game_modes;
+mod versus;
 mod vomit_post;
 mod net_infected;
 mod steam;

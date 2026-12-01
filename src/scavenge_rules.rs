@@ -5,10 +5,10 @@
 #![allow(dead_code)]
 use bevy::prelude::*;
 
-/// `--scavenge` with `--game <map>`: load the map in Scavenge mode.
+/// A Scavenge-based mode is being played (game_modes; `--scavenge` with
+/// `--game <map>` picks it without the menu).
 pub fn active() -> bool {
-    static ARG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARG.get_or_init(|| std::env::args().any(|a| a == "--scavenge"))
+    crate::game_modes::base() == crate::game_modes::Base::Scavenge
 }
 static HUD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// The round clock line for the fuel HUD while a Scavenge half runs.
@@ -24,6 +24,10 @@ pub struct Game {
     round: Option<Round>,
     poured: u32,
     map: usize,
+    /// Seconds since the half ended (the next half restarts the map).
+    ended_for: f32,
+    /// The match clock last seen: it falls back to 0 on a restart.
+    elapsed_seen: f32,
 }
 /// Survivors-only Scavenge half: the clock, pours from the map's gas can
 /// progress, overtime while a can is carried, and the half's result.
@@ -34,6 +38,7 @@ pub fn round(
     mut s: ResMut<crate::game_state::Match>,
     squad: Option<Res<crate::game_state::Squad>>,
     sounds: Option<ResMut<crate::game_audio::Queue>>,
+    frontend: Option<ResMut<crate::game_menu::Frontend>>,
 ) {
     if !active() {
         return;
@@ -46,10 +51,13 @@ pub fn round(
             logic.world.fire_output_pub(id, output);
         }
     };
-    if game.map != map || game.round.is_none() {
+    // A restart (the next half, or a wipe) starts the half over.
+    let restarted = s.elapsed + 0.5 < game.elapsed_seen;
+    game.elapsed_seen = s.elapsed;
+    if game.map != map || game.round.is_none() || restarted {
         // The progress display may only turn on with the round; until then
         // the goal is unknown (the map script sets it).
-        *game = Game { round: Some(Round::new(u32::MAX)), poured: 0, map };
+        *game = Game { round: Some(Round::new(u32::MAX)), poured: 0, map, ended_for: 0., elapsed_seen: s.elapsed };
         // Director FireScavengeMatchStart: info_gamemode OnScavengeMatchStart
         // (c1m4: the intro relay).
         fire(&mut logic, "info_gamemode", "OnScavengeMatchStart");
@@ -109,6 +117,18 @@ pub fn round(
         }
         if e == Event::HalfEnded {
             s.hint = format!("Scavenge round over: {} cans", round.half.cans);
+        }
+    }
+    // The next half: the map restarts with its cans after the result
+    // (scavenge_round_restart_delay).
+    if round.phase == Phase::Ended {
+        game.ended_for += time.delta_secs();
+        if game.ended_for >= RESTART_DELAY {
+            if let Some(mut frontend) = frontend {
+                frontend.restart = true;
+            }
+            game.round = None;
+            game.ended_for = 0.;
         }
     }
 }
