@@ -55,6 +55,8 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 - Music: Tank, Witch, horde drums, grabs, downed, death, safe room and finale music.
 - Character dialogue from the original response rules.
 - Survival mode with timer and medals.
+- Rescue closets: a survivor bot dead for a minute comes back in a nearby closet, waiting for a teammate to open the door.
+- Weapon spread, recoil and bullet penetration from the weapon scripts, the Witch's headshot stumble, and map colour correction.
 - Main menu, options, lobby, chat, scoreboard and HUD.
 - Local and LAN multiplayer, including iPhone ↔ PC.
 - iPhone: touch controls, an adjustable HUD, and in-app Steam sign-in to download your game files.
@@ -63,12 +65,10 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 
 - Versus and Scavenge modes, and infected players over the network.
 - Smarter special-infected AI (they use the original numbers but simpler decisions).
-- The Witch's headshot stumble.
 - Original physics engine behaviour for props and ragdolls (currently a close reconstruction).
-- Colour correction, the flashlight's projected texture and full model lighting.
-- Weapon spread patterns, recoil and bullet penetration.
+- The flashlight's projected texture and full model lighting.
 - Lag compensation and client prediction for online play.
-- Rescue closets (respawning dead teammates), save and resume, and fuller mutation support.
+- Rescue closets for human players (bots are rescued; a dead player still restarts the chapter offline), save and resume, and fuller mutation support.
 - Phone memory use on the largest maps.
 
 ## Install
