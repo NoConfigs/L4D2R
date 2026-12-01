@@ -5,10 +5,16 @@
 //! CHARACTER, INVITE FRIENDS, PERMISSIONS, LEAVE LOBBY, START THE GAME),
 //! the four player slots and the lobby chat ("Say:").
 //!
-//! There is no online multiplayer yet: the lobby holds the local player and
-//! three open slots ("Player Slot Available"), and chat is local. The
-//! `Lobby` resource is the place a network layer can add remote players and
-//! chat lines later.
+//! The flyouts follow the retail .res files: DropDownCoopCharacters (the
+//! four survivors and Random beside a hero portrait), DropDownLobbyGameAccess
+//! (PC: Friends-Only and Public) and DropDownLobbySteamPlayer(Leader) (a
+//! player's name: Send Message, View Steam ID, Mute Player and, for the
+//! leader, Kick Player). The title and summary lines follow the game mode
+//! (LobbyDetailsSummary). Only the leader may edit the settings, change the
+//! access or start, so a guest sees those buttons disabled.
+//!
+//! Offline the lobby holds the local player and three open slots ("Player
+//! Slot Available"); multiplayer.rs fills in the members while online.
 //!
 //! The 480-line retail coordinates convert to this menu's 1280 x 720 canvas
 //! as x' = 640 + 1.5 * (x - c), y' = 1.5 * (y + 20) (the frame is centred).
@@ -25,13 +31,121 @@ pub(crate) enum Access {
     Private,
 }
 impl Access {
-    const ALL: [Access; 3] = [Access::Public, Access::Friends, Access::Private];
+    /// The PC PERMISSIONS flyout (DropDownLobbyGameAccess.res, $WIN32):
+    /// BtnFriends above BtnPublic; BtnPrivate is Xbox only.
+    pub(crate) const FLYOUT: [Access; 2] = [Access::Friends, Access::Public];
     fn label(self) -> &'static str {
         match self {
             Access::Public => "Public Game",
             Access::Friends => "Friends-Only Game",
             Access::Private => "Private Game",
         }
+    }
+    /// L4D360UI_Lobby_Access_Changed_*.
+    fn changed(self) -> &'static str {
+        match self {
+            Access::Public => "Game is now public.",
+            Access::Friends => "Game is now friends-only.",
+            Access::Private => "Game is now private.",
+        }
+    }
+}
+
+/// The lobby's game mode (LobbyDetailsSummary.res keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LobbyMode {
+    Coop,
+    Realism,
+    Versus,
+    Survival,
+    Scavenge,
+}
+impl LobbyMode {
+    /// From the main menu's mode carousel (game_menu MODES).
+    pub(crate) fn from_menu(mode: usize) -> Self {
+        match mode {
+            2 => LobbyMode::Realism,
+            3 | 4 => LobbyMode::Versus,
+            m if m == crate::survival::MODE_INDEX || m == 6 => LobbyMode::Survival,
+            7 => LobbyMode::Scavenge,
+            _ => LobbyMode::Coop,
+        }
+    }
+    /// L4D360UI_Lobby_Title_*.
+    fn title(self) -> &'static str {
+        match self {
+            LobbyMode::Coop => "CAMPAIGN LOBBY",
+            LobbyMode::Realism => "REALISM LOBBY",
+            LobbyMode::Versus => "VERSUS LOBBY",
+            LobbyMode::Survival => "SURVIVAL LOBBY",
+            LobbyMode::Scavenge => "SCAVENGE LOBBY",
+        }
+    }
+}
+
+/// The five yellow summary lines (LobbyDetailsSummary.res): each mode lists
+/// its entries in order and the unused lines stay empty. Co-op and Realism:
+/// access, difficulty, campaign, chapter, server; Versus: access, campaign,
+/// chapter, server; Survival: access, difficulty, chapter, server; Scavenge:
+/// access, difficulty, chapter, rounds, server.
+pub(crate) fn summary_lines(
+    mode: LobbyMode,
+    access: &str,
+    difficulty: crate::campaign_settings::Difficulty,
+    campaign: &str,
+    chapter: &str,
+    server: &str,
+) -> [String; 5] {
+    // L4D360UI_Difficulty_*_coop / _realism; Survival and Versus name the
+    // mode (L4D360UI_Lobby_Survival / _Versus).
+    let difficulty = match mode {
+        LobbyMode::Coop => format!("Campaign - {}", difficulty.name()),
+        LobbyMode::Realism => format!("Realism - {}", difficulty.name()),
+        LobbyMode::Survival => "Survival".to_string(),
+        LobbyMode::Versus => "Versus".to_string(),
+        LobbyMode::Scavenge => "Scavenge".to_string(),
+    };
+    let lines: Vec<String> = match mode {
+        LobbyMode::Coop | LobbyMode::Realism => {
+            vec![access.into(), difficulty, campaign.into(), chapter.into(), server.into()]
+        }
+        LobbyMode::Versus => vec![access.into(), campaign.into(), chapter.into(), server.into()],
+        LobbyMode::Survival => vec![access.into(), difficulty, chapter.into(), server.into()],
+        LobbyMode::Scavenge => vec![access.into(), difficulty, chapter.into(), String::new(), server.into()],
+    };
+    let mut out: [String; 5] = Default::default();
+    for (slot, line) in out.iter_mut().zip(lines) {
+        *slot = line;
+    }
+    out
+}
+
+/// CHOOSE CHARACTER entries in retail order (DropDownCoopCharacters.res:
+/// Gambler, Producer, Coach, Mechanic, then Random). The original
+/// campaigns' survivors take the same places (Bill, Zoey, Louis, Francis:
+/// the characters each L4D2 survivor stands in for).
+pub(crate) fn character_rows(original: bool) -> [crate::campaign_settings::Survivor; 4] {
+    use crate::campaign_settings::Survivor;
+    if original {
+        [Survivor::Bill, Survivor::Zoey, Survivor::Louis, Survivor::Francis]
+    } else {
+        [Survivor::Nick, Survivor::Rochelle, Survivor::Coach, Survivor::Ellis]
+    }
+}
+/// The CHOOSE CHARACTER entry for Random.
+pub(crate) const RANDOM_ROW: u8 = 4;
+
+/// The hero portrait (HeroPortrait) for a character entry: the lobby
+/// pictures for The Passing's cast, the L4D1 select pictures for the
+/// original survivors, select_random for Random.
+fn hero_key(survivor: Option<crate::campaign_settings::Survivor>) -> String {
+    use crate::campaign_settings::Survivor;
+    match survivor {
+        None => "select_random".into(),
+        Some(s @ (Survivor::Bill | Survivor::Zoey | Survivor::Francis | Survivor::Louis)) => {
+            format!("select_{}", s.name().to_ascii_lowercase())
+        }
+        Some(s) => format!("s_panel_lobby_{}", s.character()),
     }
 }
 
@@ -61,6 +175,75 @@ pub(crate) struct Lobby {
     pub client: bool,
     /// "connect" address to share while hosting.
     pub address: String,
+    /// Session ids of `members` (same order) and our own, for Kick Player.
+    pub member_ids: Vec<u32>,
+    pub my_id: u32,
+    /// Players the leader kicked, for multiplayer.rs.
+    pub kick: Vec<u32>,
+    /// The player row whose flyout is open (with `open` Some(PLAYER_DROP)).
+    pub player_slot: usize,
+}
+
+/// `Lobby::open` value of the player flyout.
+pub(crate) const PLAYER_DROP: u8 = 2;
+
+/// Sets the access from the PERMISSIONS flyout and posts the change in the
+/// lobby chat (L4D360UI_Lobby_Access_Changed_*).
+pub(crate) fn set_access(lobby: &mut Lobby, access: Access, now: f64) {
+    lobby.open = None;
+    if lobby.access == access {
+        return;
+    }
+    lobby.access = access;
+    lobby.chat.push(ChatLine {
+        prefix: String::new(),
+        name: String::new(),
+        text: access.changed().into(),
+        team: Team::Survivor,
+        notice: true,
+        at: now,
+    });
+}
+
+/// Survivors other players hold (online), which CHOOSE CHARACTER refuses.
+pub(crate) fn taken(lobby: &Lobby) -> Vec<String> {
+    lobby
+        .members
+        .iter()
+        .zip(&lobby.member_ids)
+        .filter(|(_, id)| **id != lobby.my_id)
+        .map(|((_, survivor, _), _)| survivor.to_ascii_lowercase())
+        .collect()
+}
+
+/// A CHOOSE CHARACTER entry: the survivor (Random picks a free one), or
+/// None when the survivor is taken (or every one is).
+pub(crate) fn pick_character(
+    lobby: &Lobby,
+    original: bool,
+    row: u8,
+    seed: u64,
+) -> Option<crate::campaign_settings::Survivor> {
+    let taken = taken(lobby);
+    let rows = character_rows(original);
+    let free: Vec<_> = rows.iter().copied().filter(|s| !taken.contains(&s.name().to_ascii_lowercase())).collect();
+    if row == RANDOM_ROW {
+        return (!free.is_empty()).then(|| free[(seed % free.len() as u64) as usize]);
+    }
+    rows.get(row as usize).copied().filter(|s| free.contains(s))
+}
+
+/// What the player flyout offers on `slot`: (send message, view Steam ID,
+/// kick). The leader's flyout adds Kick Player on the others' rows.
+pub(crate) fn player_options(lobby: &Lobby, slot: usize) -> Option<(u64, bool)> {
+    let steam = if lobby.members.is_empty() {
+        (slot == 0).then(|| crate::steam::me().unwrap_or(0))?
+    } else {
+        lobby.members.get(slot)?.2
+    };
+    let kick = !lobby.client
+        && lobby.member_ids.get(slot).is_some_and(|id| *id != lobby.my_id);
+    Some((steam, kick))
 }
 
 #[derive(Component)]
@@ -84,8 +267,20 @@ pub(crate) struct LobbySlotAvatar(usize);
 pub(crate) struct LobbyChatInput;
 #[derive(Component)]
 pub(crate) struct LobbyDrop(u8);
+/// A flyout entry whose enabled and disabled looks swap: (drop, row,
+/// enabled look).
 #[derive(Component)]
-pub(crate) struct LobbyAccessRow(usize);
+pub(crate) struct LobbyFlyoutRow(u8, u8, bool);
+/// The CHOOSE CHARACTER hero portrait and its pictures.
+#[derive(Component)]
+pub(crate) struct LobbyHero(std::collections::HashMap<String, Handle<Image>>);
+/// Buttons only the lobby leader may use (EDIT GAME SETTINGS, PERMISSIONS,
+/// START THE GAME): disabled for guests.
+#[derive(Component)]
+pub(crate) struct LeaderOnly;
+/// A drop-down button, widened to OpenButtonWidth (230) while open.
+#[derive(Component)]
+pub(crate) struct LobbyDropButton(u8);
 
 /// Text fields filled by `presentation`.
 const TITLE: u8 = 0;
@@ -240,49 +435,83 @@ pub(super) fn setup(
             // BtnStartGame fgcolor_override 255 12 12 (PC). Not a Hybrid
             // button: its hover painting would replace the red.
             let button = commands
-                .spawn((Button, r(-240., y, 180., 15.), BackgroundColor(Color::NONE), Action(action), LobbyStartButton, ChildOf(panel)))
-                .id();
-            commands.spawn((Text::new(label), small(font, 19.), TextColor(Color::srgb_u8(255, 12, 12)), ChildOf(button)));
-        } else {
-            hybrid_button(commands, panel, label, font, r(-240., y, 180., 15.), action, Hybrid::Flyout);
-        }
-    }
-    // CHOOSE CHARACTER and PERMISSIONS drop-downs (FlyoutMenu), opened to
-    // the right of their buttons.
-    for (drop, y, count) in [(0u8, 226., 4usize), (1u8, 266., 3usize)] {
-        let list = commands
-            .spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    display: Display::None,
-                    ..r(-55., y, 150., 15. * count as f32)
-                },
-                BackgroundColor(Color::srgb(0.03, 0.03, 0.03)),
-                GlobalZIndex(120),
-                LobbyDrop(drop),
-                ChildOf(panel),
-            ))
-            .id();
-        for index in 0..count {
-            let action = if drop == 0 { ButtonAction::Choose(3, index) } else { ButtonAction::LobbyAccess(index as u8) };
-            let row = commands
                 .spawn((
                     Button,
-                    Node {
-                        width: percent(100.),
-                        height: vh(22.5 / 7.2),
-                        padding: UiRect::horizontal(vh(8. / 7.2)),
-                        ..default()
-                    },
-                    Action(action),
+                    r(-240., y, 180., 15.),
                     BackgroundColor(Color::NONE),
-                    LobbyAccessRow(drop as usize * 10 + index),
-                    ChildOf(list),
+                    Action(action),
+                    LobbyStartButton,
+                    LeaderOnly,
+                    ChildOf(panel),
                 ))
                 .id();
-            commands.spawn((Text::new(""), small(font, 19.), ChoiceText(drop, index), ChildOf(row)));
+            commands.spawn((Text::new(label), small(font, 19.), TextColor(START_RED), ChildOf(button)));
+        } else {
+            // The drop-down buttons (DropDownButton style) paint the open
+            // state while their flyout shows.
+            let style = if matches!(action, ButtonAction::LobbyDrop(_)) { Hybrid::Main } else { Hybrid::Flyout };
+            let button = hybrid_button(commands, panel, label, font, r(-240., y, 180., 15.), action, style);
+            if let ButtonAction::LobbyDrop(drop) = action {
+                commands.entity(button).insert(LobbyDropButton(drop));
+            }
+            if matches!(action, ButtonAction::EditLobbySettings | ButtonAction::LobbyDrop(1)) {
+                commands.entity(button).insert(LeaderOnly);
+            }
         }
     }
+    // The flyouts open at the top right of their button once it has
+    // widened to OpenButtonWidth 230 (c-240 + 230); rows are 20 tall.
+    // CHOOSE CHARACTER (DropDownCoopCharacters.res, 156 x 105): the hero
+    // portrait (12, 4) 64 x 64 and the entries at x 80, 70 wide.
+    let flyout = flyout_panel(commands, panel, Node { display: Display::None, ..r(-10., 226., 156., 105.) }, 22.5);
+    commands.entity(flyout).insert((LobbyDrop(0), GlobalZIndex(120)));
+    let mut heroes = std::collections::HashMap::new();
+    for key in ["select_random", "select_bill", "select_zoey", "select_louis", "select_francis"]
+        .into_iter()
+        .map(String::from)
+        .chain(["gambler", "producer", "coach", "mechanic"].into_iter().map(|c| format!("s_panel_lobby_{c}")))
+    {
+        let handle = image(assets, images, &format!("materials/vgui/{key}.vtf"));
+        heroes.insert(key, handle);
+    }
+    let random = heroes.get("select_random").cloned().unwrap_or_default();
+    commands.spawn((ImageNode::new(random), rect(18., 6., 96., 96.), LobbyHero(heroes), ChildOf(flyout)));
+    for row in 0..5u8 {
+        flyout_row(commands, flyout, font, 0, row, row_rect(120., row, 105.), ButtonAction::LobbyCharacter(row));
+    }
+    // PERMISSIONS (DropDownLobbyGameAccess.res, PC: 146 x 45).
+    let flyout = flyout_panel(commands, panel, Node { display: Display::None, ..r(-10., 266., 146., 45.) }, 22.5);
+    commands.entity(flyout).insert((LobbyDrop(1), GlobalZIndex(120)));
+    for (row, access) in Access::FLYOUT.into_iter().enumerate() {
+        hybrid_button(
+            commands,
+            flyout,
+            access.label(),
+            font,
+            row_rect(12., row as u8, 200.),
+            ButtonAction::LobbyAccess(row as u8),
+            Hybrid::Flyout,
+        );
+    }
+    // A player's name (DropDownLobbySteamPlayer.res 150 x 65; the leader's
+    // DropDownLobbySteamPlayerLeader.res 150 x 85 adds Kick Player). Mute
+    // Player is disabled (there is no voice chat). Placed by `presentation`
+    // under the row's name.
+    let flyout = flyout_panel(commands, panel, Node { display: Display::None, ..r(ROW_X + 91., ROW_Y + 27., 150., 85.) }, 22.5);
+    commands.entity(flyout).insert((LobbyDrop(PLAYER_DROP), LobbyPlayerFlyout, GlobalZIndex(120)));
+    for (row, label) in ["Send Message", "View Steam ID"].into_iter().enumerate() {
+        hybrid_button(
+            commands,
+            flyout,
+            label,
+            font,
+            row_rect(12., row as u8, 200.),
+            ButtonAction::LobbyPlayerCmd(row as u8),
+            Hybrid::Flyout,
+        );
+    }
+    disabled_label(commands, flyout, "Mute Player", font, row_rect(12., 2, 200.));
+    flyout_row(commands, flyout, font, PLAYER_DROP, 3, row_rect(12., 3, 200.), ButtonAction::LobbyPlayerCmd(3));
     // Player slots (SurvivorListItem.res): ImgReady (2, 8), the voice status
     // (20, 10), ImgPlayerPortrait (40, 0) 28 x 28, PnlGamerPic (72, 11)
     // 16 x 16, and the name drop-down (91, 12) with its ">" indicator.
@@ -326,6 +555,13 @@ pub(super) fn setup(
             TextLayout::linebreak(bevy::text::LineBreak::NoWrap),
             r(ROW_X + 91., y + 5., 180., 15.),
             LobbySlot(slot),
+            // The name is the player drop-down (DrpPlayer): it opens the
+            // player flyout. Hybrid only keeps the plain buttons' red hover
+            // fill off it.
+            Button,
+            BackgroundColor(Color::NONE),
+            Action(ButtonAction::LobbyPlayer(slot as u8)),
+            Hybrid::Flyout,
             ChildOf(panel),
         ));
     }
@@ -426,8 +662,36 @@ pub(super) fn setup(
 
 #[derive(Component)]
 pub(crate) struct LobbyStartButton;
+/// The player flyout (moved under the chosen row).
 #[derive(Component)]
-pub(crate) struct ChoiceText(u8, usize);
+pub(crate) struct LobbyPlayerFlyout;
+/// BtnStartGame's PC colour.
+const START_RED: Color = Color::srgb(1., 12. / 255., 12. / 255.);
+
+/// Flyout entry `row` (20 retail lines = 30 pixels apart), its label set
+/// like the other flyouts' (FLYOUT_TEXT below the top, centred in the row).
+fn row_rect(x: f32, row: u8, w: f32) -> Node {
+    rect(x, FLYOUT_TEXT + (LOBBY_ROW - FLYOUT_ROW) * 0.5 + row as f32 * LOBBY_ROW, w, LOBBY_ROW)
+}
+const LOBBY_ROW: f32 = 30.;
+
+/// A flyout entry that can be disabled: the hybrid button and a disabled
+/// copy in the same place, one shown at a time (`presentation`). The label
+/// is filled in by `presentation` too.
+fn flyout_row(
+    commands: &mut Commands,
+    flyout: Entity,
+    font: &Handle<Font>,
+    drop: u8,
+    row: u8,
+    node: Node,
+    action: ButtonAction,
+) {
+    let on = hybrid_button(commands, flyout, "", font, node.clone(), action, Hybrid::Flyout);
+    commands.entity(on).insert(LobbyFlyoutRow(drop, row, true));
+    let off = disabled_label(commands, flyout, "", font, node);
+    commands.entity(off).insert(LobbyFlyoutRow(drop, row, false));
+}
 
 /// Posts "Name joined." when the lobby is created (L4D360UI_Lobby_Player_Joined).
 pub(super) fn open(lobby: &mut Lobby, now: f64) {
@@ -593,11 +857,9 @@ pub(crate) fn presentation(
         Option<&LobbySlot>,
         Option<&LobbyChatLine>,
         Option<&LobbyChatInput>,
-        Option<&ChoiceText>,
     )>,
     mut poster: Query<&mut ImageNode, (With<LobbyPoster>, Without<LobbySlotPortrait>)>,
     mut portraits: Query<(&LobbySlotPortrait, &mut ImageNode, &mut Node), (Without<LobbyPoster>, Without<LobbySlotPart>)>,
-    mut drops: Query<(&LobbyDrop, &mut Node), (Without<LobbySlotPortrait>, Without<LobbySlotPart>)>,
     mut parts: Query<(&LobbySlotPart, &mut Node), (Without<LobbySlotPortrait>, Without<LobbyDrop>)>,
     start: Query<&Children, With<LobbyStartButton>>,
     mut colors: Query<&mut TextColor, Without<Glow>>,
@@ -613,25 +875,24 @@ pub(crate) fn presentation(
     let c = &catalog.campaigns[sel.campaign];
     let ch = &c.chapters[sel.chapter];
     let me = crate::game_chat::local_name();
-    let roster = Survivor::roster(c.original);
-    // Retail order (LobbyDetailsSummary): access, "Campaign - <difficulty>"
-    // (L4D360UI_Difficulty_*_coop), campaign, chapter ("1: Hotel"), server
-    // type (L4D360UI_Lobby_ServerType_Listen).
-    let survival = frontend.mode == crate::survival::MODE_INDEX;
+    let mode = LobbyMode::from_menu(frontend.mode);
     let xbox = crate::xbox_link::in_xbox_lobby();
-    let summary = [
-        if xbox { "System Link Game".to_string() } else { lobby.access.label().to_string() },
-        if survival { "Survival".to_string() } else { format!("Campaign - {}", sel.difficulty.name()) },
-        c.name.clone(),
-        ch.name.clone(),
-        if xbox { String::new() } else { "Hosting Local Server".to_string() },
-    ];
+    // L4D360UI_Access_LAN on a System Link game; the server line is
+    // L4D360UI_Lobby_ServerType_Listen (we always host the game).
+    let summary = summary_lines(
+        mode,
+        if xbox { "System Link Game" } else { lobby.access.label() },
+        sel.difficulty,
+        &c.name,
+        &ch.name,
+        if xbox { "" } else { "Hosting Local Server" },
+    );
     let leader = if lobby.leader.is_empty() { me.clone() } else { lobby.leader.clone() };
     let shown: Vec<&ChatLine> = lobby.chat.lines.iter().rev().take(CHAT_LINES).collect();
-    for (mut text, field, slot, chat, input, choice) in &mut texts {
+    for (mut text, field, slot, chat, input) in &mut texts {
         let value = if let Some(field) = field {
             match field.0 {
-                TITLE => if survival { "SURVIVAL LOBBY" } else { "CAMPAIGN LOBBY" }.to_string(),
+                TITLE => mode.title().to_string(),
                 LEADER => format!("Lobby Leader: {leader}"),
                 n => summary.get((n - SUMMARY) as usize).cloned().unwrap_or_default(),
             }
@@ -653,12 +914,6 @@ pub(crate) fn presentation(
             shown.get(CHAT_LINES - 1 - chat.0).map(|l| l.plain()).unwrap_or_default()
         } else if input.is_some() {
             format!("Say: {}_", lobby.input)
-        } else if let Some(choice) = choice {
-            if choice.0 == 0 {
-                roster.get(choice.1).map(|s| s.name().to_string()).unwrap_or_default()
-            } else {
-                Access::ALL[choice.1].label().to_string()
-            }
         } else {
             continue;
         };
@@ -712,13 +967,109 @@ pub(crate) fn presentation(
             node.display = display;
         }
     }
-    for (drop, mut node) in &mut drops {
+    // START THE GAME: red for the leader, the disabled grey for a guest
+    // (L4D360UI_Lobby_StartMatchmacking_Disabled_Tip).
+    let start_colour = if lobby.client { DISABLED_GREY } else { START_RED };
+    for children in &start {
+        for child in children {
+            if let Ok(mut colour) = colors.get_mut(*child) {
+                if colour.0 != start_colour {
+                    colour.0 = start_colour;
+                }
+            }
+        }
+    }
+}
+
+/// Disabled button text (88 97 104 at alpha 64, as `disabled_label`).
+const DISABLED_GREY: Color = Color::srgba(88. / 255., 97. / 255., 104. / 255., 64. / 255.);
+
+/// The lobby flyouts: which one shows (and where the player flyout goes),
+/// the drop-down buttons' open width, each entry's label and whether it is
+/// enabled, and the hero portrait.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flyouts(
+    frontend: Res<Frontend>,
+    lobby: Res<Lobby>,
+    sel: Res<crate::campaign_settings::Selection>,
+    catalog: Res<crate::campaign_settings::Catalog>,
+    mut panels: Query<(&LobbyDrop, &mut Node, Has<LobbyPlayerFlyout>), Without<LobbyFlyoutRow>>,
+    mut buttons: Query<(&LobbyDropButton, &mut Node), (Without<LobbyDrop>, Without<LobbyFlyoutRow>)>,
+    mut rows: Query<(&LobbyFlyoutRow, &mut Node, Option<&Interaction>, &Children), Without<LobbyDrop>>,
+    mut labels: Query<&mut Text>,
+    mut hero: Query<(&LobbyHero, &mut ImageNode)>,
+) {
+    use crate::campaign_settings::Survivor;
+    if frontend.page != Page::Lobby {
+        return;
+    }
+    for (drop, mut node, player) in &mut panels {
         let display = if lobby.open == Some(drop.0) { Display::Flex } else { Display::None };
         if node.display != display {
             node.display = display;
         }
+        if player {
+            // Under the chosen row's name.
+            let top = vh(1.5 * (ROW_Y + lobby.player_slot as f32 * ROW_STEP + 27. + FRAME_Y) / 7.2);
+            if node.top != top {
+                node.top = top;
+            }
+            // The leader's flyout is one entry (20 lines) taller.
+            let kick = player_options(&lobby, lobby.player_slot).is_some_and(|(_, kick)| kick);
+            let tall = vh(1.5 * if kick { 85. } else { 65. } / 7.2);
+            if node.height != tall {
+                node.height = tall;
+            }
+        }
     }
-    let _ = (&start, &mut colors);
+    for (button, mut node) in &mut buttons {
+        // OpenButtonWidth 230 while open, 180 otherwise.
+        let width = vh(1.5 * if lobby.open == Some(button.0) { 230. } else { 180. } / 7.2);
+        if node.width != width {
+            node.width = width;
+        }
+    }
+    let original = catalog.campaigns.get(sel.campaign).is_some_and(|c| c.original);
+    let characters = character_rows(original);
+    let taken = taken(&lobby);
+    let kick = player_options(&lobby, lobby.player_slot).is_some_and(|(_, kick)| kick);
+    let mut hovered: Option<Option<Survivor>> = None;
+    for (row, mut node, interaction, children) in &mut rows {
+        let (label, enabled, shown) = match row.0 {
+            0 if row.1 == RANDOM_ROW => ("Random".to_string(), taken.len() < 4, true),
+            0 => {
+                let s = characters[row.1 as usize];
+                (s.name().to_string(), !taken.contains(&s.name().to_ascii_lowercase()), true)
+            }
+            // Kick Player: the leader's flyout only.
+            _ => ("Kick Player".to_string(), true, kick),
+        };
+        let display = if shown && enabled == row.2 { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+        if row.0 == 0 && row.2 && matches!(interaction, Some(Interaction::Hovered | Interaction::Pressed)) {
+            hovered = Some((row.1 != RANDOM_ROW).then(|| characters[row.1 as usize]));
+        }
+        // The disabled copy keeps its label one level down.
+        for child in children {
+            if let Ok(mut text) = labels.get_mut(*child) {
+                if text.0 != label {
+                    text.0 = label.clone();
+                }
+            }
+        }
+    }
+    // The portrait follows the entry under the pointer, else the survivor
+    // being played.
+    let key = hero_key(hovered.unwrap_or(Some(sel.survivor)));
+    for (pictures, mut image) in &mut hero {
+        if let Some(handle) = pictures.0.get(&key) {
+            if image.image != *handle {
+                image.image = handle.clone();
+            }
+        }
+    }
 }
 
 /// Steam avatars already turned into images, and when missing ones were
@@ -807,5 +1158,78 @@ mod tests {
         leave(&mut lobby);
         assert!(lobby.chat.lines.is_empty() && lobby.input.is_empty() && !lobby.joined && lobby.left);
         assert_eq!(lobby.access, Access::Friends, "the access choice is kept");
+    }
+
+    #[test]
+    fn summary_lines_follow_the_mode() {
+        use crate::campaign_settings::Difficulty::Advanced;
+        let lines = |mode| summary_lines(mode, "Public Game", Advanced, "Dead Center", "1: Hotel", "Hosting Local Server");
+        assert_eq!(
+            lines(LobbyMode::Coop),
+            ["Public Game", "Campaign - Advanced", "Dead Center", "1: Hotel", "Hosting Local Server"].map(String::from)
+        );
+        assert_eq!(lines(LobbyMode::Realism)[1], "Realism - Advanced");
+        assert_eq!(
+            lines(LobbyMode::Survival),
+            ["Public Game", "Survival", "1: Hotel", "Hosting Local Server", ""].map(String::from)
+        );
+        assert_eq!(
+            lines(LobbyMode::Versus),
+            ["Public Game", "Dead Center", "1: Hotel", "Hosting Local Server", ""].map(String::from)
+        );
+        assert_eq!(LobbyMode::from_menu(0).title(), "CAMPAIGN LOBBY");
+        assert_eq!(LobbyMode::from_menu(2).title(), "REALISM LOBBY");
+        assert_eq!(LobbyMode::from_menu(crate::survival::MODE_INDEX).title(), "SURVIVAL LOBBY");
+    }
+
+    #[test]
+    fn permissions_offer_friends_and_public_and_post_the_change() {
+        assert_eq!(Access::FLYOUT, [Access::Friends, Access::Public]);
+        let mut lobby = Lobby::default();
+        set_access(&mut lobby, Access::Public, 1.);
+        assert!(lobby.chat.lines.is_empty(), "no change, no notice");
+        set_access(&mut lobby, Access::Friends, 2.);
+        assert_eq!(lobby.access, Access::Friends);
+        assert_eq!(lobby.chat.lines.back().unwrap().text, "Game is now friends-only.");
+    }
+
+    #[test]
+    fn characters_come_in_retail_order_and_taken_ones_are_refused() {
+        use crate::campaign_settings::Survivor;
+        assert_eq!(character_rows(false), [Survivor::Nick, Survivor::Rochelle, Survivor::Coach, Survivor::Ellis]);
+        assert_eq!(character_rows(true), [Survivor::Bill, Survivor::Zoey, Survivor::Louis, Survivor::Francis]);
+        let mut lobby = Lobby::default();
+        assert_eq!(pick_character(&lobby, false, 1, 0), Some(Survivor::Rochelle));
+        // Online: we are id 1; the leader (0) plays Nick, another Coach.
+        lobby.members = vec![
+            ("Host".into(), "Nick".into(), 0),
+            ("Me".into(), "Ellis".into(), 0),
+            ("Third".into(), "Coach".into(), 0),
+        ];
+        lobby.member_ids = vec![0, 1, 2];
+        lobby.my_id = 1;
+        assert_eq!(pick_character(&lobby, false, 0, 0), None, "Nick is taken");
+        assert_eq!(pick_character(&lobby, false, 3, 0), Some(Survivor::Ellis), "our own is free");
+        for seed in 0..8 {
+            let s = pick_character(&lobby, false, RANDOM_ROW, seed).unwrap();
+            assert!(matches!(s, Survivor::Rochelle | Survivor::Ellis), "{s:?}");
+        }
+        assert_eq!(hero_key(None), "select_random");
+        assert_eq!(hero_key(Some(Survivor::Coach)), "s_panel_lobby_coach");
+        assert_eq!(hero_key(Some(Survivor::Zoey)), "select_zoey");
+    }
+
+    #[test]
+    fn only_the_leader_kicks_and_never_themselves() {
+        let mut lobby = Lobby::default();
+        lobby.members = vec![("Host".into(), "Nick".into(), 7), ("Guest".into(), "Ellis".into(), 9)];
+        lobby.member_ids = vec![0, 1];
+        lobby.my_id = 0;
+        assert_eq!(player_options(&lobby, 0), Some((7, false)));
+        assert_eq!(player_options(&lobby, 1), Some((9, true)));
+        assert_eq!(player_options(&lobby, 2), None, "open slots have no flyout");
+        lobby.client = true;
+        lobby.my_id = 1;
+        assert_eq!(player_options(&lobby, 0), Some((7, false)), "a guest cannot kick");
     }
 }

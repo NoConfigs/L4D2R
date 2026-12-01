@@ -133,7 +133,7 @@ pub(crate) enum ButtonAction {
     EditLobbySettings,
     /// Lobby drop-down: 0 CHOOSE CHARACTER, 1 PERMISSIONS.
     LobbyDrop(u8),
-    /// Lobby PERMISSIONS entry (Public, Friends-Only, Private).
+    /// Lobby PERMISSIONS entry (lobby::Access::FLYOUT: Friends-Only, Public).
     LobbyAccess(u8),
     /// Lobby LEAVE LOBBY: back to the main menu.
     LeaveLobby,
@@ -141,6 +141,12 @@ pub(crate) enum ButtonAction {
     LobbyInvite,
     /// Lobby START THE GAME (same as START GAME).
     LobbyStart,
+    /// Lobby CHOOSE CHARACTER entry (retail order; 4 is Random).
+    LobbyCharacter(u8),
+    /// Lobby: a player's name, opening their flyout (row).
+    LobbyPlayer(u8),
+    /// Lobby player flyout: 0 Send Message, 1 View Steam ID, 3 Kick Player.
+    LobbyPlayerCmd(u8),
     /// Main menu JOIN A GAME.
     Browser,
     /// A game row in JOIN A GAME (a second press joins it).
@@ -352,6 +358,8 @@ fn label_size(action: ButtonAction) -> f32 {
             | ButtonAction::LeaveLobby
             | ButtonAction::LobbyInvite
             | ButtonAction::LobbyStart
+            | ButtonAction::LobbyCharacter(_)
+            | ButtonAction::LobbyPlayerCmd(_)
             | ButtonAction::BrowserJoin
             | ButtonAction::SetDifficulty(_)
             | ButtonAction::DisplayMode
@@ -540,7 +548,7 @@ fn disabled_label(
     label: &str,
     font: &Handle<Font>,
     node: Node,
-) {
+) -> Entity {
     let colour = Color::srgb_u8(88, 97, 104);
     let root = commands.spawn((node, ChildOf(parent))).id();
     commands.spawn((
@@ -555,6 +563,7 @@ fn disabled_label(
     ));
     // Drawn at full alpha, unlike the focus glow.
     spawn_glow(commands, root, label, font, 17. / 7.2, colour.with_alpha(DISABLED_SHARE));
+    root
 }
 /// How far the home OPTIONS button sits from where the OPTIONS flyout is
 /// drawn for (150, 399, 270 wide): one row lower since JOIN A GAME; on
@@ -621,8 +630,9 @@ pub fn hybrid_paint(
     frontend: Res<Frontend>,
     time: Res<Time>,
     windows: Query<&Window>,
-    buttons: Query<(&Interaction, &Action, &Children), With<Hybrid>>,
+    buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>), With<Hybrid>>,
     mut texts: Query<(&mut TextColor, &ComputedNode, Has<Glow>)>,
+    game_lobby: Option<Res<lobby::Lobby>>,
     mut open_parts: Query<&mut Node, (With<OpenPart>, Without<Blotch>)>,
     mut blotches: Query<&mut Node, (With<Blotch>, Without<OpenPart>)>,
 ) {
@@ -632,14 +642,19 @@ pub fn hybrid_paint(
     let unit = windows.iter().next().map_or(1., |w| w.height() / 720.);
     // OptionsFlyout.res InitialFocus "BtnVideo": Video holds the focus until
     // the mouse moves onto another entry.
-    let flyout_hover = buttons.iter().any(|(i, a, _)| {
+    let flyout_hover = buttons.iter().any(|(i, a, _, _)| {
         matches!(i, Interaction::Hovered | Interaction::Pressed)
             && matches!(a.0, ButtonAction::Audio | ButtonAction::Video | ButtonAction::TouchHud | ButtonAction::Glows)
     });
-    for (interaction, action, children) in &buttons {
+    let lobby_open = game_lobby.as_ref().and_then(|l| l.open);
+    let lobby_guest = game_lobby.as_ref().is_some_and(|l| l.client);
+    for (interaction, action, children, leader_only) in &buttons {
         let open = matches!(action.0, ButtonAction::Options) && frontend.page == Page::Options
-            || matches!(action.0, ButtonAction::Vote) && frontend.page == Page::Vote;
-        let focused = matches!(interaction, Interaction::Hovered | Interaction::Pressed)
+            || matches!(action.0, ButtonAction::Vote) && frontend.page == Page::Vote
+            || matches!(action.0, ButtonAction::LobbyDrop(d) if Some(d) == lobby_open) && frontend.page == Page::Lobby;
+        // Lobby guests: the leader's buttons are disabled (no focus glow).
+        let disabled = leader_only && lobby_guest;
+        let focused = !disabled && matches!(interaction, Interaction::Hovered | Interaction::Pressed)
             || matches!(action.0, ButtonAction::Video) && frontend.page == Page::Options && !flyout_hover;
         let (grey, blur) = if open {
             (200., 30.)
@@ -648,7 +663,11 @@ pub fn hybrid_paint(
         } else {
             (125., 0.)
         };
-        let text_colour = Color::srgb_u8(grey as u8, grey as u8, grey as u8);
+        let text_colour = if disabled {
+            Color::srgba_u8(88, 97, 104, 64)
+        } else {
+            Color::srgb_u8(grey as u8, grey as u8, grey as u8)
+        };
         let glow_colour = Color::WHITE.with_alpha(blur / 255. * GLOW_SHARE);
         let mut label_width = 0.;
         for child in children {
@@ -1768,6 +1787,25 @@ pub fn update(
             queue.play("Menu.Deny", None);
             continue;
         }
+        // A survivor someone else holds, or a player flyout entry with
+        // nothing to act on (no Steam ID).
+        if frontend.page == Page::Lobby {
+            let refused = match (action, game_lobby.as_ref(), catalog.as_ref(), selection.as_ref()) {
+                (ButtonAction::LobbyCharacter(row), Some(l), Some(cat), Some(sel)) => {
+                    let original = cat.campaigns.get(sel.campaign).is_some_and(|c| c.original);
+                    lobby::pick_character(l, original, row, 0).is_none()
+                }
+                (ButtonAction::LobbyPlayerCmd(cmd), Some(l), _, _) => match lobby::player_options(l, l.player_slot) {
+                    Some((steam, kick)) => if cmd == 3 { !kick } else { steam == 0 || !crate::steam::available() },
+                    None => true,
+                },
+                _ => false,
+            };
+            if refused {
+                queue.play("Menu.Deny", None);
+                continue;
+            }
+        }
         queue.play("Menu.Select", None);
         match action {
             ButtonAction::Mode(offset) => frontend.mode = (frontend.mode + offset) % MODES.len(),
@@ -1917,8 +1955,45 @@ pub fn update(
             }
             ButtonAction::LobbyAccess(index) => {
                 if let Some(l) = game_lobby.as_mut() {
-                    l.access = [lobby::Access::Public, lobby::Access::Friends, lobby::Access::Private]
-                        [(index as usize).min(2)];
+                    let access = lobby::Access::FLYOUT[(index as usize).min(lobby::Access::FLYOUT.len() - 1)];
+                    lobby::set_access(l, access, now);
+                }
+            }
+            ButtonAction::LobbyCharacter(row) => {
+                if let (Some(l), Some(sel), Some(cat)) = (game_lobby.as_mut(), selection.as_mut(), catalog.as_ref()) {
+                    let original = cat.campaigns.get(sel.campaign).is_some_and(|c| c.original);
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_nanos() as u64);
+                    if let Some(survivor) = lobby::pick_character(l, original, row, seed) {
+                        sel.survivor = survivor;
+                    }
+                    l.open = None;
+                }
+            }
+            ButtonAction::LobbyPlayer(slot) => {
+                if let Some(l) = game_lobby.as_mut() {
+                    let slot = slot as usize;
+                    if lobby::player_options(l, slot).is_some() {
+                        let again = l.open == Some(lobby::PLAYER_DROP) && l.player_slot == slot;
+                        l.player_slot = slot;
+                        l.open = if again { None } else { Some(lobby::PLAYER_DROP) };
+                    }
+                }
+            }
+            ButtonAction::LobbyPlayerCmd(cmd) => {
+                if let Some(l) = game_lobby.as_mut() {
+                    if let Some((steam, _)) = lobby::player_options(l, l.player_slot) {
+                        match cmd {
+                            0 => crate::steam::overlay_to_user("chat", steam),
+                            1 => crate::steam::overlay_to_user("steamid", steam),
+                            _ => {
+                                if let Some(&id) = l.member_ids.get(l.player_slot) {
+                                    l.kick.push(id);
+                                }
+                            }
+                        }
+                    }
                     l.open = None;
                 }
             }

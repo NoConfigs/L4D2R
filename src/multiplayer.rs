@@ -145,6 +145,8 @@ pub struct SessionCore {
     /// Host: a game is running (`settings` is its current chapter), so a
     /// late joiner is sent straight into it.
     pub playing: bool,
+    /// Events raised outside `update` (a kick), handed out by the next one.
+    pending: Vec<Event>,
 }
 
 impl SessionCore {
@@ -158,6 +160,7 @@ impl SessionCore {
             survivor: survivor.into(),
             address: None,
             playing: false,
+            pending: Vec::new(),
         }
     }
     pub fn is_host(&self) -> bool {
@@ -343,9 +346,26 @@ impl SessionCore {
         }
     }
 
+    /// Host: removes member `id` from the lobby (the leader's player flyout,
+    /// Kick Player). They are told why before the connection closes.
+    pub fn kick(&mut self, id: u32) {
+        if id == 0 || !self.is_host() {
+            return;
+        }
+        if let Role::Host { clients, .. } = &mut self.role {
+            if let Some(c) = clients.iter_mut().find(|c| c.id == id) {
+                let _ = c.peer.queue(json!({"t": "kicked"}).to_string().as_bytes());
+                let _ = c.peer.flush();
+            }
+        }
+        let mut events = Vec::new();
+        self.drop_client(id, &mut events);
+        self.pending.extend(events);
+    }
+
     /// Runs the session for one frame: accepts, reads, relays and sends.
     pub fn update(&mut self) -> Vec<Event> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending);
         match &mut self.role {
             Role::Offline => {}
             Role::Host { .. } => self.update_host(&mut events),
@@ -570,6 +590,11 @@ impl SessionCore {
                 self.close();
                 events.push(Event::Status("Disconnected: the host closed the lobby.".into()));
             }
+            // The leader kicked us (L4D360UI_MsgBx_KickedFromSession).
+            "kicked" => {
+                self.close();
+                events.push(Event::Status("Disconnected: You were kicked from the session.".into()));
+            }
             "refused" => {
                 let reason = text("reason");
                 self.close();
@@ -746,6 +771,19 @@ mod tests {
         host.close();
         let (_, ce) = pump(&mut host, &mut client, |_, b| b.iter().any(|e| matches!(e, Event::Status(_))));
         assert!(ce.iter().any(|e| matches!(e, Event::Status(s) if s.starts_with("Disconnected"))), "{ce:?}");
+        assert!(!client.online());
+    }
+
+    #[test]
+    fn the_leader_kicks_a_player() {
+        let (mut host, mut client) = joined("Host", "Guest");
+        host.kick(0);
+        assert_eq!(host.members.len(), 2, "the leader cannot kick themselves");
+        host.kick(1);
+        assert_eq!(host.members.len(), 1);
+        let (he, ce) = pump(&mut host, &mut client, |_, b| b.iter().any(|e| matches!(e, Event::Status(_))));
+        assert!(he.contains(&Event::Notice("Guest left.".into())), "{he:?}");
+        assert!(ce.contains(&Event::Status("Disconnected: You were kicked from the session.".into())), "{ce:?}");
         assert!(!client.online());
     }
 
@@ -1128,11 +1166,15 @@ pub(crate) fn run(
         for text in std::mem::take(&mut lobby.outgoing) {
             session.core.chat("lobby", &text);
         }
+        for id in std::mem::take(&mut lobby.kick) {
+            session.core.kick(id);
+        }
         for (mode, text) in std::mem::take(&mut chat.outgoing) {
             session.core.chat(if mode == Mode::Team { "team" } else { "all" }, &text);
         }
     } else {
         lobby.outgoing.clear();
+        lobby.kick.clear();
         chat.outgoing.clear();
         lobby.started = false;
     }
@@ -1266,6 +1308,8 @@ pub(crate) fn run(
         let mut members: Vec<&Member> = session.core.members.iter().collect();
         members.sort_by_key(|m| m.id);
         lobby.members = members.iter().map(|m| (m.name.clone(), m.survivor.clone(), m.steam)).collect();
+        lobby.member_ids = members.iter().map(|m| m.id).collect();
+        lobby.my_id = session.core.me;
         lobby.leader = session.core.leader().map(|m| m.name.clone()).unwrap_or_default();
         lobby.client = session.core.is_client();
         // Each player is a different survivor: whoever joined later moves
@@ -1291,6 +1335,7 @@ pub(crate) fn run(
         }
     } else if !lobby.members.is_empty() {
         lobby.members.clear();
+        lobby.member_ids.clear();
         lobby.leader.clear();
         lobby.address.clear();
     }

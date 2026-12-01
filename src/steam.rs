@@ -386,6 +386,13 @@ mod imp {
             s.client.friends().activate_invite_dialog(LobbyId::from_raw(lobby));
         }
     }
+    /// Steam overlay on another player ("chat" for Send Message,
+    /// "steamid" for View Steam ID: the lobby player flyout).
+    pub fn overlay_to_user(dialog: &str, user: u64) {
+        if let Some(s) = steam() {
+            s.client.friends().activate_game_overlay_to_user(dialog, steamworks::SteamId::from_raw(user));
+        }
+    }
     /// "Join Game" in the Steam friends list launches/joins with this.
     pub fn set_presence(lobby: Option<u64>) {
         if let Some(s) = steam() {
@@ -438,6 +445,7 @@ mod imp {
     pub fn leave_lobby(_: u64) {}
     pub fn invite(_: u64) {}
     pub fn set_presence(_: Option<u64>) {}
+    pub fn overlay_to_user(_: &str, _: u64) {}
 }
 
 /// Lobby data "game" of rewrite lobbies (app 480 is shared by many games).

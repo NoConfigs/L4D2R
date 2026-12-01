@@ -1654,7 +1654,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     crate::net_infected::install(&mut app);
     app.init_resource::<game_menu::lobby::Lobby>().add_systems(
         Update,
-        (game_menu::lobby::chat_tap, game_menu::lobby::chat_keys, game_menu::lobby::presentation, game_menu::lobby::typing_bar).chain(),
+        (game_menu::lobby::chat_tap, game_menu::lobby::chat_keys, game_menu::lobby::presentation, game_menu::lobby::flyouts, game_menu::lobby::typing_bar).chain(),
     );
     crate::scoreboard::install(&mut app);
     app.add_systems(Update, crate::bullet_impacts::update);
