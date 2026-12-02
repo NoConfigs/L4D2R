@@ -15,6 +15,13 @@
 //!   avatar = mechanic            (optional: gambler, producer, coach, mechanic)
 //!
 //! Console: `xbox_find`, `xbox_join <n>`, `xbox_status`, `xbox_leave`.
+//!
+//! iPhone (no raw Ethernet): the same client runs through a PC bridge
+//! (vendor bridge.rs). On the PC run `xbox_bridge` (or start with
+//! `--xbox-bridge`); the phone finds it on the Wi-Fi by itself and gets the
+//! keys, SendTables and map dictionaries from it, so the phone needs no
+//! xbox-link.cfg. `bridge = <PC IPv4>` in a config forces the bridge and
+//! skips the search; the PC itself cannot play while it bridges.
 
 use bevy::prelude::*;
 use l4d2r_xbox_link::client::{Command, Config, Phase, XboxClient};
@@ -66,6 +73,10 @@ pub(crate) fn log(line: &str) {
 }
 
 fn config_path() -> std::path::PathBuf {
+    if cfg!(target_os = "ios") {
+        // Documents (the working directory), visible in the Files app.
+        return std::path::PathBuf::from("xbox-link.cfg");
+    }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     // From the repository root, or started from runtime\ itself (double-click):
     // the config sits in runtime\ next to the exe.
@@ -93,13 +104,30 @@ fn platform_key(source: &str) -> Result<[u8; 16], String> {
 
 fn load_config() -> Result<Config, String> {
     let path = config_path();
-    let text = std::fs::read_to_string(&path).map_err(|_| format!("Missing {} (see src/xbox_link.rs for the format).", path.display()))?;
+    let text = std::fs::read_to_string(&path).ok();
     let mut get = std::collections::HashMap::new();
-    for line in text.lines() {
+    for line in text.as_deref().unwrap_or("").lines() {
         if let Some((k, v)) = line.split_once('=') {
             get.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
         }
     }
+    // No raw Ethernet on this platform, or `bridge = ...`: through a PC.
+    if cfg!(not(windows)) || get.contains_key("bridge") {
+        return Ok(Config {
+            xex: Default::default(),
+            platform_key: [0; 16],
+            local_address: String::new(),
+            sendtables: Default::default(),
+            maps: Default::default(),
+            name: crate::game_chat::local_name(),
+            avatar: get.get("avatar").cloned().unwrap_or_default(),
+            xuid: Some(stable_xuid(&get)),
+            bridge: Some(bridge_candidates(get.get("bridge").map(String::as_str))),
+        });
+    }
+    let Some(_) = text else {
+        return Err(format!("Missing {} (see src/xbox_link.rs for the format).", path.display()));
+    };
     let need = |k: &str| get.get(k).cloned().ok_or(format!("{} is missing '{k}'", path.display()));
     Ok(Config {
         xex: need("xex")?.into(),
@@ -111,7 +139,77 @@ fn load_config() -> Result<Config, String> {
         // No avatar: the 360 lobby shows us as "?" and the host assigns one.
         avatar: get.get("avatar").cloned().unwrap_or_default(),
         xuid: Some(stable_xuid(&get)),
+        bridge: None,
     })
+}
+
+/// Where to look for a PC bridge: the configured address, or every address
+/// on this device's /24 (unicast: iOS needs no multicast entitlement).
+fn bridge_candidates(configured: Option<&str>) -> Vec<std::net::Ipv4Addr> {
+    if let Some(ip) = configured.and_then(|v| v.parse().ok()) {
+        return vec![ip];
+    }
+    match crate::multiplayer::local_ip() {
+        Some(std::net::IpAddr::V4(me)) => {
+            let [a, b, c, d] = me.octets();
+            (1..=254u8).filter(|x| *x != d).map(|x| std::net::Ipv4Addr::new(a, b, c, x)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// xbox_bridge: let a phone use this PC's System Link (vendor bridge.rs).
+#[cfg(windows)]
+fn start_bridge() -> String {
+    use l4d2r_xbox_link::bridge::server::{start, BridgeConfig};
+    use l4d2r_xbox_link::xnet::{broadcast_keys, xex_lan_key};
+    let mut guard = BRIDGE.lock().unwrap();
+    if guard.is_some() {
+        return "The Xbox bridge is already running (xbox_bridge_stop to stop it).".into();
+    }
+    let config = match load_config() {
+        Ok(c) if c.bridge.is_none() => c,
+        Ok(_) => return "This config uses a bridge itself; remove 'bridge' to run one.".into(),
+        Err(e) => return e,
+    };
+    let keys = match std::fs::read(&config.xex).map_err(|e| e.to_string()).and_then(|x| xex_lan_key(&x).map_err(|e| format!("{e:?}"))) {
+        Ok(lan) => broadcast_keys(&lan, &config.platform_key),
+        Err(e) => return format!("{}: {e}", config.xex.display()),
+    };
+    // The PC's own System Link session would share the MAC with the phone's.
+    *CLIENT.lock().unwrap() = None;
+    match start(BridgeConfig { keys, local_address: config.local_address.clone(), sendtables: config.sendtables, maps: config.maps }) {
+        Ok(b) => {
+            *guard = Some(b);
+            format!("Xbox bridge running on {}: open JOIN A GAME on the phone (same Wi-Fi).", config.local_address)
+        }
+        Err(e) => format!("Xbox bridge failed: {e}"),
+    }
+}
+#[cfg(not(windows))]
+fn start_bridge() -> String {
+    "The Xbox bridge runs on a Windows PC with Npcap.".into()
+}
+#[cfg(windows)]
+static BRIDGE: Mutex<Option<l4d2r_xbox_link::bridge::server::Bridge>> = Mutex::new(None);
+#[cfg(windows)]
+fn bridge_status() -> String {
+    match BRIDGE.lock().unwrap().as_ref() {
+        None => "The Xbox bridge is not running (xbox_bridge).".into(),
+        Some(b) => {
+            let m = b.messages.lock().unwrap();
+            let mut out = "Xbox bridge running.".to_string();
+            for line in m.iter().rev().take(6).rev() {
+                out += &format!("
+  {line}");
+            }
+            out
+        }
+    }
+}
+#[cfg(not(windows))]
+fn bridge_status() -> String {
+    start_bridge()
 }
 
 /// xbox_host: host a System Link game for consoles. Needs `host_recording`
@@ -537,7 +635,8 @@ fn stable_xuid(get: &std::collections::HashMap<String, String>) -> u64 {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     let x = 0xE030_0000_0000_0000u64 | (seed ^ (seed >> 29)) & 0xFFFF_FFFF;
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(config_path()) {
+    // Created on the iPhone, which has no config of its own.
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(cfg!(target_os = "ios")).open(config_path()) {
         let _ = writeln!(f, "xuid = {x:016x}");
     }
     x
@@ -558,6 +657,10 @@ fn leave_on_exit(mut exits: MessageReader<AppExit>) {
 }
 
 fn with_client<T>(f: impl FnOnce(&XboxClient) -> T) -> Result<T, String> {
+    #[cfg(windows)]
+    if BRIDGE.lock().unwrap().is_some() {
+        return Err("This PC is bridging System Link for a phone (xbox_bridge_stop to play here).".into());
+    }
     let mut guard = CLIENT.lock().unwrap();
     if guard.is_none() {
         *guard = Some(XboxClient::start(load_config()?)?);
@@ -612,6 +715,15 @@ pub fn command(command: &str) -> Option<String> {
             })
         }
         "xbox_host" => Some(start_hosting()),
+        "xbox_bridge" => Some(start_bridge()),
+        "xbox_bridge_status" => Some(bridge_status()),
+        "xbox_bridge_stop" => {
+            #[cfg(windows)]
+            {
+                *BRIDGE.lock().unwrap() = None;
+            }
+            Some("Stopped the Xbox bridge.".into())
+        }
         "xbox_host_start" => Some(match HOST.lock().unwrap().as_ref() {
             Some(h) => {
                 h.send(l4d2r_xbox_link::hostrun::HostCommand::Start);
@@ -690,7 +802,9 @@ fn lobby_list(c: &XboxClient) -> String {
 /// JOIN A GAME: keep searching for System Link games while the page is open
 /// (only when System Link is set up; see the module docs).
 pub(crate) fn browser_search() {
-    if CLIENT.lock().unwrap().is_none() && !config_path().exists() {
+    // A PC without a config has no System Link; a phone always looks for a
+    // bridge.
+    if CLIENT.lock().unwrap().is_none() && !config_path().exists() && cfg!(windows) {
         return;
     }
     match with_client(|c| c.send(Command::Search)) {
@@ -1436,7 +1550,12 @@ fn copy_survival(source: Option<Res<crate::game_ui::HudSource>>, mut done: Local
 
 /// --xbox-join: find System Link games at start-up and join the first one
 /// (unattended testing).
-fn auto_join(time: Res<Time<Real>>, mut stage: Local<u8>, mut at: Local<f64>, mut hosted: Local<u8>) {
+fn auto_join(time: Res<Time<Real>>, mut stage: Local<u8>, mut at: Local<f64>, mut hosted: Local<u8>, mut bridged: Local<bool>) {
+    // --xbox-bridge: run the phone bridge from start-up.
+    if !*bridged && time.elapsed_secs_f64() > 2.0 && std::env::args().any(|a| a == "--xbox-bridge") {
+        *bridged = true;
+        log(&command("xbox_bridge").unwrap_or_default());
+    }
     // --xbox-host: host a System Link game at start-up (unattended testing).
     if *hosted < 2 && std::env::args().any(|a| a == "--xbox-host") {
         let now = time.elapsed_secs_f64();

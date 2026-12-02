@@ -36,6 +36,11 @@ pub struct Config {
     /// Our offline xuid. Keep it the same across launches: a new one each time
     /// makes the 360 lobby count a restarted game as a second player.
     pub xuid: Option<u64>,
+    /// Reach System Link through a PC bridge (bridge.rs) instead of this
+    /// machine's adapter: the addresses to look for it at. With a bridge,
+    /// `xex`, `platform_key`, `local_address`, `sendtables` and `maps` are
+    /// not used; the bridge's PC supplies them.
+    pub bridge: Option<Vec<std::net::Ipv4Addr>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,8 +167,11 @@ pub struct XboxClient {
 }
 
 impl XboxClient {
-    #[cfg(windows)]
     pub fn start(config: Config) -> Result<XboxClient, String> {
+        #[cfg(not(windows))]
+        if config.bridge.is_none() {
+            return Err("Xbox System Link needs Windows + Npcap, or a PC bridge".into());
+        }
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = channel();
         let s = shared.clone();
@@ -179,11 +187,6 @@ impl XboxClient {
             .map_err(|e| e.to_string())?;
         Ok(XboxClient { shared, tx })
     }
-    #[cfg(not(windows))]
-    pub fn start(_config: Config) -> Result<XboxClient, String> {
-        Err("Xbox System Link needs Windows + Npcap".into())
-    }
-
     pub fn send(&self, c: Command) {
         let _ = self.tx.send(c);
     }
@@ -328,18 +331,46 @@ fn members_from(settings: &Kv) -> Vec<Member> {
     out
 }
 
-#[cfg(windows)]
+/// This machine's adapter (Npcap), or a PC bridge: the frame transport, our
+/// MAC, the broadcast keys and the SendTables text. Commands that arrive
+/// while looking for a bridge are kept in `pending`.
+fn open_link(cfg: &Config, s: &Arc<Mutex<Shared>>, rx: &Receiver<Command>, pending: &mut std::collections::VecDeque<Command>)
+    -> Result<Option<(crate::bridge::Frames, [u8; 6], crate::xnet::Keys, String)>, String> {
+    if let Some(candidates) = &cfg.bridge {
+        note(s, "Looking for the PC's Xbox bridge on this Wi-Fi (run xbox_bridge on the PC)...");
+        let stop = || loop {
+            match rx.try_recv() {
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return true,
+                Ok(c) => pending.push_back(c),
+                Err(TryRecvError::Empty) => return false,
+            }
+        };
+        let Some(tunnel) = crate::bridge::Tunnel::find(candidates, stop)? else { return Ok(None) };
+        let schema_text = tunnel.sendtables()?;
+        note(s, format!("System Link ready through the PC bridge at {}", tunnel.peer.ip()));
+        let (mac, keys) = (tunnel.info.mac, tunnel.info.keys.clone());
+        return Ok(Some((crate::bridge::Frames::Tunnel(tunnel), mac, keys, schema_text)));
+    }
+    #[cfg(windows)]
+    {
+        let xex = std::fs::read(&cfg.xex).map_err(|e| format!("{}: {e}", cfg.xex.display()))?;
+        let keys = broadcast_keys(&xex_lan_key(&xex).map_err(|e| format!("{e:?}"))?, &cfg.platform_key);
+        let schema_text = std::fs::read_to_string(&cfg.sendtables).map_err(|e| format!("{}: {e}", cfg.sendtables.display()))?;
+        let (device, mac) = adapter(&cfg.local_address)?;
+        let pcap = crate::sys::Pcap::open(&device, 5)?;
+        note(s, format!("System Link ready on {}", cfg.local_address));
+        Ok(Some((crate::bridge::Frames::Pcap(pcap), mac, keys, schema_text)))
+    }
+    #[cfg(not(windows))]
+    Err("Xbox System Link needs Windows + Npcap, or a PC bridge".into())
+}
+
 fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), String> {
-    use crate::sys::Pcap;
-    let xex = std::fs::read(&cfg.xex).map_err(|e| format!("{}: {e}", cfg.xex.display()))?;
-    let keys = broadcast_keys(&xex_lan_key(&xex).map_err(|e| format!("{e:?}"))?, &cfg.platform_key);
-    let schema_text = std::fs::read_to_string(&cfg.sendtables).map_err(|e| format!("{}: {e}", cfg.sendtables.display()))?;
+    let mut pending = std::collections::VecDeque::new();
+    let Some((mut pcap, mac, keys, schema_text)) = open_link(&cfg, &s, &rx, &mut pending)? else { return Ok(()) };
     let _schema = Schema::from_text(&schema_text).map_err(|e| format!("{e:?}"))?;
-    let (device, mac) = adapter(&cfg.local_address)?;
-    let mut pcap = Pcap::open(&device, 5)?;
     let xuid = cfg.xuid.unwrap_or_else(|| 0xE030_0000_0000_0000u64 | u32::from_le_bytes(random_array()) as u64);
     s.lock().unwrap().xuid = xuid;
-    note(&s, format!("System Link ready on {}", cfg.local_address));
 
     let mut found: Vec<(Lobby, Instant)> = Vec::new();
     let mut searching = false;
@@ -381,7 +412,11 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
     loop {
         // Commands.
         loop {
-            match rx.try_recv() {
+            let next = match pending.pop_front() {
+                Some(c) => Ok(c),
+                None => rx.try_recv(),
+            };
+            match next {
                 Ok(Command::Search) => {
                     searching = true;
                     next_search = Instant::now();
@@ -788,7 +823,11 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                                         }
                                         j.tables = StringTables::default();
                                         let bsp = cfg.maps.join(format!("{map}.360.bsp"));
-                                        j.tables.dictionary = std::fs::read(&bsp).ok().and_then(|b| dictionary_from_bsp(&b));
+                                        j.tables.dictionary = match &pcap {
+                                            crate::bridge::Frames::Tunnel(t) => t.dictionary(map),
+                                            #[allow(unreachable_patterns)]
+                                            _ => std::fs::read(&bsp).ok().and_then(|b| dictionary_from_bsp(&b)),
+                                        };
                                         if j.tables.dictionary.is_none() {
                                             note(&s, format!("no string table dictionary for {map} ({})", bsp.display()));
                                         }

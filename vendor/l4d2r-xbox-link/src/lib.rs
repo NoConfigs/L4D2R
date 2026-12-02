@@ -11,11 +11,13 @@
 //! - [`entities`]: SendTable schema, prop decoding, string tables, world state.
 //! - [`state`]: named game state (players, infected, weapons) for the rewrite.
 //! - [`sys`]: OS RNG and Npcap raw Ethernet I/O.
+//! - [`bridge`]: System Link through a PC for devices without raw Ethernet (iPhone).
 //!
 //! Wire facts were established against a real Xbox 360 hosting L4D2 on
 //! 2026-11-27 (see KNOWN_GAPS.md in the repository root).
 
 pub mod bits;
+pub mod bridge;
 pub mod clc;
 pub mod client;
 pub mod crypto;
