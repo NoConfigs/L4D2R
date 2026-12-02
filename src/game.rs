@@ -1405,6 +1405,8 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
                 game_menu::Page::Pause
             } else if std::env::args().any(|a| a == "--capture-glows") {
                 game_menu::Page::Glow
+            } else if std::env::args().any(|a| a == "--capture-audio" || a == "--capture-audio-open") {
+                game_menu::Page::Audio
             } else if std::env::args().any(|a| a == "--capture-options") {
                 game_menu::Page::Options
             } else if std::env::args().any(|a| a == "--capture-touch-hud") {
@@ -1440,7 +1442,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             started: direct_game,
         })
         .init_resource::<game_audio::Queue>()
-        .init_resource::<game_audio::Settings>()
+        .insert_resource(game_audio::Settings::load())
         .init_resource::<AudioHistory>()
         .init_resource::<Input>()
         .init_resource::<crate::projectiles::Projectiles>()
@@ -1541,6 +1543,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     )
     .add_systems(PreUpdate, touch::inject.after(bevy::input::InputSystems))
     .add_systems(Update, (crate::performance::play_memory, crate::performance::frame_shots))
+    .add_systems(Update, (game_menu::audio::sliders, game_menu::audio::presentation).chain().after(game_menu::update))
     .add_systems(
         Update,
         (

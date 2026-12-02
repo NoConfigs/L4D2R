@@ -217,7 +217,8 @@ pub(crate) fn touch_content_box(page: crate::game_menu::Page, in_game: bool) -> 
         Page::Lobby => Some((255., 1015., 62., 680.)),
         // Labels plus the value column ("Medium (models next map)").
         Page::Video => Some((290., 870., 12., 470.)),
-        Page::Audio => Some((0., 1150., 12., 430.)),
+        // Rows c-180..c+180 down to 3RD PARTY AUDIO TECHNOLOGY.
+        Page::Audio => Some((360., 1150., 12., 615.)),
         _ => None,
     }
 }

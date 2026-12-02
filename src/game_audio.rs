@@ -207,11 +207,80 @@ impl Bank {
 }
 #[derive(Resource)]
 pub struct Settings {
+    /// Game volume (retail `volume`).
     pub volume: f32,
+    /// Music volume (retail `snd_musicvolume`): music cues and the menu music.
+    pub music: f32,
+    /// OPTIONS > Audio choices, kept for when they are supported: speaker
+    /// configuration (Headphones .. 7.1), sound quality (High, Medium,
+    /// Low) and captioning (None, Subtitles Only, Full Captions).
+    pub speakers: u8,
+    pub quality: u8,
+    pub captions: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7 }
+        Self { volume: 0.7, music: 1., speakers: 1, quality: 0, captions: 0 }
+    }
+}
+const SETTINGS_FILE: &str = "runtime/audio-options.ini";
+impl Settings {
+    /// The saved settings (runtime/audio-options.ini), else the defaults.
+    pub fn load() -> Self {
+        let mut s = Self::default();
+        for line in std::fs::read_to_string(SETTINGS_FILE).unwrap_or_default().lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(key), Some(value)) = (parts.next(), parts.next()) else { continue };
+            let n = value.parse::<f32>().unwrap_or(-1.);
+            match key {
+                "volume" if (0. ..=1.).contains(&n) => s.volume = n,
+                "music" if (0. ..=1.).contains(&n) => s.music = n,
+                "speakers" if (0. ..5.).contains(&n) => s.speakers = n as u8,
+                "quality" if (0. ..3.).contains(&n) => s.quality = n as u8,
+                "captions" if (0. ..3.).contains(&n) => s.captions = n as u8,
+                _ => {}
+            }
+        }
+        s
+    }
+    pub fn save(&self) {
+        let text = format!(
+            "volume {}\nmusic {}\nspeakers {}\nquality {}\ncaptions {}\n",
+            self.volume, self.music, self.speakers, self.quality, self.captions
+        );
+        let _ = std::fs::create_dir_all("runtime");
+        let _ = std::fs::write(SETTINGS_FILE, text);
+    }
+    /// A drop-down's choice: 0 speakers, 1 sound quality, 2 captioning.
+    pub fn choice(&self, field: u8) -> u8 {
+        match field {
+            0 => self.speakers,
+            1 => self.quality,
+            _ => self.captions,
+        }
+    }
+    pub fn set_choice(&mut self, field: u8, index: u8) {
+        match field {
+            0 => self.speakers = index.min(4),
+            1 => self.quality = index.min(2),
+            _ => self.captions = index.min(2),
+        }
+    }
+    /// A slider's value: 0 game volume, 1 music volume.
+    pub fn slider(&self, slider: u8) -> f32 {
+        if slider == 0 { self.volume } else { self.music }
+    }
+    /// Sets a slider; whether it changed.
+    pub fn set_slider(&mut self, slider: u8, value: f32) -> bool {
+        let value = value.clamp(0., 1.);
+        let field = if slider == 0 { &mut self.volume } else { &mut self.music };
+        let changed = (*field - value).abs() > 1e-4;
+        *field = value;
+        changed
+    }
+    /// Gain for a wave: music is scaled by the music volume as well.
+    pub fn gain(&self, path: &str) -> f32 {
+        if path.contains("music/") { self.volume * self.music } else { self.volume }
     }
 }
 #[derive(Component)]
@@ -266,7 +335,7 @@ pub fn fade_out(
 }
 pub fn music_volume(settings: Res<Settings>, mut music: Query<&mut AudioSink, With<MenuMusic>>) {
     for mut sink in &mut music {
-        sink.set_volume(Volume::Linear(settings.volume));
+        sink.set_volume(Volume::Linear(settings.volume * settings.music));
     }
 }
 pub fn setup(
@@ -440,7 +509,7 @@ pub fn playback(
                     .get(&handle)
                     .is_some_and(|audio| wave_has_loop(&audio.bytes)));
         let settings_for = |looping: bool| PlaybackSettings {
-            volume: Volume::Linear(settings.volume * definition.volume * request.gain * mixer * gain),
+            volume: Volume::Linear(settings.gain(&path) * definition.volume * request.gain * mixer * gain),
             speed: definition.pitch,
             spatial: request.position.is_some(),
             ..if looping { PlaybackSettings::LOOP } else { PlaybackSettings::DESPAWN }
@@ -468,7 +537,7 @@ pub fn playback(
         }
         let mut entity = if let (Some((preset, source)), Some(rooms), Some(bus)) = (reverb, rooms.as_mut(), bus.as_ref()) {
             let mix = crate::room_dsp::mix(&preset, source_distance(listener, request.position.unwrap()), soundlevel);
-            let send = settings.volume * definition.volume * request.gain * mixer * gain;
+            let send = settings.gain(&path) * definition.volume * request.gain * mixer * gain;
             commands.spawn((AudioPlayer(rooms.add(crate::room_dsp::RoomAudio { source, mix, send, bus: bus.0.clone() })), settings_for(false)))
         } else {
             commands.spawn((AudioPlayer(handle), settings_for(looping)))
@@ -482,7 +551,7 @@ pub fn playback(
         // music_volume owns its sink).
         if !(request.looping && request.map_entity.is_none()) {
             entity.insert(crate::adrenaline::Mixed {
-                base: settings.volume * definition.volume * request.gain * mixer,
+                base: settings.gain(&path) * definition.volume * request.gain * mixer,
                 layer: mix.as_ref().and_then(|m| m.layer_volume(&path)),
             });
         }

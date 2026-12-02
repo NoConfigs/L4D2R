@@ -161,6 +161,12 @@ pub(crate) enum ButtonAction {
     BrowserPick(usize),
     /// JOIN A GAME: JOIN GAME on the selected row.
     BrowserJoin,
+    /// OPTIONS > Audio slider row (menu_audio.rs): 0 game, 1 music volume.
+    AudioSlider(u8),
+    /// OPTIONS > Audio drop-down: 0 speakers, 1 sound quality, 2 captioning.
+    AudioDrop(u8),
+    /// OPTIONS > Audio drop-down entry: (field, choice).
+    AudioChoose(u8, u8),
 }
 #[path = "menu_extras.rs"]
 pub(crate) mod extras;
@@ -168,6 +174,8 @@ pub(crate) mod extras;
 pub(crate) mod lobby;
 #[path = "game_browser.rs"]
 pub(crate) mod browser;
+#[path = "menu_audio.rs"]
+pub(crate) mod audio;
 /// Selected ADD-ONS & MODS tab (0 Steam add-ons, 1 mods).
 static ADDONS_TAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 /// Content of one ADD-ONS & MODS tab.
@@ -390,6 +398,8 @@ fn label_size(action: ButtonAction) -> f32 {
             | ButtonAction::DisplayMode
             | ButtonAction::Resolution
             | ButtonAction::Advanced
+            | ButtonAction::AudioSlider(_)
+            | ButtonAction::AudioDrop(_)
     ) || (matches!(action, ButtonAction::Recommended) && !crate::game::ui_fit::touch_build())
     {
         19. / 7.2
@@ -403,6 +413,7 @@ fn label_size(action: ButtonAction) -> f32 {
             | ButtonAction::Difficulty
             | ButtonAction::NewCampaign
             | ButtonAction::Restart
+            | ButtonAction::AudioChoose(..)
     ) {
         17. / 7.2
     } else {
@@ -425,7 +436,14 @@ fn label_size(action: ButtonAction) -> f32 {
 pub(crate) enum Hybrid {
     Main,
     Flyout,
+    /// A settings row (DefaultButton / DropDownButton, styles 0 and 3): the
+    /// main look when open, and when focused the blotch with two lines
+    /// fading in to the middle and out again.
+    Row,
 }
+/// A Row's focus lines.
+#[derive(Component)]
+pub(crate) struct FocusPart;
 /// One copy of a label in the ring that stands in for the retail blur font.
 #[derive(Component)]
 pub(crate) struct Glow;
@@ -517,7 +535,7 @@ fn hybrid_button(
 ) -> Entity {
     let root = button(commands, parent, label, font, node, action);
     commands.entity(root).insert(style);
-    if style == Hybrid::Main {
+    if style == Hybrid::Main || style == Hybrid::Row {
         let full = || Node {
             position_type: PositionType::Absolute,
             left: px(0.),
@@ -560,6 +578,21 @@ fn hybrid_button(
                 Pickable::IGNORE,
                 ChildOf(root),
             ));
+            if style == Hybrid::Row {
+                commands.spawn((
+                    Node {
+                        top: if top { px(0.) } else { auto() },
+                        bottom: if top { auto() } else { px(0.) },
+                        height: vh(2. / 7.2),
+                        ..full()
+                    },
+                    fade(BORDER_RED, &[(0., 0.), (1., 50.), (0., 100.)]),
+                    ZIndex(-1),
+                    FocusPart,
+                    Pickable::IGNORE,
+                    ChildOf(root),
+                ));
+            }
         }
     }
     spawn_glow(commands, root, label, font, label_size(action), Color::NONE);
@@ -655,12 +688,14 @@ pub fn hybrid_paint(
     frontend: Res<Frontend>,
     time: Res<Time>,
     windows: Query<&Window>,
-    buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>), With<Hybrid>>,
+    buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>, &Hybrid, Has<audio::RedButton>)>,
     mut texts: Query<(&mut TextColor, &ComputedNode, Has<Glow>)>,
     game_lobby: Option<Res<lobby::Lobby>>,
     selection: Option<Res<crate::campaign_settings::Selection>>,
-    mut open_parts: Query<&mut Node, (With<OpenPart>, Without<Blotch>)>,
-    mut blotches: Query<&mut Node, (With<Blotch>, Without<OpenPart>)>,
+    mut open_parts: Query<&mut Node, (With<OpenPart>, Without<Blotch>, Without<FocusPart>)>,
+    mut blotches: Query<&mut Node, (With<Blotch>, Without<OpenPart>, Without<FocusPart>)>,
+    mut focus_parts: Query<&mut Node, (With<FocusPart>, Without<OpenPart>, Without<Blotch>)>,
+    audio_settings: Option<Res<game_audio::Settings>>,
 ) {
     if !frontend.in_menu() && !frontend.is_changed() {
         return;
@@ -668,7 +703,7 @@ pub fn hybrid_paint(
     let unit = windows.iter().next().map_or(1., |w| w.height() / 720.);
     // OptionsFlyout.res InitialFocus "BtnVideo": Video holds the focus until
     // the mouse moves onto another entry.
-    let flyout_hover = buttons.iter().any(|(i, a, _, _)| {
+    let flyout_hover = buttons.iter().any(|(i, a, ..)| {
         matches!(i, Interaction::Hovered | Interaction::Pressed)
             && matches!(a.0, ButtonAction::Audio | ButtonAction::Video | ButtonAction::TouchHud | ButtonAction::Glows)
     });
@@ -676,7 +711,7 @@ pub fn hybrid_paint(
     // Map select: the open drop-down, and its flyout's focus: the chosen
     // entry until the pointer is on another (retail InitialFocus).
     let map_open = selection.as_ref().filter(|_| frontend.page == Page::Campaign).and_then(|s| s.open);
-    let map_hover = buttons.iter().any(|(i, a, _, _)| {
+    let map_hover = buttons.iter().any(|(i, a, ..)| {
         matches!(i, Interaction::Hovered | Interaction::Pressed) && matches!(a.0, ButtonAction::Choose(f, _) if Some(f) == map_open)
     });
     let map_focus = match (map_open, selection.as_ref()) {
@@ -687,17 +722,29 @@ pub fn hybrid_paint(
         _ => None,
     };
     let lobby_guest = game_lobby.as_ref().is_some_and(|l| l.client);
-    for (interaction, action, children, leader_only) in &buttons {
+    let audio_open = audio::open().filter(|_| frontend.page == Page::Audio);
+    // An Audio flyout's focus: the current choice until the pointer is on
+    // another entry (InitialFocus).
+    let audio_hover = buttons.iter().any(|(i, a, ..)| {
+        matches!(i, Interaction::Hovered | Interaction::Pressed) && matches!(a.0, ButtonAction::AudioChoose(..))
+    });
+    let audio_focus = audio_open
+        .filter(|_| !audio_hover)
+        .zip(audio_settings.as_ref())
+        .map(|(field, s)| (field, s.choice(field)));
+    for (interaction, action, children, leader_only, style, red) in &buttons {
         let open = matches!(action.0, ButtonAction::Options) && frontend.page == Page::Options
             || matches!(action.0, ButtonAction::Vote) && frontend.page == Page::Vote
             || matches!(action.0, ButtonAction::Extras) && frontend.page == Page::Extras
             || matches!(action.0, ButtonAction::LobbyDrop(d) if Some(d) == lobby_open) && frontend.page == Page::Lobby
-            || matches!(action.0, ButtonAction::Select(f) if Some(f) == map_open);
+            || matches!(action.0, ButtonAction::Select(f) if Some(f) == map_open)
+            || matches!(action.0, ButtonAction::AudioDrop(f) if Some(f) == audio_open);
         // Lobby guests: the leader's buttons are disabled (no focus glow).
         let disabled = leader_only && lobby_guest;
         let focused = !disabled && matches!(interaction, Interaction::Hovered | Interaction::Pressed)
             || matches!(action.0, ButtonAction::Video) && frontend.page == Page::Options && !flyout_hover
-            || matches!(action.0, ButtonAction::Choose(f, i) if Some((f, i)) == map_focus);
+            || matches!(action.0, ButtonAction::Choose(f, i) if Some((f, i)) == map_focus)
+            || matches!(action.0, ButtonAction::AudioChoose(f, i) if Some((f, i)) == audio_focus);
         let (grey, blur) = if open {
             (200., 30.)
         } else if focused {
@@ -707,6 +754,8 @@ pub fn hybrid_paint(
         };
         let text_colour = if disabled {
             Color::srgba_u8(88, 97, 104, 64)
+        } else if red && !open && !focused {
+            audio::RED_BUTTON
         } else {
             Color::srgb_u8(grey as u8, grey as u8, grey as u8)
         };
@@ -715,7 +764,8 @@ pub fn hybrid_paint(
         for child in children {
             if let Ok((mut colour, node, glow)) = texts.get_mut(*child) {
                 let next = if glow { glow_colour } else { text_colour };
-                if !glow {
+                // The label is the first text; a row's value follows it.
+                if !glow && label_width == 0. {
                     label_width = node.size().x * node.inverse_scale_factor();
                 }
                 if colour.0 != next {
@@ -724,16 +774,24 @@ pub fn hybrid_paint(
             }
         }
         let display = if open { Display::Flex } else { Display::None };
+        let row_focus = *style == Hybrid::Row && focused && !open;
+        let focus_display = if row_focus { Display::Flex } else { Display::None };
+        let blotch_display = if open || row_focus { Display::Flex } else { Display::None };
         for child in children {
             if let Ok(mut node) = open_parts.get_mut(*child) {
                 if node.display != display {
                     node.display = display;
                 }
             }
+            if let Ok(mut node) = focus_parts.get_mut(*child) {
+                if node.display != focus_display {
+                    node.display = focus_display;
+                }
+            }
             if let Ok(mut node) = blotches.get_mut(*child) {
                 let width = px(label_width + 60. * unit);
-                if node.display != display || node.width != width {
-                    node.display = display;
+                if node.display != blotch_display || node.width != width {
+                    node.display = blotch_display;
                     node.width = width;
                 }
             }
@@ -1221,59 +1279,20 @@ pub fn setup(
                 }
                 continue;
             }
-            let flyout = flyout_panel(&mut commands, panel, rect(420., 412.5, 234., 130. + FLYOUT_ROW), owner);
+            // OptionsFlyout.res (PC): Video, Audio, Steam Input, Keyboard/Mouse,
+            // Multiplayer, Steam Cloud, as live retail shows them; then the
+            // rewrite's own HUD Size and Glows. The rewrite has no Steam
+            // Input, key binding, multiplayer or cloud pages: disabled.
+            let flyout = flyout_panel(&mut commands, panel, rect(420., 412.5, 234., 8. * FLYOUT_ROW + 3.), owner);
             commands.entity(flyout).insert(OptionsFlyout);
-            hybrid_button(
-                &mut commands,
-                flyout,
-                "Video",
-                &font,
-                rect(12., FLYOUT_TEXT, 210., FLYOUT_ROW),
-                ButtonAction::Video,
-                Hybrid::Flyout,
-            );
-            hybrid_button(
-                &mut commands,
-                flyout,
-                "Audio",
-                &font,
-                rect(12., FLYOUT_TEXT + FLYOUT_ROW, 210., FLYOUT_ROW),
-                ButtonAction::Audio,
-                Hybrid::Flyout,
-            );
-            disabled_label(&mut commands, flyout, "Steam Input", &font, rect(12., FLYOUT_TEXT + 2. * FLYOUT_ROW, 210., FLYOUT_ROW));
-            hybrid_button(
-                &mut commands,
-                flyout,
-                "HUD Size",
-                &font,
-                rect(12., FLYOUT_TEXT + 3. * FLYOUT_ROW, 210., FLYOUT_ROW),
-                ButtonAction::TouchHud,
-                Hybrid::Flyout,
-            );
-            hybrid_button(
-                &mut commands,
-                flyout,
-                "Glows",
-                &font,
-                rect(12., FLYOUT_TEXT + 4. * FLYOUT_ROW, 210., FLYOUT_ROW),
-                ButtonAction::Glows,
-                Hybrid::Flyout,
-            );
-            // Not built yet: drawn like retail's idle entries.
-            for (label, row) in [("Multiplayer", 5.), ("Steam Cloud", 6.)] {
-                commands.spawn((
-                    Text::new(label),
-                    TextFont {
-                        font: bevy::text::FontSource::Handle(font.clone()),
-                        font_size: FontSize::Vh(17. / 7.2),
-                        ..default()
-                    },
-                    TextColor(Color::srgb_u8(125, 125, 125)),
-                    rect(12., FLYOUT_TEXT + row * FLYOUT_ROW, 210., FLYOUT_ROW),
-                    ChildOf(flyout),
-                ));
+            let row = |i: f32| rect(12., FLYOUT_TEXT + i * FLYOUT_ROW, 210., FLYOUT_ROW);
+            hybrid_button(&mut commands, flyout, "Video", &font, row(0.), ButtonAction::Video, Hybrid::Flyout);
+            hybrid_button(&mut commands, flyout, "Audio", &font, row(1.), ButtonAction::Audio, Hybrid::Flyout);
+            for (label, i) in [("Steam Input", 2.), ("Keyboard/Mouse", 3.), ("Multiplayer", 4.), ("Steam Cloud", 5.)] {
+                disabled_label(&mut commands, flyout, label, &font, row(i));
             }
+            hybrid_button(&mut commands, flyout, "HUD Size", &font, row(6.), ButtonAction::TouchHud, Hybrid::Flyout);
+            hybrid_button(&mut commands, flyout, "Glows", &font, row(7.), ButtonAction::Glows, Hybrid::Flyout);
             continue;
         }
         if page == Page::Pause {
@@ -1365,7 +1384,8 @@ pub fn setup(
             Text::new(if page == Page::Video || page == Page::Advanced {
                 "Find your optimal settings based on your hardware and preferences."
             } else if page == Page::Audio {
-                "Adjust your audio settings."
+                // Retail Audio shows the Video page's line.
+                "Find your optimal settings based on your hardware and preferences."
             } else if page == Page::Addons {
                 "Steam add-ons and local mods."
             } else if page == Page::Friends {
@@ -1383,11 +1403,16 @@ pub fn setup(
             rect(130., 48., 1000., 27.),
             ChildOf(panel),
         ));
+        // Audio.res's ImgBackground is 340 lines tall (to ~620 on a 720p
+        // retail capture), with a dark band again below the footer.
         commands.spawn((
-            band(128., 335.),
+            band(128., if page == Page::Audio { 495. } else { 335. }),
             BackgroundColor(Color::srgba(0., 0., 0., 0.68)),
             ChildOf(panel),
         ));
+        if page == Page::Audio {
+            commands.spawn((band(665., 55.), BackgroundColor(Color::srgba(0., 0., 0., 0.78)), ChildOf(panel)));
+        }
         if page == Page::Video || page == Page::Advanced {
             use crate::graphics_options::OptionKey as G;
             // Phones: no aspect ratio, resolution, display mode or film
@@ -1539,43 +1564,8 @@ pub fn setup(
         } else if page == Page::Achievements {
             extras::achievements_content(&mut commands, panel, &font, &mut assets, &mut images);
         } else if page == Page::Audio {
-            commands.spawn((
-                Text::new("MASTER VOLUME"),
-                TextFont {
-                    font: bevy::text::FontSource::Handle(font.clone()),
-                    font_size: FontSize::Vh((21.) / 7.2),
-                    ..default()
-                },
-                rect(335., 180., 500., 35.),
-                ChildOf(panel),
-            ));
-            button(
-                &mut commands,
-                panel,
-                "-",
-                &font,
-                rect(335., 225., 50., 40.),
-                ButtonAction::Volume(-0.1),
-            );
-            button(
-                &mut commands,
-                panel,
-                "+",
-                &font,
-                rect(545., 225., 50., 40.),
-                ButtonAction::Volume(0.1),
-            );
-            commands.spawn((
-                Text::new("70%"),
-                TextFont {
-                    font: bevy::text::FontSource::Handle(font.clone()),
-                    font_size: FontSize::Vh((24.) / 7.2),
-                    ..default()
-                },
-                rect(415., 225., 120., 40.),
-                VolumeLabel,
-                ChildOf(panel),
-            ));
+            audio::setup(&mut commands, panel, &font);
+            continue;
         }
         button(
             &mut commands,
@@ -1741,6 +1731,11 @@ pub fn update(
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {
+        if frontend.page == Page::Audio && audio::open().is_some() {
+            audio::set_open(None);
+            queue.play("Menu.Cancel", None);
+            return;
+        }
         if frontend.page == Page::Campaign {
             if let Some(sel) = selection.as_mut() {
                 if sel.open.take().is_some() {
@@ -2107,6 +2102,15 @@ pub fn update(
             }
             ButtonAction::Volume(delta) => {
                 settings.volume = (settings.volume + delta).clamp(0., 1.)
+            }
+            ButtonAction::AudioSlider(_) => {}
+            ButtonAction::AudioDrop(field) => {
+                audio::set_open(if audio::open() == Some(field) { None } else { Some(field) });
+            }
+            ButtonAction::AudioChoose(field, index) => {
+                settings.set_choice(field, index);
+                settings.save();
+                audio::set_open(None);
             }
             ButtonAction::Select(field) => {
                 if let Some(sel) = selection.as_mut() {
