@@ -388,6 +388,9 @@ fn buffer(
         },
         bevy::camera::RenderTarget::Image(handle.clone().into()),
         Msaa::Off,
+        // Only UI (UiTargetCamera) draws here. Without this the camera sat on
+        // layer 0 and Bevy frustum-tested the whole 3D world for it.
+        bevy::camera::visibility::RenderLayers::none(),
         BufferCamera,
     ));
     commands.insert_resource(crate::vomit_post::VomitBuffer(handle));
@@ -398,8 +401,16 @@ fn post(
     mut commands: Commands,
     sprites: Query<(), With<BileSprite>>,
     views: Query<(Entity, Has<crate::vomit_post::VomitPost>), With<crate::viewer::GameCamera>>,
+    mut buffers: Query<&mut Camera, With<BufferCamera>>,
 ) {
     let on = !sprites.is_empty();
+    // The buffer is read only by the vomit pass, which runs only while
+    // sprites exist; skip its render pass (half-window clear + UI) otherwise.
+    for mut camera in &mut buffers {
+        if camera.is_active != on {
+            camera.is_active = on;
+        }
+    }
     for (camera, has) in &views {
         if on && !has {
             commands.entity(camera).insert(crate::vomit_post::VomitPost::retail());

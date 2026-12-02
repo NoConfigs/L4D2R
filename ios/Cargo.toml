@@ -20,6 +20,9 @@ crc32fast = "=1.5.2"
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 l4d2-formats = { path = "../vendor/l4d2r-formats" }
 l4d2r-game-core = { path = "../vendor/l4d2r-game" }
+# IVP physics and the asset readers (split out of src/, see src/main.rs).
+l4d2r-ivp = { path = "../vendor/l4d2r-ivp" }
+l4d2r-assets = { path = "../vendor/l4d2r-assets" }
 # Xbox 360 System Link crossplay and its voice chat (src/xbox_link.rs,
 # src/voice_link.rs), as in the desktop manifest.
 l4d2r-xbox-link = { path = "../vendor/l4d2r-xbox-link" }
@@ -45,4 +48,6 @@ debug = false
 [patch.crates-io]
 # Shared code uses the vendored exposure readback API.
 bevy_post_process = { path = "../vendor/bevy_post_process" }
+# UI layout skips unchanged hidden subtrees (vendor/BEVY_UI_PATCH.md).
+bevy_ui = { path = "../vendor/bevy_ui" }
 winit = { path = "../vendor/winit" }

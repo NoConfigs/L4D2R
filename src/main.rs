@@ -1,3 +1,8 @@
+// IVP physics and the asset readers are crates of their own (vendor/l4d2r-ivp,
+// vendor/l4d2r-assets) so physics tests build without the game.
+pub(crate) use l4d2r_assets::{binary, kv, source_assets, vpk};
+#[allow(unused_imports)]
+pub(crate) use l4d2r_ivp::{ivp_joint_callback, ivp_joint_mixed, ivp_joint_tail, ivp_joint_apply, ivp_impulse_wake, ivp_constraint_order, ivp_group_members, ivp_registered_groups, ivp_registered_schedule, ivp_group_effects, ivp_group_complete, ivp_joint_linear, ivp_joint_frame, ivp_hinge_constructor, ivp_ragdoll_constructor, ivp_sphere_constructor, ivp_poly_constructor, ivp_public_velocity, ivp_joint_angular, ivp_joint_group, ivp_hinge_rows, ivp_hinge_prepare, ivp_hinge_motor, ivp_hinge_angle, ivp_hinge_callback, ivp_fixed_callback, ivp_impact, ivp_impact_state, ivp_impact_wave, ivp_contact, ivp_energy, ivp_history, ivp_single, ivp_contact_pipeline, ivp_dissipation, ivp_unit, ivp_unit_prepare, ivp_joint_angle, ivp_registered_physical, ivp_registered_contacts, ivp_runtime_scene, ivp_unit_registry, ivp_contact_notifications, ivp_contact_system, ivp_managed_contacts, ivp_managed_response, ivp_batch_normal, ivp_movement, ivp_lifetime, ivp_friction, ivp_slip, ivp_redistribute, ivp_create, ivp_refresh, ivp_active, ivp_motion, ivp_bounds, ivp_hull_budget, ivp_hull_policy, ivp_hull_manager, ivp_event_queue, ivp_event_world, ivp_broadphase, ivp_spatial_tree, ivp_trial_bounds, ivp_minimizer, ivp_compact_tree, ivp_surface_admission, ivp_distance_schedule, ivp_sphere_schedule, ivp_sphere_owner, ivp_mindist_graph, ivp_far_distance, ivp_feature_handler, ivp_cache_pool, ivp_world_cache, ivp_material, ivp_mass_bound, ivp_material_backend, ivp_surface_registry, ivp_time, ivp_damping, ivp_base_controller};
 mod adrenaline;
 mod low_violence;
 mod bullet_penetration;
@@ -8,125 +13,9 @@ mod engine_post;
 mod ui_presentation;
 mod articulated;
 mod ivp_joint;
-mod ivp_joint_callback;
-mod ivp_joint_mixed;
-mod ivp_joint_tail;
-mod ivp_joint_apply;
-mod ivp_impulse_wake;
-mod ivp_constraint_order;
-mod ivp_group_members;
-mod ivp_registered_groups;
-mod ivp_registered_schedule;
-mod ivp_group_effects;
-mod ivp_group_complete;
-mod ivp_joint_linear;
-mod ivp_joint_frame;
-mod ivp_hinge_constructor;
-mod ivp_ragdoll_constructor;
-mod ivp_sphere_constructor;
-mod ivp_poly_constructor;
-mod ivp_public_velocity;
-mod ivp_joint_angular;
-mod ivp_joint_group;
 mod ivp_hinge;
-mod ivp_hinge_rows;
-mod ivp_hinge_prepare;
-mod ivp_hinge_motor;
-mod ivp_hinge_angle;
-mod ivp_hinge_callback;
-mod ivp_fixed_callback;
-mod ivp_impact;
-mod ivp_impact_state;
-mod ivp_impact_wave;
-mod ivp_contact;
-mod ivp_energy;
-mod ivp_history;
-mod ivp_single;
-mod ivp_contact_pipeline;
-mod ivp_dissipation;
-mod ivp_unit;
-mod ivp_unit_prepare;
-mod ivp_joint_angle;
-mod ivp_registered_physical;
-mod ivp_registered_contacts;
-mod ivp_runtime_scene;
 mod ivp_playtest;
-mod ivp_unit_registry;
-mod ivp_contact_notifications;
-#[cfg(test)]
-mod ivp_contact_notifications_tests;
-mod ivp_contact_system;
-#[cfg(test)]
-mod ivp_contact_split_pipeline_tests;
-#[cfg(test)]
-mod ivp_contact_system_split_tests;
-#[cfg(test)]
-mod ivp_contact_unit_graph_tests;
-#[cfg(test)]
-mod ivp_contact_graph_pipeline_tests;
-#[cfg(test)]
-mod ivp_staged_dispatch_tests;
-#[cfg(test)]
-mod ivp_physical_contact_bank_tests;
-mod ivp_managed_contacts;
-mod ivp_managed_response;
-mod ivp_batch_normal;
-#[cfg(test)]
-mod ivp_batch_pipeline_tests;
-#[cfg(test)]
-mod ivp_batch_normal_tests;
-#[cfg(test)]
-mod ivp_managed_response_tests;
-#[cfg(test)]
-mod ivp_managed_contacts_tests;
-#[cfg(test)]
-mod ivp_contact_system_tests;
-#[cfg(test)]
-mod ivp_contact_registry_tests;
-#[cfg(test)]
-mod ivp_registered_reset;
-mod ivp_movement;
-mod ivp_lifetime;
-mod ivp_friction;
-mod ivp_slip;
-mod ivp_redistribute;
-mod ivp_create;
-mod ivp_refresh;
-mod ivp_active;
-mod ivp_motion;
-mod ivp_bounds;
-mod ivp_hull_budget;
-mod ivp_hull_policy;
-mod ivp_hull_manager;
-mod ivp_event_queue;
-mod ivp_event_world;
-mod ivp_broadphase;
-mod ivp_spatial_tree;
-mod ivp_trial_bounds;
-mod ivp_minimizer;
-mod ivp_compact_tree;
-mod ivp_surface_admission;
-mod ivp_distance_schedule;
-mod ivp_sphere_schedule;
-mod ivp_sphere_owner;
-mod ivp_mindist_graph;
-mod ivp_far_distance;
-mod ivp_feature_handler;
-mod ivp_cache_pool;
-mod ivp_world_cache;
-#[cfg(test)]
-mod ivp_world_cache_tests;
-#[cfg(test)]
-mod ivp_cache_lifecycle_tests;
-mod ivp_material;
-mod ivp_mass_bound;
-mod ivp_material_backend;
-mod ivp_surface_registry;
-mod ivp_time;
-mod ivp_damping;
-mod ivp_base_controller;
 mod ballistics;
-mod binary;
 mod bot_recovery;
 mod bot_retreat;
 mod bsp;
@@ -182,7 +71,6 @@ mod model_shadows;
 mod bile_screen;
 mod infected_movement;
 mod infected_population;
-mod kv;
 mod l4d2r_animation;
 mod l4d2r_cinematic;
 mod l4d2r_navgraph;
@@ -353,7 +241,6 @@ mod rigid_contact;
 mod scene;
 mod scoreboard;
 mod bot_combat;
-mod source_assets;
 mod source_breakables;
 mod source_break_debris;
 mod source_break_surfaces;
@@ -382,7 +269,6 @@ mod upgrades;
 mod vfont;
 mod viewer;
 mod visibility;
-mod vpk;
 mod vtf;
 
 use bevy::{

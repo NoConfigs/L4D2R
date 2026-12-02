@@ -1,0 +1,9 @@
+[package]
+name = "l4d2r-assets"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+crc32fast = "=1.5.2"

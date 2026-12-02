@@ -1730,8 +1730,6 @@ dependencies = [
 [[package]]
 name = "bevy_ui"
 version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a2f97c39dadfef97dbe295fc1ce212825bb9fda2becc8f558d1d7e7d7dbbedf"
 dependencies = [
  "accesskit",
  "bevy_a11y",
@@ -3990,6 +3988,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4d2r-assets"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "zip",
+]
+
+[[package]]
 name = "l4d2r-game-core"
 version = "0.1.0"
 dependencies = [
@@ -4008,13 +4014,26 @@ dependencies = [
  "glam 0.30.10",
  "half",
  "l4d2-formats",
+ "l4d2r-assets",
  "l4d2r-game-core",
+ "l4d2r-ivp",
  "l4d2r-steam-installer",
  "l4d2r-xbox-link",
  "mimalloc",
  "serde_json",
  "tokio",
  "zip",
+]
+
+[[package]]
+name = "l4d2r-ivp"
+version = "0.1.0"
+dependencies = [
+ "bevy_math",
+ "crc32fast",
+ "l4d2-formats",
+ "l4d2r-assets",
+ "serde_json",
 ]
 
 [[package]]

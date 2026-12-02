@@ -137,10 +137,16 @@ pub(crate) fn apply_render_scale(
     interface: Option<Res<Interface>>,
     windows: Query<&Window>,
     mut logged: Local<Option<(f32, u32, u32)>>,
+    mut auto: Local<AutoScale>,
+    time: Res<Time<Real>>,
+    frontend: Option<Res<crate::game_menu::Frontend>>,
+    warmup: Option<Res<crate::render_warmup::Warmup>>,
 ) {
     let Some(interface) = interface else { return };
+    let playing = frontend.is_some_and(|f| f.playing()) && warmup.is_none();
+    let wanted = auto.update(interface.render_scale, time.delta_secs(), playing);
     let (mut width, mut height) = (0f32, 0f32);
-    let scale = unsafe { l4d2r_set_render_scale(interface.render_scale, &mut width, &mut height) };
+    let scale = unsafe { l4d2r_set_render_scale(wanted, &mut width, &mut height) };
     if scale <= 0. {
         return;
     }
@@ -157,6 +163,71 @@ pub(crate) fn apply_render_scale(
 }
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn apply_render_scale() {}
+/// iPhone dynamic resolution. RENDER RES is the ceiling: while playing,
+/// when frames average slower than ~48 fps over two seconds the scale
+/// drops a quarter step (not below `AUTO_FLOOR`), and after a long run at
+/// a steady 60 it climbs back toward the ceiling. A phone log at the full
+/// 3x panel (2556x1179, two HDR cameras) ran at ~30 fps.
+#[derive(Default)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) struct AutoScale {
+    scale: Option<f32>,
+    ceiling: f32,
+    elapsed: f32,
+    frames: u32,
+    fast_windows: u32,
+    /// Seconds before the scale may rise again after a drop.
+    hold: f32,
+}
+pub(crate) const AUTO_FLOOR: f32 = 1.5;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl AutoScale {
+    pub(crate) fn update(&mut self, ceiling: f32, dt: f32, playing: bool) -> f32 {
+        if self.scale.is_none() || self.ceiling != ceiling {
+            // A changed setting is taken as is; adapting starts from it.
+            *self = Self { scale: Some(ceiling), ceiling, ..default() };
+        }
+        let scale = self.scale.unwrap_or(ceiling);
+        // Menus, loading and pauses (and hitches over 0.25 s) are not
+        // samples of gameplay cost.
+        if !playing || !(0. ..0.25).contains(&dt) {
+            self.elapsed = 0.;
+            self.frames = 0;
+            return scale;
+        }
+        self.hold = (self.hold - dt).max(0.);
+        self.elapsed += dt;
+        self.frames += 1;
+        if self.elapsed < 2. {
+            return scale;
+        }
+        let mean_ms = self.elapsed * 1000. / self.frames as f32;
+        self.elapsed = 0.;
+        self.frames = 0;
+        let floor = AUTO_FLOOR.min(ceiling);
+        let next = if mean_ms > 21. && scale > floor {
+            self.fast_windows = 0;
+            self.hold = 30.;
+            (scale - 0.25).max(floor)
+        } else if mean_ms < 17.5 && scale < ceiling {
+            self.fast_windows += 1;
+            if self.fast_windows >= 5 && self.hold <= 0. {
+                self.fast_windows = 0;
+                (scale + 0.25).min(ceiling)
+            } else {
+                scale
+            }
+        } else {
+            self.fast_windows = 0;
+            scale
+        };
+        if next != scale {
+            eprintln!("iOS auto render scale {scale} -> {next} (mean {mean_ms:.1} ms, ceiling {ceiling})");
+        }
+        self.scale = Some(next);
+        next
+    }
+}
 /// Reads UIKit's safe-area insets (main thread: UIKit is main-thread only).
 #[cfg(target_os = "ios")]
 pub(crate) fn read_safe_area(_main: bevy::ecs::system::NonSendMarker, mut safe: ResMut<SafeArea>) {
@@ -524,6 +595,27 @@ pub(crate) fn fit_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_render_scale_drops_when_slow_and_recovers_when_steady() {
+        let mut auto = AutoScale::default();
+        let run = |auto: &mut AutoScale, ms: f32, seconds: f32, playing: bool| {
+            let mut scale = 0.;
+            for _ in 0..(seconds * 1000. / ms) as u32 {
+                scale = auto.update(3., ms / 1000., playing);
+            }
+            scale
+        };
+        // 30 fps steps down a quarter every two seconds to the floor.
+        assert_eq!(run(&mut auto, 33., 2.1, true), 2.75);
+        assert_eq!(run(&mut auto, 33., 20., true), AUTO_FLOOR);
+        // Menus are not samples.
+        assert_eq!(run(&mut auto, 50., 10., false), AUTO_FLOOR);
+        // Steady 60 climbs back only after the hold and five fast windows.
+        assert_eq!(run(&mut auto, 16.7, 18., true), AUTO_FLOOR);
+        assert!(run(&mut auto, 16.7, 15., true) > AUTO_FLOOR);
+        // A new setting is taken as is.
+        assert_eq!(auto.update(2., 0.016, true), 2.);
+    }
     #[test]
     fn menus_grow_on_phones_and_fit_narrow_screens() {
         // iPhone 15 Pro landscape (852 x 393 points, 59-point side insets).

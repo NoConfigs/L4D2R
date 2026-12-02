@@ -2313,7 +2313,85 @@ fn setup(
         }
     }
     commands.insert_resource(SourceMaterials(replacement_materials));
-    for surface in &scene.world.surfaces {
+    // World faces were one draw per (material, exact PVS cluster set), and
+    // recording those draws was the largest render-thread cost (Hotel
+    // engine::render ~5 ms of a ~10 ms frame). Faces of one material in one
+    // 32 m cell now share a draw. Its clusters are the union (empty, i.e.
+    // always potentially visible, if any part had none), so `cull_pvs` shows
+    // it whenever any part may be visible. `--legacy-world-draws` restores
+    // the old split.
+    let merge_world = !std::env::args().any(|a| a == "--legacy-world-draws");
+    let mut merged_world: Vec<crate::bsp::Surface> = Vec::new();
+    let mut unmerged_world: Vec<&crate::bsp::Surface> = Vec::new();
+    {
+        let mut slots: HashMap<(String, bool, [i32; 3]), (usize, std::collections::BTreeSet<u16>, bool)> =
+            HashMap::new();
+        for surface in &scene.world.surfaces {
+            let len = surface.positions.len();
+            if !merge_world
+                || surface.model != 0
+                || len == 0
+                || len % 3 != 0
+                || surface.light_uv.len() != len
+                || water_handles.contains_key(&(surface.material.clone(), surface.sky))
+            {
+                unmerged_world.push(surface);
+                continue;
+            }
+            let centroid = surface.positions.iter().fold(Vec3::ZERO, |sum, p| sum + Vec3::from_array(*p))
+                / len as f32;
+            let cell = centroid.to_array().map(|v| (v / 32.).floor() as i32);
+            let uv = world_uv(
+                surface,
+                scene.materials.get(&surface.material).and_then(|m| m.base.as_ref()).and_then(|b| mapping_sizes.get(b)),
+            );
+            let slot = slots.entry((surface.material.clone(), surface.sky, cell)).or_insert_with(|| {
+                merged_world.push(crate::bsp::Surface {
+                    clusters: vec![],
+                    sky: surface.sky,
+                    model: 0,
+                    material: surface.material.clone(),
+                    positions: vec![],
+                    uv: vec![],
+                    light_uv: vec![],
+                    blend: vec![],
+                    bump: vec![],
+                    // `uv` below is already scaled; world_uv passes these through.
+                    texdata_size: crate::bsp::OVERLAY_UV,
+                    hull: surface.hull,
+                });
+                (merged_world.len() - 1, Default::default(), false)
+            });
+            slot.1.extend(surface.clusters.iter().copied());
+            slot.2 |= surface.clusters.is_empty();
+            let target = &mut merged_world[slot.0];
+            target.positions.extend_from_slice(&surface.positions);
+            target.uv.extend(uv);
+            target.light_uv.extend_from_slice(&surface.light_uv);
+            if surface.blend.len() == len {
+                target.blend.extend_from_slice(&surface.blend);
+            } else {
+                target.blend.extend(std::iter::repeat_n(0., len));
+            }
+            if surface.bump.len() == len {
+                target.bump.extend_from_slice(&surface.bump);
+            } else {
+                target.bump.extend(std::iter::repeat_n(0., len));
+            }
+        }
+        for (index, clusters, always) in slots.into_values() {
+            merged_world[index].clusters = if always { vec![] } else { clusters.into_iter().collect() };
+        }
+        if merge_world {
+            println!(
+                "World draws: {} face groups -> {} merged + {} separate",
+                scene.world.surfaces.len(),
+                merged_world.len(),
+                unmerged_world.len()
+            );
+        }
+    }
+    for surface in merged_world.iter().chain(unmerged_world.iter().copied()) {
         let mut mesh = mesh(
             surface.positions.clone(),
             None,
@@ -2493,9 +2571,13 @@ fn setup(
     let pack_static = !std::env::args().any(|a| a == "--profile-legacy-static-geometry");
     let legacy_lighting =
         std::env::args().any(|a| a == "--profile-legacy-lighting" || a == "--shared-lighting");
+    // Keyed by material and 32 m cell; the batch carries the union of its
+    // props' PVS clusters (keying by exact cluster set left 1,501 Hotel props
+    // in 1,197 draws). `--legacy-world-draws` keeps the exact-set key.
+    let legacy_batches = std::env::args().any(|a| a == "--legacy-world-draws");
     let mut static_batches = HashMap::<
         (AssetId<SourceMaterial>, Vec<u16>, [i32; 3]),
-        (Mesh, Handle<SourceMaterial>, usize),
+        (Mesh, Handle<SourceMaterial>, usize, std::collections::BTreeSet<u16>, bool),
     >::new();
     let mut static_draws = 0usize;
     let mut released_mesh_bytes = 0usize;
@@ -2659,13 +2741,15 @@ fn setup(
                     .translation
                     .to_array()
                     .map(|v| (v / 32.).floor() as i32);
-                let key = (mat.id(), p.clusters.clone(), cell);
+                let key = (mat.id(), if legacy_batches { p.clusters.clone() } else { vec![] }, cell);
                 let entry = static_batches.entry(key).or_insert_with(|| {
-                    (crate::static_geometry::empty_like(source), mat.clone(), 0)
+                    (crate::static_geometry::empty_like(source), mat.clone(), 0, Default::default(), false)
                 });
                 if crate::static_geometry::append(&mut entry.0, source, &transform) {
                     shared_seen.insert(mesh.id());
                     entry.2 += 1;
+                    entry.3.extend(p.clusters.iter().copied());
+                    entry.4 |= p.clusters.is_empty();
                     static_draws += 1;
                     released_mesh_bytes += release_temporary_mesh(&mut meshes, &lit_mesh, mesh);
                     continue;
@@ -2762,7 +2846,8 @@ fn setup(
     let mut packed_draws = 0usize;
     let mut original_vertices = 0usize;
     let mut packed_vertices = 0usize;
-    for ((_, clusters, _), (mut mesh, material, count)) in static_batches {
+    for (_, (mut mesh, material, count, clusters, always)) in static_batches {
+        let clusters: Vec<u16> = if always { vec![] } else { clusters.into_iter().collect() };
         if count == 0 {
             continue;
         }

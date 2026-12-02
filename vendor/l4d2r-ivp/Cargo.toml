@@ -1,0 +1,16 @@
+[package]
+name = "l4d2r-ivp"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Physics tests: `cargo test -p l4d2r-ivp` (incremental dev profile, one build
+# job; builds only this crate). See PHYSICS_PERFORMANCE.md before changes.
+
+[dependencies]
+# Only Bevy's math types are used; the name keeps `use bevy::prelude::*`.
+bevy = { package = "bevy_math", version = "=0.19.1" }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+crc32fast = "=1.5.2"
+l4d2-formats = { path = "../l4d2r-formats" }
+l4d2r-assets = { path = "../l4d2r-assets" }
