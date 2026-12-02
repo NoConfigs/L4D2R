@@ -2091,6 +2091,11 @@ pub fn update(
                 };
             }
             ButtonAction::Quit => {
+                // iOS ignores ControlFlow::Exit: the window closed but the
+                // process stayed, frozen on a dead screen. Leave outright.
+                if cfg!(target_os = "ios") {
+                    std::process::exit(0);
+                }
                 exit.write(AppExit::Success);
             }
             ButtonAction::LowViolence => {

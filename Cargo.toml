@@ -55,3 +55,5 @@ opt-level = 3
 [patch.crates-io]
 accesskit_windows = { path = "vendor/accesskit_windows" }
 bevy_post_process = { path = "vendor/bevy_post_process" }
+# Metal vertex buffer slots collided with the sizes buffer (vendor/WGPU_HAL_PATCH.md).
+wgpu-hal = { path = "vendor/wgpu-hal" }
