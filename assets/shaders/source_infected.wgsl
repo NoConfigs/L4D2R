@@ -7,7 +7,9 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(117) var infected_palette: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(118) var infected_palette_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(121) var infected_detail: texture_2d<f32>;
+#ifndef SOURCE_MOBILE_SAMPLERS
 @group(#{MATERIAL_BIND_GROUP}) @binding(122) var infected_detail_sampler: sampler;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(123) var infected_burn: texture_2d<f32>;
 #ifndef SOURCE_MOBILE_SAMPLERS
 @group(#{MATERIAL_BIND_GROUP}) @binding(124) var infected_burn_sampler: sampler;
@@ -55,7 +57,11 @@ fn infected_surface(uv: vec2<f32>, projected_blood: f32, lookup: vec4<f32>, burn
     var detail_texel = vec4<f32>(0.0);
     if (flags & 1u) != 0u {
         // Native no-sRGB detail sampler uses swapped UV components.
+#ifdef SOURCE_MOBILE_SAMPLERS
+        detail_texel = textureSample(infected_detail, infected_base_sampler, detail_uv.yx);
+#else
         detail_texel = textureSample(infected_detail, infected_detail_sampler, detail_uv.yx);
+#endif
         albedo = mix(albedo, gray * detail_texel.rgb * 2.0, detail_weight);
     }
     var result: InfectedSurface;

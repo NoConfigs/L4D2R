@@ -147,7 +147,9 @@ fn cap_light(ndotl: f32) -> vec3<f32> {
 #endif
 #ifdef SOURCE_ENVMAP
 @group(#{MATERIAL_BIND_GROUP}) @binding(132) var envmap_texture: texture_cube<f32>;
+#ifndef SOURCE_MOBILE_SAMPLERS
 @group(#{MATERIAL_BIND_GROUP}) @binding(133) var envmap_sampler: sampler;
+#endif
 #endif
 #ifdef SOURCE_GLASS_MASK
 @group(#{MATERIAL_BIND_GROUP}) @binding(126) var glass_mask: texture_2d<f32>;
@@ -525,7 +527,11 @@ fn fragment(in: SourceVertexOutput, @builtin(front_facing) is_front: bool) -> Fr
         let env_n = normalize(input.N);
         let env_v = normalize(input.world_position.xyz - view.world_position.xyz);
         let env_r = reflect(env_v, env_n);
+#ifdef SOURCE_MOBILE_SAMPLERS
+        var spec = textureSample(envmap_texture, pbr_bindings::base_color_sampler, vec3<f32>(env_r.x, -env_r.z, env_r.y)).rgb;
+#else
         var spec = textureSample(envmap_texture, envmap_sampler, vec3<f32>(env_r.x, -env_r.z, env_r.y)).rgb;
+#endif
         let params = source_uniform.envmap_params;
         spec = mix(spec, spec * spec, params.y);
         spec = mix(vec3<f32>(dot(spec, vec3<f32>(0.299, 0.587, 0.114))), spec, params.x);

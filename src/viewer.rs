@@ -116,7 +116,7 @@ pub(crate) struct SourceLighting {
     #[uniform(100)]
     infected_phong: InfectedPhongUniform,
     #[texture(121)]
-    #[sampler(122)]
+    #[cfg_attr(not(any(target_os = "ios", feature = "mobile-materials")), sampler(122))]
     infected_detail: Option<Handle<Image>>,
     #[texture(123)]
     #[cfg_attr(not(any(target_os = "ios", feature = "mobile-materials")), sampler(124))]
@@ -136,7 +136,7 @@ pub(crate) struct SourceLighting {
     pub(crate) blend_modulate: Option<Handle<Image>>,
     /// `$envmap` capture (HDR cube, Source-axis faces).
     #[texture(132, dimension = "cube")]
-    #[sampler(133)]
+    #[cfg_attr(not(any(target_os = "ios", feature = "mobile-materials")), sampler(133))]
     pub(crate) envmap: Option<Handle<Image>>,
     /// rgb $envmaptint; w 1 when an envmap is bound.
     #[uniform(100)]
@@ -902,7 +902,8 @@ impl MaterialExtension for SourceLighting {
         layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        // Metal on iPhone has 16 fragment samplers across ALL bind groups.
+        // Metal on iPhone has 16 fragment samplers across ALL bind groups
+        // (Bevy's view and StandardMaterial take 9 of them).
         // Keep palette, wound and lightmap samplers independent; share the
         // ordinary surface samplers instead of exceeding the hardware limit.
         if cfg!(any(target_os = "ios", feature = "mobile-materials")) {
