@@ -444,6 +444,10 @@ pub(crate) enum Hybrid {
 /// A Row's focus lines.
 #[derive(Component)]
 pub(crate) struct FocusPart;
+/// A hybrid button's idle text colour other than 125 grey: retail
+/// RedButton (0 128 128) or a `fgcolor_override` (START THE GAME).
+#[derive(Component)]
+pub(crate) struct IdleColor(pub Color);
 /// One copy of a label in the ring that stands in for the retail blur font.
 #[derive(Component)]
 pub(crate) struct Glow;
@@ -688,7 +692,7 @@ pub fn hybrid_paint(
     frontend: Res<Frontend>,
     time: Res<Time>,
     windows: Query<&Window>,
-    buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>, &Hybrid, Has<audio::RedButton>)>,
+    buttons: Query<(&Interaction, &Action, &Children, Has<lobby::LeaderOnly>, &Hybrid, Option<&IdleColor>)>,
     mut texts: Query<(&mut TextColor, &ComputedNode, Has<Glow>)>,
     game_lobby: Option<Res<lobby::Lobby>>,
     selection: Option<Res<crate::campaign_settings::Selection>>,
@@ -732,7 +736,7 @@ pub fn hybrid_paint(
         .filter(|_| !audio_hover)
         .zip(audio_settings.as_ref())
         .map(|(field, s)| (field, s.choice(field)));
-    for (interaction, action, children, leader_only, style, red) in &buttons {
+    for (interaction, action, children, leader_only, style, idle) in &buttons {
         let open = matches!(action.0, ButtonAction::Options) && frontend.page == Page::Options
             || matches!(action.0, ButtonAction::Vote) && frontend.page == Page::Vote
             || matches!(action.0, ButtonAction::Extras) && frontend.page == Page::Extras
@@ -754,8 +758,8 @@ pub fn hybrid_paint(
         };
         let text_colour = if disabled {
             Color::srgba_u8(88, 97, 104, 64)
-        } else if red && !open && !focused {
-            audio::RED_BUTTON
+        } else if let (Some(idle), false, false) = (idle, open, focused) {
+            idle.0
         } else {
             Color::srgb_u8(grey as u8, grey as u8, grey as u8)
         };

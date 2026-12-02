@@ -251,7 +251,9 @@ fn setup(
         .spawn((
             Root,
             Node { position_type: PositionType::Absolute, width: percent(100.), height: percent(100.), display: Display::None, ..default() },
-            GlobalZIndex(60),
+            // Over the menu root (100), whose background image would cover it,
+            // as the TOUCH & HUD editor (110).
+            GlobalZIndex(110),
             UiTargetCamera(camera),
         ))
         .id();

@@ -33,6 +33,10 @@ fn controller(entities: &[BTreeMap<String, String>]) -> Option<&BTreeMap<String,
     .or_else(|| controllers.first().copied())
 }
 pub(crate) fn far_distance(entities: &[BTreeMap<String, String>]) -> Option<f32> {
+    // L4D2R_NO_FARZ: debug, no world far clip.
+    if std::env::var_os("L4D2R_NO_FARZ").is_some() {
+        return None;
+    }
     controller(entities)?
         .get("farz")?
         .parse::<f32>()

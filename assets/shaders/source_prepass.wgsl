@@ -113,12 +113,15 @@ struct SourceLight {
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var<storage, read> lighting_table: array<SourceLight>;
 fn source_far_clip(world_position: vec3<f32>) {
     let far_clip = lighting_table[4095u].cube[2];
-    let view_distance = length(world_position - view.world_position.xyz);
+    // Source's farz and the 3D skybox's near plane are projection planes:
+    // clip by depth along the view, not by distance (a radial test kept
+    // skybox scenery at the screen edges that retail cuts away, c2m1).
+    let view_depth = -(view.view_from_world * vec4<f32>(world_position, 1.0)).z;
     if source_uniform.settings.w > 0.5 {
-        if far_clip.y > 0.5 && far_clip.x > 0.0 && view_distance < far_clip.x + far_clip.z {
+        if far_clip.y > 0.5 && far_clip.x > 0.0 && view_depth < far_clip.x + far_clip.z {
             discard;
         }
-    } else if source_uniform.settings.z < 0.5 && far_clip.x > 0.0 && view_distance > far_clip.x {
+    } else if source_uniform.settings.z < 0.5 && far_clip.x > 0.0 && view_depth > far_clip.x {
         discard;
     }
 }

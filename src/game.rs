@@ -6609,6 +6609,7 @@ fn capture_telemetry(
         ResMut<Assets<Image>>,
         Query<&mut Window>,
     ),
+    mut walk_body: Query<&mut Body>,
 ) {
     if warmup.is_some() {
         return;
@@ -6678,6 +6679,35 @@ fn capture_telemetry(
                 frontend.page = game_menu::Page::Game;
             }
             println!("Glow resize/focus fixture: {width}x{height}");
+        }
+    }
+    // `--capture-walk`: from the capture origin, walk forward for a second
+    // at each of 16 headings and log where the player ends up (stuck spots).
+    if std::env::args().any(|a| a == "--capture-walk") {
+        const START: usize = 60;
+        const LEG: usize = 40;
+        let leg = telemetry.0.saturating_sub(START);
+        if telemetry.0 >= START && leg / LEG < 16 {
+            let heading = leg / LEG;
+            let step = leg % LEG;
+            if let Some(mut body) = walk_body.iter_mut().next() {
+                if step == 0 {
+                    body.feet = campaign.spawn;
+                    body.velocity = Vec3::ZERO;
+                    body.yaw = (heading as f32 * 22.5).to_radians() - std::f32::consts::FRAC_PI_2;
+                    body.pitch = 0.;
+                    keys.press(KeyCode::KeyW);
+                }
+                if step == LEG - 1 {
+                    keys.release(KeyCode::KeyW);
+                    let f = body.feet / UNIT;
+                    let moved = body.feet.distance(campaign.spawn) / UNIT;
+                    println!(
+                        "Capture walk {:>5.1}: {:.1} {:.1} {:.1} moved {moved:.1} grounded {}",
+                        heading as f32 * 22.5, f.x, -f.z, f.y, body.grounded
+                    );
+                }
+            }
         }
     }
     if std::env::args().any(|a| a == "--capture-movement-audio") {

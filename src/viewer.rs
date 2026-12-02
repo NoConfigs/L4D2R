@@ -474,6 +474,9 @@ pub(crate) fn model_ambient(
     // jump's view-model sample spent ~37 ms tracing c2m2's lights serially).
     let mut lit: Vec<(Vec3, Vec3, [f32; 3])> = Vec::new();
     for light in &world.local_lights {
+        if light.style != 0 && crate::light_styles::dark(light.style) {
+            continue;
+        }
         if light.cluster >= 0 && !world.visibility.visible(here, &[light.cluster as u16]) {
             continue;
         }
@@ -2495,7 +2498,12 @@ fn setup(
     >::new();
     let mut static_draws = 0usize;
     let mut released_mesh_bytes = 0usize;
+    // L4D2R_NO_SKY3D: debug, leaves the 3D skybox's models out.
+    let no_sky_models = std::env::var_os("L4D2R_NO_SKY3D").is_some();
     for (instance, p) in scene.world.props.iter().enumerate() {
+        if p.sky && no_sky_models {
+            continue;
+        }
         if instance != 0 && instance % 512 == 0 {
             crate::performance::memory_checkpoint(&format!("Prop meshes {instance}/{}", scene.world.props.len()));
         }

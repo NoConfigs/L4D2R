@@ -182,7 +182,7 @@ pub(super) fn setup(commands: &mut Commands, panel: Entity, font: &Handle<Font>)
     disabled_row(commands, panel, font, "BOOST MICROPHONE GAIN", 330., "Disabled");
     disabled_label(commands, panel, "TEST MICROPHONE", font, rect(X, top(350.), 300., TALL));
     let done = hybrid_button(commands, panel, "DONE", font, rect(X, top(370.), 300., TALL), ButtonAction::Back, Hybrid::Row);
-    commands.entity(done).insert(RedButton);
+    commands.entity(done).insert(IdleColor(RED_BUTTON));
     // Btn3rdPartyCredits (DialogButton, centred at c-140..c+140): retail
     // lists the audio libraries it ships; the rewrite has none of them.
     let credits = commands
@@ -197,9 +197,6 @@ pub(super) fn setup(commands: &mut Commands, panel: Entity, font: &Handle<Font>)
     ));
 }
 
-/// A button drawn as retail's RedButton (DONE).
-#[derive(Component)]
-pub(crate) struct RedButton;
 
 /// Values, bars and the open drop-down.
 #[allow(clippy::too_many_arguments)]

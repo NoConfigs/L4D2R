@@ -208,6 +208,18 @@ impl DispSet {
             }
             let mins = a.min(b).min(c) - n.abs() * DISP_DEPTH;
             let maxs = a.max(b).max(c) + n.abs() * 0.0;
+            // The box's own axes (the remaining separating axes of box vs
+            // triangle): the prism's bounds. Without them a box traced past a
+            // triangle's corner hit the face plane's extension beyond the
+            // triangle; c2m1's hill at 2322 2774 held the player 4 units
+            // above the real ground, wedged and unable to move.
+            let back = verts.map(|p| p - n * DISP_DEPTH);
+            let lo = back.iter().fold(a.min(b).min(c), |m, p| m.min(*p));
+            let hi = back.iter().fold(a.max(b).max(c), |m, p| m.max(*p));
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                planes.push((axis, axis.dot(hi)));
+                planes.push((-axis, -axis.dot(lo)));
+            }
             tris.push(DispTri {
                 planes,
                 mins: mins.min(a.min(b).min(c)),

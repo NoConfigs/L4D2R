@@ -218,13 +218,15 @@ fn fragment(in: SourceVertexOutput, @builtin(front_facing) is_front: bool) -> Fr
     let globals = lighting_table[4095u];
     let view_distance = length(in.world_position.xyz - view.world_position.xyz);
     let far_clip = globals.cube[2];
+    // Planes, as Source's projection: depth along the view (source_prepass).
+    let view_depth = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
     if source_uniform.settings.w > 0.5 {
         // 3D skybox: Source starts its near plane at the world farz on maps
         // that ask for it, so scaled scenery never pokes into the world.
-        if far_clip.y > 0.5 && far_clip.x > 0.0 && view_distance < far_clip.x + far_clip.z {
+        if far_clip.y > 0.5 && far_clip.x > 0.0 && view_depth < far_clip.x + far_clip.z {
             discard;
         }
-    } else if source_uniform.settings.z < 0.5 && far_clip.x > 0.0 && view_distance > far_clip.x {
+    } else if source_uniform.settings.z < 0.5 && far_clip.x > 0.0 && view_depth > far_clip.x {
         // World geometry is clipped at the fog controller's farz; the 3D
         // skybox drawn behind it shows through, as in Source.
         discard;

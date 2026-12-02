@@ -488,20 +488,12 @@ pub(super) fn setup(
         let icon = image(assets, images, &format!("materials/vgui/{icon}.vtf"));
         commands.spawn((ImageNode::new(icon), r(-255., y, 15., 15.), ChildOf(panel)));
         if matches!(action, ButtonAction::LobbyStart) {
-            // BtnStartGame fgcolor_override 255 12 12 (PC). Not a Hybrid
-            // button: its hover painting would replace the red.
-            let button = commands
-                .spawn((
-                    Button,
-                    r(-240., y, 180., 15.),
-                    BackgroundColor(Color::NONE),
-                    Action(action),
-                    LobbyStartButton,
-                    LeaderOnly,
-                    ChildOf(panel),
-                ))
-                .id();
-            commands.spawn((Text::new(label), small(font, 19.), TextColor(START_RED), ChildOf(button)));
+            // BtnStartGame: DefaultButton with fgcolor_override 255 12 12
+            // (PC). Idle red; focused it paints like any DefaultButton
+            // (white text, blotch, lines; 1005b700 style 0), and a guest
+            // sees it disabled.
+            let button = hybrid_button(commands, panel, label, font, r(-240., y, 180., 15.), action, Hybrid::Row);
+            commands.entity(button).insert((IdleColor(START_RED), LobbyStartButton, LeaderOnly));
         } else {
             // The drop-down buttons (DropDownButton style) paint the open
             // state while their flyout shows.
@@ -931,8 +923,6 @@ pub(crate) fn presentation(
     )>,
     mut poster: Query<&mut ImageNode, With<LobbyPoster>>,
     mut parts: Query<(&LobbySlotPart, &mut Node), Without<LobbyDrop>>,
-    start: Query<&Children, With<LobbyStartButton>>,
-    mut colors: Query<&mut TextColor, Without<Glow>>,
 ) {
     if frontend.page != Page::Lobby {
         return;
@@ -999,22 +989,7 @@ pub(crate) fn presentation(
             node.display = display;
         }
     }
-    // START THE GAME: red for the leader, the disabled grey for a guest
-    // (L4D360UI_Lobby_StartMatchmacking_Disabled_Tip).
-    let start_colour = if lobby.client { DISABLED_GREY } else { START_RED };
-    for children in &start {
-        for child in children {
-            if let Ok(mut colour) = colors.get_mut(*child) {
-                if colour.0 != start_colour {
-                    colour.0 = start_colour;
-                }
-            }
-        }
-    }
 }
-
-/// Disabled button text (88 97 104 at alpha 64, as `disabled_label`).
-const DISABLED_GREY: Color = Color::srgba(88. / 255., 97. / 255., 104. / 255., 64. / 255.);
 
 /// The lobby flyouts: which one shows (and where the player flyout goes),
 /// the drop-down buttons' open width, each entry's label and whether it is

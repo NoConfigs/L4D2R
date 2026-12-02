@@ -214,6 +214,9 @@ pub struct LocalLight {
     /// dworldlight_t cluster (-1: none): model lighting only takes lights in
     /// the sample point's PVS, as the engine's light cache does.
     pub cluster: i32,
+    /// Light style: 0, or a switchable light's 32..63 (light_styles), which
+    /// lights models only while switched on.
+    pub style: u8,
 }
 pub struct AmbientField {
     nodes: Vec<u8>,
@@ -1355,7 +1358,11 @@ pub fn parse(b: &[u8]) -> io::Result<World> {
     suns.sort_by(|a, b| luminance(b).total_cmp(&luminance(a)));
     for light in lights.chunks_exact(stride) {
         let kind = word(light, 40 + extra)?;
-        if matches!(kind, 1 | 2) && word(light, 44 + extra)? == 0 {
+        // Style 0 and switchable named lights (32..63): the engine lights
+        // models with both (c2m1's police taillights redden the van they
+        // sit on). Animated pattern styles 1..31 are left out.
+        let style = word(light, 44 + extra)?;
+        if matches!(kind, 1 | 2) && (style == 0 || (32..64).contains(&style)) {
             local_lights.push(LocalLight {
                 origin: binary::source_position(binary::vec3(light, 0)?),
                 intensity: binary::vec3(light, 12)?,
@@ -1369,9 +1376,20 @@ pub fn parse(b: &[u8]) -> io::Result<World> {
                 radius: binary::f32_at(light, 60 + extra)?,
                 attenuation: binary::vec3(light, 64 + extra)?,
                 cluster: word(light, 36 + extra)? as i32,
+                style: style as u8,
             });
         }
     }
+    // A switchable light "Initially dark" (spawnflags 1) starts off and does
+    // not light models (light_styles switches the rest at runtime).
+    let initially_dark: Vec<u8> = kv::entities(&String::from_utf8_lossy(lump(b, 0)?))
+        .iter()
+        .filter(|e| e.get("classname").is_some_and(|c| matches!(c.as_str(), "light" | "light_spot")))
+        .filter(|e| e.get("spawnflags").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0) & 1 != 0)
+        .filter_map(|e| e.get("style").and_then(|v| v.trim().parse::<u8>().ok()))
+        .filter(|s| *s >= 32)
+        .collect();
+    local_lights.retain(|l| !initially_dark.contains(&l.style));
     let models = lump(b, 14)?;
     for (bytes, size) in [
         (vertices, 12),

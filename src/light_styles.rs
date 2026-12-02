@@ -9,7 +9,8 @@
 //! style value changes their atlas texels are rebuilt as the sum of the slots
 //! times their values. Not reproduced: animated pattern styles 1-12 and the
 //! `pattern` key (none on the checked c1/c2/c5 maps), bump-direction style
-//! maps, and lights' dynamic model lighting contribution.
+//! maps. Models take a switchable light while it is on (`dark`); lighting
+//! already sampled is not redone when a light switches.
 use bevy::prelude::*;
 use std::collections::HashMap;
 
@@ -25,6 +26,15 @@ struct State {
     named: HashMap<String, Vec<u8>>,
 }
 
+/// Switchable styles currently off (bit per style), for model lighting.
+static DARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn dark(style: u8) -> bool {
+    style < 64 && DARK.load(std::sync::atomic::Ordering::Relaxed) & (1 << style) != 0
+}
+fn set_dark(values: &[f32]) {
+    let bits = values.iter().enumerate().take(64).fold(0u64, |b, (i, v)| if *v == 0. { b | 1 << i } else { b });
+    DARK.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
 pub fn install(app: &mut App) {
     app.add_systems(Update, update);
 }
@@ -118,6 +128,7 @@ fn update(
     if state.values == state.applied {
         return;
     }
+    set_dark(&state.values);
     let changed: Vec<bool> = (0..64)
         .map(|i| state.values[i] != state.applied[i] || state.applied[i].is_nan())
         .collect();
