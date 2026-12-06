@@ -704,11 +704,13 @@ fn flyout_panel(commands: &mut Commands, parent: Entity, node: Node, owner_tall:
     ));
     panel
 }
-fn setup_touch_options(commands: &mut Commands, panel: Entity, font: &Handle<Font>) {
+fn setup_touch_options(commands: &mut Commands, home_page: Entity, panel: Entity, font: &Handle<Font>) -> Entity {
     let (left, opening_top) = touch_home_options_place();
+    // The owner lives on Home, which carries HOME_SHIFT in addition to its
+    // safe-area transform. Share the parent so both edges line up on screen.
     let home = flyout_panel(
         commands,
-        panel,
+        home_page,
         rect(left, TOUCH_OPTIONS_TOP, TOUCH_OPTIONS_WIDTH, TOUCH_OPTIONS_HEIGHT),
         // flyout_panel places the lower left rule at owner_tall - 2.
         opening_top + TOUCH_HOME_BUTTON_H + 2.,
@@ -722,7 +724,7 @@ fn setup_touch_options(commands: &mut Commands, panel: Entity, font: &Handle<Fon
         Pickable::IGNORE,
         ChildOf(home),
     ));
-    commands.entity(home).insert((TouchOptionsFlyout { in_game: false }, Visibility::Inherited));
+    commands.entity(home).insert((TouchOptionsFlyout { in_game: false }, Visibility::Hidden));
 
     // Keep the pause flyout's existing placement and sizing.
     const PAUSE_ROW: f32 = 34.;
@@ -746,6 +748,7 @@ fn setup_touch_options(commands: &mut Commands, panel: Entity, font: &Handle<Fon
         hybrid_button(commands, pause, label, font, rect(12., row(PAUSE_ROW), 210., PAUSE_ROW),
             action, Hybrid::Flyout);
     }
+    home
 }
 
 /// Paints the hybrid buttons each frame (see `Hybrid`).
@@ -1318,7 +1321,7 @@ pub fn setup(
             // right (home: 150 + 270, 412.5; `presentation` moves it to the
             // in-game button). The button paints its own open state.
             if crate::game::ui_fit::touch_build() {
-                setup_touch_options(&mut commands, panel, &font);
+                setup_touch_options(&mut commands, home, panel, &font);
                 continue;
             }
             // OptionsFlyout.res (PC): Video, Audio, Steam Input, Keyboard/Mouse,
@@ -2374,7 +2377,7 @@ pub fn presentation(
         });
     }
     for (flyout, mut visibility) in &mut touch_flyouts {
-        visibility.set_if_neq(if flyout.in_game == frontend.started {
+        visibility.set_if_neq(if frontend.page == Page::Options && flyout.in_game == frontend.started {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -3211,7 +3214,7 @@ mod tests {
         let k = screen.y / 720.;
         let scale = home_scale(screen, safe.width(), screen.y, true);
         let sx = |x| safe.min.x + 20. * k + (x - 100.) * k * scale;
-        let sy = |y| screen.y * 0.5 + (y - 321.) * k * scale;
+        let sy = |y| screen.y * 0.5 + (y - 321.) * k * scale + HOME_SHIFT * k;
         let (x, opening_top) = touch_home_options_place();
         let (_, owner_top) = touch_home_button(0, TOUCH_HOME_OPTIONS_ROW);
         let (right_column, _) = touch_home_button(1, 0);
@@ -3223,6 +3226,15 @@ mod tests {
         assert!(sx(x + TOUCH_OPTIONS_WIDTH) < sx(right_column) - 24.);
         let last_row_end = FLYOUT_TEXT + (TOUCH_OPTIONS_ROW - FLYOUT_ROW) * 0.5 + 4. * TOUCH_OPTIONS_ROW;
         assert!(last_row_end <= TOUCH_OPTIONS_HEIGHT);
+
+        // Different parent pages do not share Home's vertical offset.
+        let mut world = World::new();
+        let home = world.spawn(Node::default()).id();
+        let options = world.spawn(Node::default()).id();
+        let flyout = setup_touch_options(&mut world.commands(), home, options, &Handle::default());
+        world.flush();
+        assert_eq!(world.get::<ChildOf>(flyout).unwrap().parent(), home);
+        assert_eq!(*world.get::<Visibility>(flyout).unwrap(), Visibility::Hidden);
     }
 
     #[test]
