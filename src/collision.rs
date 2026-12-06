@@ -276,7 +276,9 @@ impl Collision {
     pub(crate) fn projectile_contact(
         &self, start: Vec3, end: Vec3, half: Vec3,
     ) -> (Trace, Option<usize>) {
-        self.trace_physics_contact(start, end, half, false)
+        // A launcher round hits the live solid shape of a physics prop or
+        // door, but debris is not a blocker (unlike corpse/prop contacts).
+        self.trace_physics_contact(start, end, half, Some(l4d2r_game_core::trace::MASK_SOLID))
     }
     pub(crate) fn source_point_contents(&self, point: [f32; 3], mask: u32) -> u32 {
         self.native.as_ref().map_or(0, |native| {
@@ -352,26 +354,30 @@ impl Collision {
     }
     pub(crate) fn corpse_contact(&self, start: Vec3, end: Vec3, half: Vec3)
         -> (Trace, Option<crate::physics_data::Surface>) {
-        let (hit, texinfo) = self.trace_physics_contact(start, end, half, true);
+        let mask = l4d2r_game_core::trace::MASK_SOLID | l4d2r_game_core::trace::CONTENTS_DEBRIS;
+        let (hit, texinfo) = self.trace_physics_contact(start, end, half, Some(mask));
         (hit, texinfo.and_then(|id| self.contact_surfaces.get(id)).copied())
     }
     fn trace_physics(&self, start: Vec3, end: Vec3, half: Vec3, entities: bool) -> Trace {
-        self.trace_physics_contact(start, end, half, entities).0
+        let entities_mask = entities.then_some(
+            l4d2r_game_core::trace::MASK_SOLID | l4d2r_game_core::trace::CONTENTS_DEBRIS,
+        );
+        self.trace_physics_contact(start, end, half, entities_mask).0
     }
-    fn trace_physics_contact(&self, start: Vec3, end: Vec3, half: Vec3, entities: bool)
+    fn trace_physics_contact(&self, start: Vec3, end: Vec3, half: Vec3, entities_mask: Option<u32>)
         -> (Trace, Option<usize>) {
         if let Some(native) = &self.native {
             let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y) / UNIT;
             let extent = l4d2r_math::Vec3::new(half.x, half.z, half.y) / UNIT;
             let filters = self.clip_filters.lock().unwrap();
             let tracer = native.lock().unwrap();
-            let t = if entities {
+            let t = if let Some(mask) = entities_mask {
                 tracer.box_trace_without_owners(
                     source(start),
                     source(end),
                     -extent,
                     extent,
-                    l4d2r_game_core::trace::MASK_SOLID | l4d2r_game_core::trace::CONTENTS_DEBRIS,
+                    mask,
                     &filters[4],
                 )
             } else {
@@ -1574,6 +1580,49 @@ mod tests {
         let feet = Vec3::Y * 0.01;
         assert!(c.for_common().clear_hull(feet, COMMON_HEIGHT));
         assert!(!c.clear_hull(feet, HEIGHT));
+    }
+    #[test]
+    fn launcher_hits_live_solid_props_but_skips_debris_and_disabled_props() {
+        use super::*;
+        use l4d2r_game_core::trace::{CONTENTS_DEBRIS, CONTENTS_SOLID, Collider, ColliderShape, Tracer};
+        let mut bytes = vec![0u8; 1036];
+        bytes[..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&21i32.to_le_bytes());
+        let native = std::sync::Arc::new(std::sync::Mutex::new(Tracer::new(std::sync::Arc::new(
+            l4d2_formats::bsp::Bsp::parse(bytes).unwrap(),
+        ))));
+        let collision = Collision::test_native(native.clone());
+        let start = Vec3::new(-1., 0.5, 0.);
+        let end = Vec3::new(1., 0.5, 0.);
+        let hull = Vec3::splat(1.25 * UNIT);
+        for (contents, active, blocks_launcher, blocks_corpse) in [
+            (CONTENTS_SOLID, true, true, true),
+            (CONTENTS_DEBRIS, true, false, true),
+            (CONTENTS_SOLID, false, false, false),
+        ] {
+            native.lock().unwrap().set_owned_colliders(vec![(
+                31,
+                Collider {
+                    active,
+                    shape: ColliderShape::Box {
+                        mins: l4d2r_math::Vec3::new(-4., -20., 0.),
+                        maxs: l4d2r_math::Vec3::new(4., 20., 45.),
+                        contents,
+                    },
+                },
+            )]);
+            let (contact, _) = collision.projectile_contact(start, end, hull);
+            assert_eq!(contact.fraction < 1., blocks_launcher);
+            assert_eq!(collision.corpse_trace(start, end, hull).fraction < 1., blocks_corpse);
+            if blocks_launcher {
+                assert!(!contact.start_solid);
+                assert!((contact.fraction - 0.434).abs() < 0.01);
+                // A blast checking exposure to this prop must not count the
+                // target's own near face as a separate intervening wall.
+                assert!(collision.prop_trace(31, start, Vec3::Y * 0.5, Vec3::ZERO).fraction >= 0.99);
+                assert!(collision.prop_trace(99, start, end, Vec3::ZERO).fraction < 0.99);
+            }
+        }
     }
     #[test]
     fn actor_clip_masks_keep_team_barriers_and_weapon_rays_separate() {

@@ -768,7 +768,9 @@ pub fn tick(
                     if d < radius
                         && (!launcher
                             || collision
-                                .trace(position + Vec3::Y * 0.15, (lo + hi) * 0.5, Vec3::ZERO)
+                                // The breakable being damaged is not its own
+                                // blast cover. Other solids still block the ray.
+                                .prop_trace(id, position + Vec3::Y * 0.15, (lo + hi) * 0.5, Vec3::ZERO)
                                 .fraction
                                 >= 0.99)
                     {
