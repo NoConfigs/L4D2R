@@ -563,7 +563,7 @@ fn update_model_lighting(
         Option<&crate::l4d2r_animation::GpuSkin>,
         Option<&crate::l4d2r_animation::AnimatedDraw>,
         Option<&ChildOf>,
-    )>,
+    ), Without<crate::loot::EmptyM60FadeMaterial>>,
     mut cache: Local<HashMap<[i32; 3], ([[f32; 3]; 6], Vec4, Vec4)>>,
     mut shared: Local<LightingMaterialCache>,
     graphics_originals: Option<Res<crate::graphics_options::Originals>>,

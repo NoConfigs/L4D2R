@@ -832,13 +832,15 @@ impl Match {
         self.reload_phase = 0;
         true
     }
-    pub(crate) fn discard_depleted_m60(&mut self, weapon: &Weapon) {
+    pub(crate) fn discard_depleted_m60(&mut self, weapon: &Weapon) -> bool {
         if self.slot == 1 && weapon.is_m60() && self.gun().ammo == 0
             && !crate::game_modes::infinite_primary_ammo()
         {
             self.primary = None;
             self.slot = 2;
+            return true;
         }
+        false
     }
     pub fn begin_reload(&mut self, weapon: &Weapon) {
         if weapon.is_m60() {

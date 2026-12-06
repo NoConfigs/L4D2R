@@ -13,6 +13,112 @@ pub struct Stock {
 #[derive(Component)]
 pub struct Dropped(pub Option<Gun>);
 #[derive(Component)]
+pub(crate) struct EmptyM60 {
+    age: f32,
+    velocity: Vec3,
+}
+const EMPTY_M60_HOLD: f32 = 2.0;
+const EMPTY_M60_FADE: f32 = 32. / 30.;
+fn empty_m60_alpha(age: f32) -> f32 {
+    (1. - (age - EMPTY_M60_HOLD) / EMPTY_M60_FADE).clamp(0., 1.)
+}
+pub(crate) fn spawn_empty_m60(
+    commands: &mut Commands,
+    models: Option<&RenderModels>,
+    weapon: &crate::game_state::Weapon,
+    eye: Vec3,
+    yaw: f32,
+) {
+    use crate::collision::UNIT;
+    let ahead = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+    let origin = eye + (ahead * 8. - Vec3::Y * 12.) * UNIT;
+    if std::env::var_os("L4D2R_M60_CAPTURE").is_some() {
+        println!("M60 capture: empty drop, switching to secondary");
+    }
+    let root = commands.spawn((
+        Name::new("empty_m60"),
+        // Part of the round cleanup but deliberately has no Pickup component.
+        Dropped(None),
+        EmptyM60 { age: 0., velocity: (ahead * 225. + Vec3::Y * 140.) * UNIT },
+        Transform::from_translation(origin)
+            .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2)),
+        Visibility::Inherited,
+    )).id();
+    if let Some(handles) = models.and_then(|m| m.0.get(&(weapon.model.clone(), 0, 0))) {
+        for (mesh, material) in handles {
+            commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::default(),
+                crate::viewer::DynamicModelLighting::default(),
+                ChildOf(root),
+            ));
+        }
+    }
+}
+
+#[derive(Component)]
+pub(crate) struct EmptyM60FadeMaterial;
+pub(crate) fn tick_empty_m60(
+    mut commands: Commands,
+    time: Res<Time>,
+    state: Res<Match>,
+    collision: Res<crate::collision::Collision>,
+    mut drops: Query<(Entity, &mut EmptyM60, &mut Transform, Option<&Children>)>,
+    mut draws: Query<(
+        &mut MeshMaterial3d<crate::viewer::SourceMaterial>,
+        Option<&EmptyM60FadeMaterial>,
+    )>,
+    mut materials: Option<ResMut<Assets<crate::viewer::SourceMaterial>>>,
+) {
+    if state.paused {
+        return;
+    }
+    let delta = time.delta_secs().min(0.1);
+    for (entity, mut drop, mut transform, children) in &mut drops {
+        drop.age += delta;
+        let alpha = empty_m60_alpha(drop.age);
+        if alpha <= 0. {
+            if std::env::var_os("L4D2R_M60_CAPTURE").is_some() {
+                println!("M60 capture: expired at {:.2}s", drop.age);
+            }
+            commands.entity(entity).despawn();
+            continue;
+        }
+        if drop.velocity != Vec3::ZERO {
+            let touching = crate::projectiles::flight(
+                &collision, &mut transform.translation, &mut drop.velocity, delta, true,
+            );
+            if !touching || drop.velocity != Vec3::ZERO {
+                transform.rotate_local_x(delta * 3.0);
+            }
+        }
+        if alpha >= 1. {
+            continue;
+        }
+        let (Some(children), Some(materials)) = (children, materials.as_deref_mut()) else {
+            continue;
+        };
+        for child in children.iter() {
+            let Ok((mut handle, mark)) = draws.get_mut(child) else { continue };
+            if mark.is_some() {
+                if let Some(mut own) = materials.get_mut(&handle.0) {
+                    own.base.base_color.set_alpha(alpha);
+                }
+            } else if let Some(mut own) = materials.get(&handle.0).cloned() {
+                own.base.alpha_mode = AlphaMode::Blend;
+                own.base.base_color.set_alpha(alpha);
+                if std::env::var_os("L4D2R_M60_CAPTURE").is_some() {
+                    println!("M60 capture: model fading at {:.2}s", drop.age);
+                }
+                handle.0 = materials.add(own);
+                commands.entity(child).insert(EmptyM60FadeMaterial);
+            }
+        }
+    }
+}
+
+#[derive(Component)]
 pub(crate) struct DropHull(pub Vec3);
 #[derive(Component)]
 pub(crate) struct DroppedCanister {
@@ -1077,5 +1183,18 @@ mod placement_tests {
             *app.world().get::<Visibility>(draw).unwrap(),
             Visibility::Hidden
         );
+    }
+}
+
+
+#[cfg(test)]
+mod empty_m60_tests {
+    use super::*;
+    #[test]
+    fn empty_model_holds_then_fades_over_32_retail_ticks() {
+        assert_eq!(empty_m60_alpha(0.), 1.);
+        assert_eq!(empty_m60_alpha(2.), 1.);
+        assert!((empty_m60_alpha(2. + 16. / 30.) - 0.5).abs() < 1e-6);
+        assert_eq!(empty_m60_alpha(2. + 32. / 30. + 0.001), 0.);
     }
 }

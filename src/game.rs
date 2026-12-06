@@ -1610,6 +1610,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             director,
             crate::loot::scavenge::update,
             crate::loot::bot_pickups,
+            crate::loot::tick_empty_m60,
             crate::survivor_items::bot_care,
             crate::rescue_closet::update,
             squad_ai,
@@ -4119,7 +4120,9 @@ pub(crate) fn combat(
     }
     if !shove {
         s.view_punch += gun_punch(weapon.punch, &body);
-        s.discard_depleted_m60(weapon);
+        if s.discard_depleted_m60(weapon) {
+            crate::loot::spawn_empty_m60(&mut commands, models.as_deref(), weapon, origin, body.yaw);
+        }
     }
 }
 /// Retail CTerrorGun punch (server 103e8c40; z_gun_vertical_punch 1,
@@ -8856,6 +8859,49 @@ mod tests {
         assert!(!app.world().resource::<Match>().dead);
         assert_eq!(app.world().resource::<Match>().health, 50.);
         assert!(!app.world().resource::<Squad>().0[0].state.defibrillator);
+    }
+    #[test]
+    fn final_m60_round_switches_to_sidearm_and_leaves_one_non_pickup_drop() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, enemy) = game_app();
+        app.world_mut().despawn(enemy);
+        app.insert_resource(Collision::test_floor()).init_resource::<Time>();
+        let mut weapon = pistol();
+        weapon.class = "weapon_rifle_m60".into();
+        app.world_mut().resource_mut::<Rules>().weapons.insert(weapon.class.clone(), weapon.clone());
+        {
+            let mut state = app.world_mut().resource_mut::<Match>();
+            state.primary = Some(Gun {
+                class: weapon.class,
+                ammo: 1,
+                reserve: 0,
+                laser: false,
+                ammo_upgrade: None,
+                upgraded_rounds: 0,
+            });
+            state.slot = 1;
+        }
+        app.world_mut().resource_mut::<Input>().fire = true;
+        app.world_mut().run_system_once(combat).unwrap();
+        let state = app.world().resource::<Match>();
+        assert_eq!(state.slot, 2);
+        assert!(state.primary.is_none());
+        let world = app.world_mut();
+        let mut drops = world.query_filtered::<Entity, With<crate::loot::EmptyM60>>();
+        let drop = drops.single(world).unwrap();
+        assert!(world.get::<Pickup>(drop).is_none());
+        let start = world.get::<Transform>(drop).unwrap().translation;
+        let step = std::time::Duration::from_secs_f64(1. / 30.);
+        for _ in 0..90 {
+            world.resource_mut::<Time>().advance_by(step);
+            world.run_system_once(crate::loot::tick_empty_m60).unwrap();
+        }
+        assert!(world.get::<Transform>(drop).unwrap().translation.z < start.z - 1.);
+        for _ in 0..5 {
+            world.resource_mut::<Time>().advance_by(step);
+            world.run_system_once(crate::loot::tick_empty_m60).unwrap();
+        }
+        assert!(world.get_entity(drop).is_err(), "expired drop was not removed");
     }
     #[test]
     fn shotgun_fires_authored_pellets_for_one_shell() {
