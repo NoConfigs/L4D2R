@@ -1,6 +1,7 @@
 //! Throwable lifecycle over native models, PCF effects, sounds and collision.
 //! Ballistics/contact response are local approximations, not IVP/VPhysics parity.
 use crate::{
+    campaign_settings::{Difficulty, SessionSettings},
     collision::{Collision, EYE, UNIT},
     game::{Body, Enemy, Input},
     game_state::{Match, Rules},
@@ -37,12 +38,75 @@ impl Kind {
         }
     }
 }
-const FX: [&str; 4] = [
+const FX: [&str; 7] = [
     "molotov_groundfire_low",
     "weapon_pipebomb",
     "vomit_jar",
     "weapon_grenadelauncher",
+    "weapon_grenadelauncher_dirt",
+    "weapon_grenadelauncher_water",
+    "weapon_grenadelauncher_water_splash",
 ];
+const FX_LAUNCHER_DIRT: usize = 4;
+const FX_LAUNCHER_WATER: usize = 5;
+const FX_LAUNCHER_SPLASH: usize = 6;
+const SURF_SKY: i32 = 0x4;
+
+fn launcher_kicks_up_dirt(material: u8) -> bool {
+    // L4D game material codes: dirt, mud, leaves (not metal or vent).
+    matches!(material, b'D' | b'K' | b'O')
+}
+fn launcher_self_damage(distance: f32, difficulty: Difficulty, versus: bool) -> f32 {
+    let friendly = match difficulty {
+        Difficulty::Easy => 0.,
+        Difficulty::Normal => 0.1,
+        Difficulty::Advanced => 0.3,
+        Difficulty::Expert => 0.5,
+    };
+    let self_scale = if versus { 0.65 } else { 0.12 };
+    (400. * (1. - distance / LAUNCHER_RADIUS).clamp(0., 1.) * friendly * self_scale).floor()
+}
+
+// The particle origin can sit on the ground or water surface, independently
+// from the projectile origin used for damage and positional audio.
+fn launcher_effects(
+    collision: &Collision, position: Vec3,
+) -> [(usize, Vec3); 2] {
+    use l4d2r_game_core::trace::{CONTENTS_GRATE, CONTENTS_HITBOX, MASK_SHOT};
+    const LIQUID: u32 = 0x10 | 0x20; // CONTENTS_SLIME | CONTENTS_WATER
+    let start = (Vec3::new(position.x, -position.z, position.y) / UNIT).to_array();
+    let mut bottom = start;
+    bottom[2] -= 128.;
+    let floor = collision.source_ray(start, bottom, (MASK_SHOT & !CONTENTS_HITBOX) | CONTENTS_GRATE, true);
+    let render_pos = |p: [f32; 3]| Vec3::new(p[0], p[2], -p[1]) * UNIT;
+    let floor_pos = floor.map_or(bottom, |(_, p, _, _)| p);
+    if collision.source_point_contents(floor_pos, LIQUID) != 0 {
+        let mut top = start;
+        top[2] += 512.;
+        if let Some((fraction, surface, _, false)) =
+            collision.source_ray(top, floor_pos, LIQUID, false)
+            && fraction < 1.
+        {
+            let p = render_pos(surface);
+            return [(FX_LAUNCHER_WATER, p), (FX_LAUNCHER_SPLASH, p)];
+        }
+        return [(FX_LAUNCHER_WATER, render_pos(floor_pos)), (usize::MAX, position)];
+    }
+    let mut result = (Kind::Launcher.index(), position);
+    if let Some((fraction, p, Some(texinfo), false)) = floor
+        && fraction < 1.
+    {
+        let material = crate::bullet_penetration::world_material(texinfo);
+        if material != 0 {
+            result.1 = render_pos(p);
+            if launcher_kicks_up_dirt(material) {
+                result.0 = FX_LAUNCHER_DIRT;
+            }
+        }
+    }
+    [result, (usize::MAX, position)]
+}
+
 pub(crate) const LAUNCHER_ROUND_MODEL: &str = "models/w_models/weapons/w_he_grenade.mdl";
 const LAUNCHER_FUSE: f32 = 1.5;
 const LAUNCHER_HULL: f32 = 1.25 * UNIT;
@@ -300,11 +364,11 @@ fn launcher_step(
     velocity: &mut Vec3,
     dt: f32,
     actors: impl Iterator<Item = (Entity, Vec3)>,
-) -> (Vec3, bool, Option<Entity>) {
+) -> (Vec3, bool, Option<Entity>, Option<usize>) {
     let old_velocity = *velocity;
     velocity.y -= 800. * 0.4 * UNIT * dt;
     let travel = (old_velocity + *velocity) * (0.5 * dt);
-    let trace = collision.physics_trace(position, position + travel, Vec3::splat(LAUNCHER_HULL));
+    let (trace, surface) = collision.projectile_contact(position, position + travel, Vec3::splat(LAUNCHER_HULL));
     if !trace.start_solid {
         let actor = actors
             .filter_map(|(id, feet)| {
@@ -315,7 +379,7 @@ fn launcher_step(
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((id, fraction)) = actor {
-            return (position + travel * fraction, true, Some(id));
+            return (position + travel * fraction, true, Some(id), None);
         }
     }
     let hit = trace.start_solid || trace.fraction < 1.;
@@ -324,7 +388,7 @@ fn launcher_step(
     } else {
         Vec3::ZERO
     };
-    (position + travel * trace.fraction + offset, hit, None)
+    (position + travel * trace.fraction + offset, hit, None, surface)
 }
 
 /// Swept, bounded contact steps with Source-unit gravity. Restitution/friction
@@ -373,6 +437,7 @@ pub fn tick(
     mut state: ResMut<Match>,
     body: Single<&Body>,
     collision: Res<Collision>,
+    session: Option<Res<SessionSettings>>,
     mut data: ResMut<Projectiles>,
     mut logic: ResMut<crate::l4d2r_cinematic::MapLogic>,
     mut sounds: ResMut<crate::game_audio::Queue>,
@@ -422,7 +487,7 @@ pub fn tick(
         if shot.kind == Kind::Launcher {
             let step = dt.min((LAUNCHER_FUSE - shot.age).max(0.));
             shot.age += dt;
-            let (position, hit, victim) = launcher_step(
+            let (position, hit, victim, surface) = launcher_step(
                 &collision,
                 transform.translation,
                 &mut shot.velocity,
@@ -434,8 +499,13 @@ pub fn tick(
             );
             if hit || shot.age >= LAUNCHER_FUSE {
                 commands.entity(entity).despawn();
-                data.impacts += 1;
-                detonations.push((shot.kind, position, victim, false, shot.upgrade));
+                let sky = hit && surface
+                    .and_then(|id| logic.world.bsp.texinfo.get(id))
+                    .is_some_and(|info| info.flags & SURF_SKY != 0);
+                if !sky {
+                    data.impacts += 1;
+                    detonations.push((shot.kind, position, victim, false, shot.upgrade));
+                }
             } else {
                 transform.translation = position;
                 transform.rotation =
@@ -498,32 +568,39 @@ pub fn tick(
             }
             position = start.lerp(end, trace.fraction);
         }
-        let fx = (0..POOL)
-            .flat_map(|slot| {
-                logic
-                    .world
-                    .find(&format!("__rewrite_throw_fx_{slot}_{}", kind.index()))
-            })
-            .find(|id| !data.patches.iter().any(|p| p.fx == *id));
-        if let Some(fx) = fx {
-            let started = logic.world.time;
-            let e = &mut logic.world.ents[fx];
-            e.me.origin = l4d2r_math::Vec3::new(position.x, -position.z, position.y) / UNIT;
-            e.kind = EntityKind::Particle {
-                active: true,
-                started,
-            };
-            data.patches.push(Patch {
-                kind: kind,
-                position,
-                left: match kind {
-                    Kind::Molotov => 15.,
-                    Kind::Pipe => 2.,
-                    Kind::Bile => 20.,
-                    Kind::Launcher => 2.,
-                },
-                fx,
-            });
+        let effects = if kind == Kind::Launcher {
+            launcher_effects(&collision, position)
+        } else {
+            [(kind.index(), position), (usize::MAX, position)]
+        };
+        for (effect, fx_pos) in effects.into_iter().filter(|(effect, _)| *effect != usize::MAX) {
+            let fx = (0..POOL)
+                .flat_map(|slot| {
+                    logic
+                        .world
+                        .find(&format!("__rewrite_throw_fx_{slot}_{}", effect))
+                })
+                .find(|id| !data.patches.iter().any(|p| p.fx == *id));
+            if let Some(fx) = fx {
+                let started = logic.world.time;
+                let e = &mut logic.world.ents[fx];
+                e.me.origin = l4d2r_math::Vec3::new(fx_pos.x, -fx_pos.z, fx_pos.y) / UNIT;
+                e.kind = EntityKind::Particle {
+                    active: true,
+                    started,
+                };
+                data.patches.push(Patch {
+                    kind: kind,
+                    position,
+                    left: match kind {
+                        Kind::Molotov => 15.,
+                        Kind::Pipe => 2.,
+                        Kind::Bile => 20.,
+                        Kind::Launcher => 2.,
+                    },
+                    fx,
+                });
+            }
         }
         if prop && kind == Kind::Pipe {
             sounds.play("PropaneTank.Burst", Some(position));
@@ -634,7 +711,16 @@ pub fn tick(
                         .fraction
                         >= 0.99)
             {
-                state.damage(50. * (1. - d / radius));
+                let damage = if launcher {
+                    launcher_self_damage(
+                        d,
+                        session.as_ref().map_or(Difficulty::Normal, |s| s.difficulty),
+                        matches!(logic.mode, crate::bsp::MapMode::Versus | crate::bsp::MapMode::Scavenge),
+                    )
+                } else {
+                    50. * (1. - d / radius)
+                };
+                state.damage(damage);
             }
         }
     }
@@ -696,10 +782,29 @@ mod tests {
         assert!(data.attraction(Vec3::ZERO, actor, true, true).is_none());
     }
     #[test]
+    fn launcher_dirt_branches_use_the_native_material_codes() {
+        for material in b"DKO" {
+            assert!(launcher_kicks_up_dirt(*material));
+        }
+        for material in b"CMVW" {
+            assert!(!launcher_kicks_up_dirt(*material));
+        }
+    }
+    #[test]
+    fn launcher_self_damage_uses_difficulty_and_versus_modifiers() {
+        let d = LAUNCHER_RADIUS * 0.12; // near-foot Hotel control
+        assert_eq!(launcher_self_damage(d, Difficulty::Easy, false), 0.);
+        assert_eq!(launcher_self_damage(d, Difficulty::Normal, false), 4.);
+        assert_eq!(launcher_self_damage(d, Difficulty::Advanced, false), 12.);
+        assert_eq!(launcher_self_damage(d, Difficulty::Expert, false), 21.);
+        assert_eq!(launcher_self_damage(d, Difficulty::Normal, true), 22.);
+        assert_eq!(launcher_self_damage(LAUNCHER_RADIUS, Difficulty::Expert, false), 0.);
+    }
+    #[test]
     fn launcher_sweeps_through_crossed_actor_and_stops_at_world_first() {
         let id = Entity::from_bits(1);
         let mut velocity = Vec3::Z * (1200. * UNIT);
-        let (position, hit, victim) = launcher_step(
+        let (position, hit, victim, surface) = launcher_step(
             &Collision::default(),
             Vec3::Y,
             &mut velocity,
@@ -708,8 +813,9 @@ mod tests {
         );
         assert!(hit && position.z < 1.5);
         assert_eq!(victim, Some(id));
+        assert_eq!(surface, None);
         let mut downward = -Vec3::Y * (1200. * UNIT);
-        let (position, hit, victim) = launcher_step(
+        let (position, hit, victim, surface) = launcher_step(
             &Collision::test_floor(),
             Vec3::Y,
             &mut downward,
@@ -718,6 +824,7 @@ mod tests {
         );
         assert!(hit && position.y >= 0.);
         assert_eq!(victim, None);
+        assert_eq!(surface, None);
     }
     #[test]
     fn swept_throw_bounces_and_free_fall_is_step_rate_independent() {

@@ -235,7 +235,7 @@ pub fn set_world_materials(materials: Vec<u8>) {
     }
 }
 
-fn world_material(texinfo: usize) -> u8 {
+pub(crate) fn world_material(texinfo: usize) -> u8 {
     WORLD.read().ok().and_then(|w| w.get(texinfo).copied()).unwrap_or(0)
 }
 

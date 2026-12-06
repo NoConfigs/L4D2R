@@ -273,6 +273,16 @@ impl Collision {
     pub fn physics_trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         self.trace_physics(start, end, half, false)
     }
+    pub(crate) fn projectile_contact(
+        &self, start: Vec3, end: Vec3, half: Vec3,
+    ) -> (Trace, Option<usize>) {
+        self.trace_physics_contact(start, end, half, false)
+    }
+    pub(crate) fn source_point_contents(&self, point: [f32; 3], mask: u32) -> u32 {
+        self.native.as_ref().map_or(0, |native| {
+            native.lock().unwrap().point_contents(l4d2r_math::Vec3::from_array(point), mask)
+        })
+    }
     pub fn prop_trace(&self, owner: usize, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         if let Some(native) = &self.native {
             let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y) / UNIT;
