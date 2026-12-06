@@ -111,7 +111,9 @@ fn launcher_effects(
 }
 
 pub(crate) const LAUNCHER_ROUND_MODEL: &str = "models/w_models/weapons/w_he_grenade.mdl";
-const LAUNCHER_FUSE: f32 = 1.5;
+// Bound leaked or out-of-map rounds by the Source entity coordinate range,
+// not by elapsed flight time: retail can fly past the base grenade timer.
+const LAUNCHER_WORLD_LIMIT: f32 = 16_384. * UNIT;
 const LAUNCHER_HULL: f32 = 1.25 * UNIT;
 const LAUNCHER_RADIUS: f32 = 180. * UNIT;
 const LAUNCHER_STUMBLE: f32 = 250. * UNIT;
@@ -371,6 +373,26 @@ pub(crate) fn launch_grenade(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherFlight {
+    Flying,
+    Impact,
+    Remove,
+}
+
+fn launcher_flight(position: Vec3, hit: bool, sky: bool) -> LauncherFlight {
+    if !position.is_finite()
+        || position.abs().max_element() >= LAUNCHER_WORLD_LIMIT
+        || (hit && sky)
+    {
+        LauncherFlight::Remove
+    } else if hit {
+        LauncherFlight::Impact
+    } else {
+        LauncherFlight::Flying
+    }
+}
+
 fn launcher_step(
     collision: &Collision,
     position: Vec3,
@@ -534,25 +556,25 @@ pub fn tick(
     }
     for (entity, mut transform, mut shot, mut visibility) in &mut shots {
         if shot.kind == Kind::Launcher {
-            let step = dt.min((LAUNCHER_FUSE - shot.age).max(0.));
             shot.age += dt;
             let (position, hit, victim, surface) = launcher_step(
                 &collision,
                 transform.translation,
                 &mut shot.velocity,
-                step,
+                dt,
                 enemies
                     .iter()
                     .filter(|(_, _, enemy)| enemy.health > 0.)
                     .map(|(id, t, _)| (id, t.translation)),
             );
-            if hit || shot.age >= LAUNCHER_FUSE {
+            let sky = surface
+                .and_then(|id| logic.world.bsp.texinfo.get(id))
+                .is_some_and(|info| info.flags & SURF_SKY != 0);
+            let flight = launcher_flight(position, hit, sky);
+            if flight != LauncherFlight::Flying {
                 launcher_trail(&mut logic.world, &mut shot.trail, None, |_| false);
                 commands.entity(entity).despawn();
-                let sky = hit && surface
-                    .and_then(|id| logic.world.bsp.texinfo.get(id))
-                    .is_some_and(|info| info.flags & SURF_SKY != 0);
-                if !sky {
+                if flight == LauncherFlight::Impact {
                     data.impacts += 1;
                     detonations.push((shot.kind, position, victim, false, shot.upgrade));
                 }
@@ -884,6 +906,40 @@ mod tests {
         assert_eq!(launcher_self_damage(d, Difficulty::Normal, true), 22.);
         assert_eq!(launcher_self_damage(LAUNCHER_RADIUS, Difficulty::Expert, false), 0.);
     }
+    #[test]
+    fn launcher_stays_in_flight_past_the_base_timer_and_explodes_only_at_contact() {
+        let floor = Collision::test_floor();
+        let mut position = Vec3::Y * (514. * UNIT);
+        let mut velocity = Vec3::new(7.6, 90., 0.) * UNIT;
+        let mut landed = None;
+        for tick in 1..=180 {
+            let (p, hit, _, _) = launcher_step(
+                &floor, position, &mut velocity, 1. / 60., std::iter::empty(),
+            );
+            position = p;
+            match launcher_flight(position, hit, false) {
+                LauncherFlight::Flying => {}
+                LauncherFlight::Impact => {
+                    landed = Some(tick);
+                    break;
+                }
+                LauncherFlight::Remove => panic!("in-bounds round disappeared"),
+            }
+        }
+        assert!(landed.is_some_and(|tick| (123..=133).contains(&tick)), "{landed:?}");
+    }
+
+    #[test]
+    fn launcher_removal_at_sky_or_the_world_limit_is_not_an_impact() {
+        assert_eq!(launcher_flight(Vec3::Y, true, true), LauncherFlight::Remove);
+        assert_eq!(
+            launcher_flight(Vec3::NEG_Y * LAUNCHER_WORLD_LIMIT, false, false),
+            LauncherFlight::Remove
+        );
+        assert_eq!(launcher_flight(Vec3::NAN, false, false), LauncherFlight::Remove);
+        assert_eq!(launcher_flight(Vec3::Y, true, false), LauncherFlight::Impact);
+    }
+
     #[test]
     fn launcher_sweeps_through_crossed_actor_and_stops_at_world_first() {
         let id = Entity::from_bits(1);
