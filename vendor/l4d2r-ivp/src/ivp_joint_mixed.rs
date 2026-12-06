@@ -48,7 +48,7 @@ mod tests {
     use super::*;
     use crate::{ivp_hinge_callback::tests as ht, ivp_joint_callback::tests as rt};
     use serde_json::{Value, json};
-    fn data() -> Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-mixed.json")).unwrap() }
+    fn data() -> Value { serde_json::from_str(&crate::native_fixture("native-ivp-joint-mixed.json")).unwrap() }
     fn f(v: &Value) -> f32 { f32::from_bits(v.as_u64().unwrap() as u32) }
     fn joint(c: &Value) -> Joint {
         if c["kind"] == 0 { Joint::Ragdoll(rt::joint(&c["before"])) }

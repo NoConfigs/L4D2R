@@ -25,7 +25,7 @@ fn replay(c:&Value,compare:bool)->Vec<Value>{
     states
 }
 pub fn verify(){
-    let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-notifications.json")).unwrap();let(mut count,mut checkpoints)=(0,0);
+    let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-notifications.json")).unwrap();let(mut count,mut checkpoints)=(0,0);
     for c in data["cases"].as_array().unwrap(){let actual=replay(c,true);checkpoints+=actual.len();count+=actual.last().unwrap()["notifications"].as_array().unwrap().len();
         let mut corrupt=c.clone();for row in corrupt["states"].as_array_mut().unwrap(){let op=if row.get("output").is_some(){&mut row["output"]}else{row};op["notifications"]=json!([[999,999]]);}
         assert_eq!(actual,replay(&corrupt,false));

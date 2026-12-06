@@ -182,7 +182,7 @@ mod tests {
     use crate::ivp_motion::{Prediction,ObjectFrame};
     #[test]
     fn native_sphere_feature_candidates_match_owned_cached_pose_search(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-candidate.json")).unwrap();
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-candidate.json")).unwrap();
         let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
         let double=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());
         let vector=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|k|f(&v[k])));
@@ -199,7 +199,7 @@ mod tests {
     }
     #[test]
     fn native_sphere_signed_distance_matches_all_owned_evaluator_outputs(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-distance.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-distance.json")).unwrap();
         assert_eq!(data["projection_scale_bits"].as_u64().unwrap(),0x3f99999a);
         let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
         let vector=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));
@@ -213,7 +213,7 @@ mod tests {
         }
         assert_eq!(data["cases"].as_array().unwrap().len(),256);assert!(negative>0&&projected>0&&radial>0);
     }
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-time-refine.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-time-refine.json")).unwrap()}
     fn v(a:&serde_json::Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32))}
     fn q(a:&serde_json::Value)->[f32;4] {std::array::from_fn(|i|a[i].as_f64().unwrap() as f32)}
     fn pose(object:&serde_json::Value,at:f64)->crate::ivp_motion::Pose {
@@ -246,7 +246,7 @@ mod tests {
     }
     #[test]
     fn native_queue_admission_matches_recorded_insertions() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-event-admission.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-event-admission.json")).unwrap();
         let mut max=0f64;let mut delayed=0;
         for c in data["cases"].as_array().unwrap() {
             let f=|k:&str|c[k].as_f64().unwrap();
@@ -262,7 +262,7 @@ mod tests {
     }
     #[test]
     fn native_direction_targets_use_cached_distance_and_collider_size() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-feature-target.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-feature-target.json")).unwrap();
         for c in data["cases"].as_array().unwrap() {
             let p=&c["input"];assert_eq!(p["matched"],true);
             let f=|key:&str|p[key].as_f64().unwrap() as f32;
@@ -272,7 +272,7 @@ mod tests {
     }
     #[test]
     fn observed_feature_queue_clocks_use_float_offsets() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-queue-clocks.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-queue-clocks.json")).unwrap();
         for c in data["cases"].as_array().unwrap() {
             let epoch=(c["step"].as_u64().unwrap()+1) as f64*(1f32/60.) as f64;
             assert_eq!(queue_time(c["direction_candidate_time"].as_f64().unwrap(),epoch),c["face_search_start"].as_f64().unwrap());
@@ -280,7 +280,7 @@ mod tests {
     }
     #[test]
     fn native_directional_feature_transition_queries_match() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-feature-time.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-feature-time.json")).unwrap();
         let mut max_d=0f64;let mut max_t=0f64;
         for c in data["cases"].as_array().unwrap() {
             let mut queries=vec![];let result=refine(c["low"].as_f64().unwrap(),c["high"].as_f64().unwrap(),c["target"].as_f64().unwrap() as f32,
@@ -313,7 +313,7 @@ mod tests {
     }
     #[test]
     fn controlled_native_refinement_covers_nonlinearity_midpoint_and_iteration_limit() {
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-time-refine-controlled.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-time-refine-controlled.json")).unwrap();
         let mut max_time=0f64;
         for case in fixture["cases"].as_array().unwrap() {
             let kind=case["kind"].as_u64().unwrap();

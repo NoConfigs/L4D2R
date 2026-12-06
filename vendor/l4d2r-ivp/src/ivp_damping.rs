@@ -41,14 +41,14 @@ pub fn prepare_forces(core:&mut crate::ivp_contact::Core,dt:f32,linear_rate:f32,
 mod tests {
     use super::*;
     fn fixture()->serde_json::Value {
-        serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-damping.json")).unwrap()
+        serde_json::from_str(&crate::native_fixture("native-ivp-damping.json")).unwrap()
     }
     fn v(a:&serde_json::Value)->Vec3 {
         Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32))
     }
     #[test]
     fn native_damping_pending_commit_and_gravity_match_force_stage_boundaries(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-force-stage.json")).unwrap();let (mut count,mut idle,mut queued_idle)=(0,0,0);
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-force-stage.json")).unwrap();let (mut count,mut idle,mut queued_idle)=(0,0,0);
         let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;
         for row in d["cases"].as_array().unwrap(){let b=&row["before"];let a=&row["after"];
             let mut core=crate::ivp_contact::Core{inverse_mass:f(&b["inverse_mass"]),inverse_inertia:v(&b["inverse_inertia"]),linear:v(&b["linear"]),angular:v(&b["angular"]),pending_linear:v(&b["pending_linear"]),pending_angular:v(&b["pending_angular"])};

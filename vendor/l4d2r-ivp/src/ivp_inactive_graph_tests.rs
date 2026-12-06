@@ -5,7 +5,7 @@ fn snapshot(g:&Graph)->serde_json::Value{
 }
 #[test]
 fn all_native_active_inactive_fast_lists_and_reactivation_transitions_match(){
- let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-inactive-links.json")).unwrap();let mut count=0;
+ let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-inactive-links.json")).unwrap();let mut count=0;
  for c in d["cases"].as_array().unwrap(){let mut g=Graph::new(4);
   for p in c["bindings"].as_array().unwrap(){g.register([p[0].as_u64().unwrap() as usize,p[1].as_u64().unwrap() as usize]).unwrap();}
   assert_eq!(snapshot(&g),c["initial"]);

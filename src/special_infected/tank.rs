@@ -713,13 +713,14 @@ fn tick(
                     let reach = (SWING_RANGE + FIST_RADIUS) * UNIT + RADIUS;
                     // Doors take z_door_pound_damage(60) x 20 (FUN_103e58f0).
                     let broke = logic
-                        .shoot_breakable(
+                        .shoot_breakable_for_team(
                             eye,
                             forward,
                             reach,
                             60. * 20.,
                             l4d2r_game_core::entities::DamageKind::Club,
                             &collision,
+                            true,
                         )
                         .is_some();
                     // Physics props: melee damage force (999.9 damage x

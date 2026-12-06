@@ -122,7 +122,7 @@ pub mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    fn data() -> Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-callback.json")).unwrap() }
+    fn data() -> Value { serde_json::from_str(&crate::native_fixture("native-ivp-joint-callback.json")).unwrap() }
     fn f(v: &Value) -> f32 { f32::from_bits(v.as_u64().unwrap() as u32) }
     pub fn body(c: &Value) -> Body {
         Body { flags: c["flags"].as_u64().unwrap() as u16, inverse: std::array::from_fn(|i| f(&c["inverse"][i])),

@@ -7,6 +7,62 @@ use std::{cell::RefCell, collections::HashMap, io, path::Path, sync::Arc};
 #[derive(Component)]
 pub struct MapEntity(pub usize);
 
+#[derive(Component)]
+pub(crate) struct ElevatorPanelSkins {
+    pub idle: Handle<crate::viewer::SourceMaterial>,
+    pub pressed: Handle<crate::viewer::SourceMaterial>,
+    pub current: bool,
+}
+
+pub(crate) fn elevator_panel_skin(
+    logic: Option<Res<MapLogic>>,
+    mut draws: Query<(&MapEntity, &mut ElevatorPanelSkins, &mut MeshMaterial3d<crate::viewer::SourceMaterial>,
+        Option<&mut crate::viewer::DynamicModelLighting>)>,
+) {
+    let Some(logic) = logic else { return; };
+    for (id, mut variants, mut material, lighting) in &mut draws {
+        let Some(e) = logic.world.ents.get(id.0) else { continue; };
+        let pressed = e.me.kv_i32("skin") == Some(1);
+        if variants.current == pressed { continue; }
+        variants.current = pressed;
+        let target = if pressed { &variants.pressed } else { &variants.idle };
+        material.0 = target.clone();
+        if let Some(mut lighting) = lighting { lighting.set_base(target.clone()); }
+    }
+}
+
+/// The authored alarm sedans are placed above the asphalt to settle under
+/// retail VPhysics. Until alarm cars use that solver, restore the measured
+/// resting transforms from stock c2m1, not the raised Hammer positions.
+fn settle_highway_alarm_cars(world: &mut EntityWorld) {
+    for e in &mut world.ents {
+        if e.me.classname != "prop_car_alarm"
+            || e.me.mdl.as_deref() != Some("models/props_vehicles/cara_95sedan.mdl")
+        {
+            continue;
+        }
+        let (authored, origin, angles) = match e.me.targetname.to_ascii_lowercase().as_str() {
+            "instanceauto12-caralarm_car1" => (
+                [-592.724, -1632., -1078.63], [-592.78125, -1631.96875, -1086.25], [0.483398, 247.93945, 0.219727],
+            ),
+            "carkillsurvival-caralarm_car1" => (
+                [1696.43, 5312.58, -968.278], [1696.53125, 5312.71875, -974.6875], [-0.175781, 121.464844, 0.703125],
+            ),
+            "carkillsurvival2-caralarm_car1" => (
+                [1547.42, 4316.43, -968.927], [1547.5, 4317.34375, -974.5625], [-0.615234, 211.640625, -0.087891],
+            ),
+            _ => continue,
+        };
+        if e.me.origin.distance_squared(l4d2r_math::Vec3::from_array(authored)) > 0.25 {
+            continue;
+        }
+        // Leave the spawn-time parent bind at the original transform. Glass,
+        // lamps and attached effects then follow this correction as one car.
+        e.me.origin = l4d2r_math::Vec3::from_array(origin);
+        e.me.angles = l4d2r_math::Vec3::from_array(angles);
+    }
+}
+
 fn configure_doors(
     world: &mut EntityWorld,
     bounds: &HashMap<usize, (l4d2r_math::Vec3, l4d2r_math::Vec3)>,
@@ -74,6 +130,7 @@ pub struct MapLogic {
     /// Bumped by `restart`: the entity list was rebuilt, so anything keyed
     /// by entity index (particle batches) must be rebuilt too.
     pub generation: u64,
+    highway_alarm_rest: bool,
     pub mode: crate::bsp::MapMode,
     pub world: EntityWorld,
     ghosts: HashMap<String, l4d2_formats::anim::Skeleton>,
@@ -349,6 +406,10 @@ impl MapLogic {
             }
         }
         world.flush_io();
+        let highway_alarm_rest = path.file_stem().is_some_and(|n| n == "c2m1_highway");
+        if highway_alarm_rest {
+            settle_highway_alarm_cars(&mut world);
+        }
         let assets = RefCell::new(SourceAssets::new(root, vec![])?);
         let mut ghosts = HashMap::new();
         let auditing = std::env::args().any(|a| a.starts_with("--verify-triggers"));
@@ -374,6 +435,7 @@ impl MapLogic {
             if !auditing
                 && (e.me.classname.starts_with("prop_physics")
                     || e.me.classname == "prop_health_cabinet"
+                    || e.me.classname == "prop_car_glass"
                     || (e.me.classname.starts_with("prop_dynamic") &&(e.parent.is_some() || e.me.kv("DefaultAnim").is_some()))
                     || matches!(
                         e.kind,
@@ -531,6 +593,7 @@ impl MapLogic {
         }
         let mut result = Self {
             generation: 0,
+            highway_alarm_rest,
             mode,
             world,
             ghosts,
@@ -592,6 +655,9 @@ impl MapLogic {
         let selected_survivor = self.world.cine.selected_survivor.clone();
         let bsp = self.world.bsp.clone();
         self.world = EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1);
+        if self.highway_alarm_rest {
+            settle_highway_alarm_cars(&mut self.world);
+        }
         self.world.cine.selected_survivor = selected_survivor;
         crate::projectiles::prepare(&mut self.world);
         crate::bullet_impacts::prepare(&mut self.world);
@@ -802,6 +868,7 @@ impl MapLogic {
         feet: Vec3,
         direction: Vec3,
         collision: &crate::collision::Collision,
+        special: bool,
     ) -> bool {
         // Damaged door stages have authored holes; probe the body's height
         // range so a hole at eye level does not hide a door that still blocks.
@@ -850,7 +917,7 @@ impl MapLogic {
             }
             if self.break_surfaces.contains_key(&id) {
                 crate::source_break_surfaces::damage_at(self,id,60.,kind,eye+direction*distance);
-            } else {self.world.damage_entity(id, 60., kind);}
+            } else {self.world.damage_entity_for_team(id, 60., kind, special && self.mode == crate::bsp::MapMode::Versus);}
             crate::source_breakables::sync_doors(self);
             if self.door_damage.contains_key(&id) {
                 self.world.events.push(l4d2r_game_core::entities::EntEvent::DoorSound { ent: id, output: "Pound".into() });
@@ -950,6 +1017,13 @@ impl MapLogic {
         kind: l4d2r_game_core::entities::DamageKind,
         collision: &crate::collision::Collision,
     ) -> Option<f32> {
+        self.shoot_breakable_for_team(eye, forward, range, damage, kind, collision, false)
+    }
+    pub(crate) fn shoot_breakable_for_team(
+        &mut self, eye: Vec3, forward: Vec3, range: f32, damage: f32,
+        kind: l4d2r_game_core::entities::DamageKind, collision: &crate::collision::Collision,
+        special: bool,
+    ) -> Option<f32> {
         let wall = collision
             .trace(eye, eye + forward * range, Vec3::ZERO)
             .fraction
@@ -979,7 +1053,7 @@ impl MapLogic {
         if let Some((id, distance)) = target {
             if self.break_surfaces.contains_key(&id) {
                 crate::source_break_surfaces::damage_at(self,id,damage,kind,eye+forward*distance);
-            } else {self.world.damage_entity(id, damage, kind);}
+            } else {self.world.damage_entity_for_team(id, damage, kind, special && self.mode == crate::bsp::MapMode::Versus);}
             crate::source_breakables::sync_doors(self);
             collision.sync_entities(self);
             Some(distance)
@@ -1008,7 +1082,13 @@ impl MapLogic {
                     return None;
                 }
                 let (lo, hi) = self.bounds(id)?;
-                let distance = crate::ray_box(eye, direction, lo, hi)?;
+                // Use the padded render bounds only as a cheap broadphase;
+                // aim and apply torque against the actual sleeping/moving PHY.
+                let padding = Vec3::splat(0.12);
+                if crate::ray_box(eye, direction, lo - padding, hi + padding)? > range {
+                    return None;
+                }
+                let distance = self.breakable_hit_distance(id, eye, direction, range)?;
                 (distance <= range && distance <= wall + 0.08).then_some((
                     id,
                     distance,
@@ -2050,6 +2130,37 @@ pub fn presentation(
     }
     let _ = (&scripts, &mut meshes, &mut script_cache, &library);
 }
+#[derive(Default)]
+pub(crate) struct ScriptedSkinSamples {
+    generation: Option<u64>,
+    last: HashMap<Entity, (String, u32)>,
+}
+impl ScriptedSkinSamples {
+    fn already_applied(&mut self, entity: Entity, sequence: &str, time: f32, ready: bool) -> bool {
+        // No cache entry while the draw is being skinned for the first time.
+        if !ready {
+            self.last.remove(&entity);
+            return false;
+        }
+        match self.last.entry(entity) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (previous, bits) = entry.get_mut();
+                if previous == sequence && *bits == time.to_bits() {
+                    return true;
+                }
+                if previous != sequence {
+                    previous.clear();
+                    previous.push_str(sequence);
+                }
+                *bits = time.to_bits();
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((sequence.to_owned(), time.to_bits()));
+            }
+        }
+        false
+    }
+}
 /// Intro survivors and scripted map models (`ScriptedDraw`) are posed on the
 /// GPU: their meshes are converted to skinned meshes once and only joint
 /// transforms change per frame (`AnimationLibrary::scripted_gpu`).
@@ -2059,8 +2170,9 @@ pub fn scripted_skinning(
     logic: Res<MapLogic>,
     library: Res<crate::l4d2r_animation::AnimationLibrary>,
     frontend: Res<Frontend>,
-    intro: Query<(Entity, &IntroDraw, &Mesh3d, &Visibility, Option<&crate::l4d2r_animation::GpuSkin>)>,
-    scripts: Query<(Entity, &ScriptedDraw, &Mesh3d, &ViewVisibility, Option<&crate::l4d2r_animation::GpuSkin>)>,
+    intro: Query<(Entity, Ref<IntroDraw>, Ref<Mesh3d>, &Visibility, Option<Ref<crate::l4d2r_animation::GpuSkin>>)>,
+    scripts: Query<(Entity, Ref<ScriptedDraw>, Ref<Mesh3d>, &ViewVisibility, Option<Ref<crate::l4d2r_animation::GpuSkin>>)>,
+    mut samples: Local<ScriptedSkinSamples>,
     mut joints: Query<&mut Transform, With<crate::l4d2r_animation::GpuBone>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
@@ -2068,6 +2180,11 @@ pub fn scripted_skinning(
     let _timing = crate::performance::scope("l4d2r_cinematic::scripted_skinning");
     if !frontend.playing() {
         return;
+    }
+    let legacy = crate::performance::legacy_frame_updates();
+    if !legacy && (samples.generation != Some(logic.generation) || library.is_changed()) {
+        samples.generation = Some(logic.generation);
+        samples.last.clear();
     }
     let intro_clock = logic
         .world
@@ -2084,27 +2201,44 @@ pub fn scripted_skinning(
         })
         .unwrap_or(0.);
     for (entity, draw, mesh, visibility, gpu) in &intro {
+        if !legacy && (draw.is_changed() || mesh.is_changed() || gpu.as_ref().is_some_and(|skin| skin.is_changed())) {
+            samples.last.remove(&entity);
+        }
         if *visibility == Visibility::Hidden {
             continue;
         }
         let Some(name) = logic.world.ents[draw.ent].me.kv("survivorintrosequence") else {
             continue;
         };
+        if !legacy {
+            // The scripted clock advances on the simulation tick. Reuse the
+            // exact last pose between ticks, without changing animation rate.
+            if samples.already_applied(entity, name, intro_clock, gpu.is_some()) {
+                continue;
+            }
+        }
         library.scripted_gpu(
-            &mut commands, entity, gpu, &mut joints, &mut meshes, &mut bindposes, &mesh.0,
+            &mut commands, entity, gpu.as_deref(), &mut joints, &mut meshes, &mut bindposes, &mesh.0,
             (&draw.model, &draw.mesh_model, draw.draw),
             (name, intro_clock),
         );
     }
     for (entity, d, mesh, visible, gpu) in &scripts {
+        if !legacy && (d.is_changed() || mesh.is_changed() || gpu.as_ref().is_some_and(|skin| skin.is_changed())) {
+            samples.last.remove(&entity);
+        }
         if !visible.get() && gpu.is_some() {
             continue;
         }
         if let Some((name, start)) = logic.world.cine.anims.get(&d.ent) {
+            let time = logic.world.time - start;
+            if !legacy && samples.already_applied(entity, name, time, gpu.is_some()) {
+                continue;
+            }
             library.scripted_gpu(
-                &mut commands, entity, gpu, &mut joints, &mut meshes, &mut bindposes, &mesh.0,
+                &mut commands, entity, gpu.as_deref(), &mut joints, &mut meshes, &mut bindposes, &mesh.0,
                 (&d.model, &d.model, d.draw),
-                (name, logic.world.time - start),
+                (name, time),
             );
         }
     }
@@ -2401,6 +2535,30 @@ mod trigger_tests {
         pump(&mut logic, 15.);
         assert!(scripts(&mut logic).contains(&"c1_mall_crescendo_wave".into()));
     }
+    #[test]
+    fn c2m1_retail_alarm_cars_retain_settled_pose_on_restart() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c2m1_highway.bsp");
+        if !path.exists() { return; }
+        let mut logic = MapLogic::load(root, &path, false).unwrap();
+        for _ in 0..2 {
+            for (car, glass, height) in [
+                ("InstanceAuto12-caralarm_car1", "InstanceAuto12-caralarm_glass1_off", -1086.25),
+                ("carkillsurvival-caralarm_car1", "carkillsurvival-caralarm_glass1_off", -974.6875),
+                ("carkillsurvival2-caralarm_car1", "carkillsurvival2-caralarm_glass1_off", -974.5625),
+            ] {
+                let car = logic.world.find(car)[0];
+                let glass = logic.world.find(glass)[0];
+                let body = logic.world.world_matrix(car).w_axis.truncate();
+                let window = logic.world.world_matrix(glass).w_axis.truncate();
+                assert!((body.z - height).abs() < 0.01);
+                assert!(body.distance(window) < 0.01);
+                assert!(logic.prop_shapes.contains_key(&car));
+            }
+            logic.restart();
+        }
+    }
+
     #[test]
     fn c1m2_car_alarm_arms_by_anger_chirps_near_and_fires_once_on_a_shot() {
         use l4d2r_game_core::entities::Kind;
@@ -2908,6 +3066,21 @@ mod trigger_tests {
         assert_eq!(count(&w), 3.);
     }
     #[test]
+    fn infected_barricade_rejects_regular_damage_and_accepts_versus_special() {
+        use l4d2r_game_core::entities::{DamageKind, Durability};
+        let mut w = world("func_breakable");
+        w.ents[0].me.ent.0.push(("BreakableType".into(), "1".into()));
+        w.durability.insert(0, Durability {
+            health: 15., maximum: 15., bullets: 1., club: 1.,
+            explosive: 1., fire: 1., sound: String::new(),
+        });
+        assert!(!w.damage_entity(0, 25., DamageKind::Bullet));
+        assert!(!w.damage_entity(0, 25., DamageKind::Club));
+        assert_eq!(w.durability[&0].health, 15.);
+        assert!(w.damage_entity_for_team(0, 25., DamageKind::Club, true));
+    }
+
+    #[test]
     fn damaged_door_keeps_door_behavior_until_one_break_event() {
         use l4d2r_game_core::entities::{DamageKind, Durability};
         let mut w = door_world("0", "0", false);
@@ -3174,7 +3347,7 @@ mod infected_obstacle_tests {
         collision.enable_l4d2r(root, &logic).unwrap();
         let id = logic.world.find("lab_glass")[0];
         let feet = Vec3::from_array(crate::binary::source_position([2900., 1175., 4.]));
-        assert!(logic.pound_obstacle(feet, Vec3::NEG_Z, &collision));
+        assert!(logic.pound_obstacle(feet, Vec3::NEG_Z, &collision, false));
         assert!(!logic.world.ents[id].alive);
         let eye = feet + Vec3::Y;
         assert!(collision.trace(eye, eye + Vec3::NEG_Z, Vec3::ZERO).fraction >= 1.);

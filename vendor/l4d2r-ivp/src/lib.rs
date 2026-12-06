@@ -2,6 +2,13 @@
 //! physics tests build without the game: `cargo test -p l4d2r-ivp`.
 //! Modules keep their names; the game re-exports them (src/main.rs).
 #![allow(dead_code, clippy::all)]
+/// Keep the large owned-native control corpus out of compiler object files.
+/// Test inputs stay mandatory and byte-identical to their retained JSON files.
+#[cfg(test)]
+pub(crate) fn native_fixture(name:&str)->String{
+ let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fixtures").join(name);
+ std::fs::read_to_string(&path).unwrap_or_else(|error|panic!("required native fixture {}: {error}",path.display()))
+}
 pub mod ivp_joint_callback;
 pub mod ivp_joint_mixed;
 pub mod ivp_joint_tail;
@@ -20,6 +27,7 @@ pub mod ivp_ragdoll_constructor;
 pub mod ivp_sphere_constructor;
 pub mod ivp_poly_constructor;
 pub mod ivp_public_velocity;
+pub mod ivp_public_force;
 pub mod ivp_joint_angular;
 pub mod ivp_joint_group;
 pub mod ivp_hinge_rows;

@@ -1,5 +1,7 @@
 //!10105650 refresh and owned point, edge, triangle and sphere feature geometry.
 use bevy::prelude::*;
+#[cfg(test)]
+thread_local!{pub static REFRESH_AUDIT:std::cell::RefCell<Option<Vec<serde_json::Value>>>=const{std::cell::RefCell::new(None)};}
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct State {pub time:f64,pub mix:[f32;2],pub marker:u8,pub counter:u8}
 #[derive(Clone,Copy)]
@@ -111,7 +113,9 @@ pub fn refresh(state:State,shapes:[Shape;2],bodies:[Body;2],now:f64,k:&Settings)
 /// Caches remain retained through geometry/radius handling, then release before
 /// basis normalization and body response, matching10105981.
 pub fn refresh_with_cache_release(state:State,shapes:[Shape;2],bodies:[Body;2],now:f64,k:&Settings,release:impl FnOnce())->Result<Output,&'static str> {
-    let geometry=geometry(state,shapes,k)?;let point=geometry.normal*shapes[0].radius+geometry.point;
+    let geometry=geometry(state,shapes,k)?;
+    #[cfg(test)] REFRESH_AUDIT.with(|audit|{if let Some(rows)=audit.borrow_mut().as_mut(){rows.push(serde_json::json!({"now":now,"before":{"time":state.time,"mix":state.mix,"marker":state.marker,"counter":state.counter},"shapes":shapes.map(|s|serde_json::json!({"kind":s.kind,"vertices":s.vertices.map(|v|v.to_array()),"canonical":s.canonical.map(|v|v.to_array()),"rotation_rows":s.rotation.into_iter().flat_map(|v|v.to_array()).collect::<Vec<_>>(),"translation":s.translation.to_array(),"radius":s.radius})),"geometry":{"point":geometry.point.to_array(),"normal":geometry.normal.to_array(),"tangent":geometry.tangent.to_array(),"distance":geometry.distance,"marker":geometry.marker,"counter":geometry.counter,"status":geometry.status}}));}});
+    let point=geometry.normal*shapes[0].radius+geometry.point;
     let mut distance=geometry.distance-(shapes[1].radius+shapes[0].radius);if distance<0. {distance=0.;}
     release();
     let t0=normalized(geometry.tangent,k.epsilon);let basis=[t0,geometry.normal.cross(t0)];
@@ -142,7 +146,7 @@ mod tests {
     #[test]
     fn actual_prepared_and_reused_cache_frames_drive_loaded_contact_refresh(){
         if !std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2").exists(){return;}
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-frame-refresh.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-frame-refresh.json")).unwrap();
         let data=generated_frame_inputs(data,686,1413,true);check_loaded_refresh(&data);
     }
     fn generated_frame_inputs(mut data:Value,expected_frames:usize,expected_calls:usize,write_packet:bool)->Value{
@@ -182,14 +186,14 @@ mod tests {
     }
     #[test]
     fn actual_contact_refresh_uses_source_loaded_compact_geometry(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-bound-refresh.json")).unwrap();check_loaded_refresh(&data);
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-bound-refresh.json")).unwrap();check_loaded_refresh(&data);
     }
     fn check_loaded_refresh(data:&Value){check_loaded_refresh_with(data,1413,|_,_,_,_,_,_|{});}
     #[test]
     fn retained_contacts_carry_refresh_slip_work_and_force_across_native_ticks(){
         use crate::{ivp_contact::Core,ivp_contact_pipeline::{CoreFrame,RetainedContact,RetainedState,TangentSettings},ivp_history::History};
         if !std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2").exists(){return;}
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-tangent-pipeline.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-tangent-pipeline.json")).unwrap();
         let data=generated_frame_inputs(data,1019,2127,false);
         let singles=data["singles"].as_array().unwrap();let tangents=data["tangents"].as_array().unwrap();
         let mut retained:Vec<Option<RetainedContact>>=(0..singles.len()).map(|_|None).collect();
@@ -260,7 +264,7 @@ mod tests {
     fn source_normal_history_and_refresh_cache_feed_native_single_group_tangent_response(){
         use crate::{ivp_contact::Core,ivp_contact_pipeline::{CoreFrame,PreparedContact,TangentSettings},ivp_history::History};
         if !std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2").exists(){return;}
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-tangent-pipeline.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-tangent-pipeline.json")).unwrap();
         let data=generated_frame_inputs(data,1019,2127,false);let mut caches=Vec::new();
         check_loaded_refresh_with(&data,2127,|index,case,state,shapes,bodies,k|{
             assert_eq!(index,caches.len());
@@ -307,7 +311,7 @@ mod tests {
     fn loaded_geometry_and_generated_frames_feed_identity_linked_single_responses(){
         use crate::{ivp_contact::Core,ivp_contact_pipeline::PreparedContact,ivp_history::History};
         if !std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2").exists(){return;}
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-single-pipeline.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-single-pipeline.json")).unwrap();
         let data=generated_frame_inputs(data,1019,2127,false);let mut caches=Vec::new();
         check_loaded_refresh_with(&data,2127,|index,case,state,shapes,bodies,k|{
             assert_eq!(index,caches.len());
@@ -388,7 +392,7 @@ mod tests {
     }
     use super::*;
     use serde_json::Value;
-    fn fixture()->Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-refresh.json")).unwrap()}
+    fn fixture()->Value {serde_json::from_str(&crate::native_fixture("native-ivp-refresh.json")).unwrap()}
     fn f(v:&Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(v:&Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&v[i])))}
     fn rows(vv:&Value)->[Vec3;3] {std::array::from_fn(|i|Vec3::new(f(&vv[i*3]),f(&vv[i*3+1]),f(&vv[i*3+2])))}
@@ -430,7 +434,7 @@ mod tests {
     #[test]
     fn actual_constructors_supply_the_first_refresh_history() {
         use crate::ivp_create::{self as create,Feature,Endpoint,Candidate,Input};
-        let refresh_data=fixture();let constructors:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-create.json")).unwrap();
+        let refresh_data=fixture();let constructors:Value=serde_json::from_str(&crate::native_fixture("native-ivp-create.json")).unwrap();
         let first=refresh_data["cases"].as_array().unwrap().iter().filter(|c| {let b=&c["before"];c["step"].as_i64().unwrap()>=0&&b["time"]==c["now"]&&b["counter"].as_u64()==Some(0)&&b["marker"].as_u64()==Some(1)&&b["mix"].as_array().unwrap().iter().all(|x|f(x)==0.)}).collect::<Vec<_>>();
         let new=constructors["selects"].as_array().unwrap().iter().filter(|c|c["created"].as_u64()==Some(1)&&c["result"].as_u64()!=Some(0)).collect::<Vec<_>>();
         assert_eq!(first.len(),82);assert_eq!(new.len(),82);
@@ -448,7 +452,7 @@ mod tests {
     }
     #[test]
     fn native_edge_point_and_sphere_features_match_geometry_and_complete_cache() {
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-features.json")).unwrap();let mut count=0;
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-features.json")).unwrap();let mut count=0;
         for (i,c) in data["cases"].as_array().unwrap().iter().enumerate() {
             let (s,shapes,bodies,k)=parse(c);let o=refresh(s,shapes,bodies,c["now"].as_f64().unwrap(),&k).unwrap();let g=&c["geometry"];let a=&c["after"];
             assert_eq!(POINT_AXIS_THRESHOLD,f(&c["constants"]["point_axis_threshold"]));assert_eq!(EDGE_FALLBACK_DISTANCE,f(&c["constants"]["edge_fallback_distance"]));
@@ -463,7 +467,7 @@ mod tests {
     #[test]
     fn generated_object_cache_frames_feed_complete_contact_refresh() {
         use crate::ivp_motion::{Prediction,ObjectFrame};
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cached-refresh.json")).unwrap();let mut count=0;
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cached-refresh.json")).unwrap();let mut count=0;
         for (i,c) in data["cases"].as_array().unwrap().iter().enumerate() {
             let (state_in,mut shapes,bodies,k)=parse(c);
             for side in 0..2 {
@@ -488,7 +492,7 @@ mod tests {
     fn pooled_cache_lifecycle_and_generated_frames_drive_chained_native_refresh() {
         use crate::ivp_cache_pool::{self as pool,Slot,Object};
         use crate::ivp_motion::{Prediction,ObjectFrame,PreparedObjectCache};
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-pooled-refresh.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-pooled-refresh.json")).unwrap();
         let index=|v:&Value|{let i=v.as_i64().unwrap();if i<0 {assert_eq!(i,-1);None}else{Some(i as usize)}};
         let parse_slots=|v:&Value|v.as_array().unwrap().iter().map(|s|Slot{references:s["refs"].as_u64().unwrap() as u32,frame_stamp:s["frame"].as_u64().unwrap() as u32,owner:index(&s["owner"])}).collect::<Vec<_>>();
         let parse_objects=|v:&Value|v.as_array().unwrap().iter().map(|o|Object{flags:o["flags"].as_u64().unwrap() as u32,cache:index(&o["cache"])}).collect::<Vec<_>>();
@@ -545,7 +549,7 @@ mod tests {
     #[test]
     fn source_contact_refresh_arms_feed_all_real_initial_mass_bounds(){
         use crate::ivp_mass_bound::{self as mass,Core,Endpoint,Material};
-        let data=fixture();let bounds:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-mass-bound.json")).unwrap();
+        let data=fixture();let bounds:Value=serde_json::from_str(&crate::native_fixture("native-ivp-mass-bound.json")).unwrap();
         let refreshes=data["cases"].as_array().unwrap().iter().filter(|c|{let b=&c["before"];c["step"].as_i64().unwrap()>=0&&b["time"]==c["now"]&&b["counter"].as_u64()==Some(0)&&b["marker"].as_u64()==Some(1)&&b["mix"].as_array().unwrap().iter().all(|x|f(x)==0.)}).collect::<Vec<_>>();
         let calls=bounds["cases"].as_array().unwrap().iter().filter(|c|c["step"].as_i64().unwrap()>=0).collect::<Vec<_>>();assert_eq!(calls.len(),82);assert_eq!(refreshes.len(),82);
         for (row,c) in calls.into_iter().zip(refreshes){

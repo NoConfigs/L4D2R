@@ -27,6 +27,7 @@ pub struct PrimaryImpact{pub kernel:crate::ivp_impact::Outcome,pub deferred_core
 pub struct AdmittedContact{pub key:u64,pub saved:Vec<crate::ivp_impact_state::Saved>}
 pub type AdmittedSphere=AdmittedContact;
 impl CollisionContext<'_>{
+ pub fn joint_listener_ids(&self,core:usize)->Result<Vec<usize>,&'static str>{if self.state.response.physical_bodies()?.get(core).is_none(){return Err("unknown joint-listener core");}Ok(self.state.object_joint_listeners.get(&core).into_iter().flatten().copied().collect())}
  pub fn take_object_notifications(&mut self)->Vec<usize>{std::mem::take(&mut self.state.object_notifications)}
  pub fn pending_cores(&self)->Vec<usize>{self.state.response.registry().pending_cores().to_vec()}
 
@@ -245,12 +246,14 @@ impl ContactWorld{
    ||d.frames.values().any(|f|f.shift.is_some_and(|s|!s.is_finite())||f.rotation.is_some_and(|q|q.iter().any(|v|!v.is_finite()))){return Err("invalid registered contact conversion boundary");}
   let energy=p.bodies.values().map(|b|crate::ivp_batch_normal::Physical{flags:b.flags,mass:b.mass,inertia:p.properties[&b.id].inertia}).collect();
   let contact_cores=d.objects.iter().map(|(&id,o)|(id,o.core)).collect();
-  let response=ResponseWorld::new_physical(p.registry,p.bodies.into_values().collect(),d.objects,d.settings,p.clock.now)?
+  let limits=p.bodies.keys().map(|id|p.properties[id].limits).collect();
+  let response=ResponseWorld::new_physical(p.registry,p.bodies.into_values().collect(),d.objects,d.settings,p.clock.now)?.with_public_limits(limits)?
    .with_energy(energy,d.allowance,d.energy_bound)?.with_pair_work(d.decay,d.initial_work,d.blocked,d.dissipation)?;
   let state=State{prediction_motion:BTreeMap::new(),object_notifications:vec![],response,poll:p.poll,dt:p.dt,gravity:p.gravity,alternate:p.alternate,rescue_gravity:p.rescue_gravity,objects:p.objects,histories:p.histories,properties:p.properties,joints:p.joints,metadata:p.metadata,frames:d.frames,contact_cores,spheres:BTreeMap::new(),elasticities:BTreeMap::new(),impact_counts:BTreeMap::new(),object_offsets:p.object_offsets,retired_constraints:p.retired_constraints,detached_constraints:p.detached_constraints,object_joint_listeners:p.object_joint_listeners,prediction_calls:p.prediction_calls,released:vec![],released_features:vec![],#[cfg(any(test,debug_assertions))] calls:vec![]};
   Ok(Self{clock:p.clock,state})
  }
  pub fn bodies(&self)->&[Body]{self.state.response.physical_bodies().unwrap()}
+ pub fn joint_listener_ids(&self,core:usize)->Result<Vec<usize>,&'static str>{if self.bodies().get(core).is_none(){return Err("unknown joint-listener core");}Ok(self.state.object_joint_listeners.get(&core).into_iter().flatten().copied().collect())}
  pub fn contacts(&self)->&ResponseWorld{&self.state.response}
  pub fn registry(&self)->&Registry{self.state.response.registry()}
  pub fn histories(&self)->&BTreeMap<usize,History>{&self.state.histories}
@@ -284,12 +287,32 @@ impl ContactWorld{
   crate::ivp_public_velocity::assign(&mut next.state.response.physical_bodies_mut()?[id],limits,linear,angular)?;
   *self=next;Ok(())
  }
+ /// Ordinary public force wrapper, with Source-space vectors. External motion
+ /// controllers suppress native caps and must be declared by the caller.
+ pub fn apply_public_force(&mut self,id:usize,force:crate::ivp_public_force::Force,external_motion_controller:bool)->Result<(),&'static str>{
+  use crate::ivp_public_force::Force;
+  let body=self.bodies().get(id).ok_or("unknown public force core")?;
+  if body.flags&2!=0{return Ok(());}
+  crate::ivp_public_force::validate(force)?;
+  let mut next=self.clone();
+  if matches!(force,Force::Center(_)){
+   // Center uses the ordinary direct-push wake/stamp entry before adding.
+   next.wake(id)?;
+  }
+  crate::ivp_public_force::add(&mut next.state.response.physical_bodies_mut()?[id],force)?;
+  if !matches!(force,Force::Center(_)){next.wake(id)?;}
+  if !external_motion_controller{
+   let limits=next.state.properties[&id].limits;
+   crate::ivp_public_velocity::assign(&mut next.state.response.physical_bodies_mut()?[id],limits,None,None)?;
+  }
+  *self=next;Ok(())
+ }
  /// Append one ordinary constructor result without rebuilding contact history.
  fn append_created(&mut self,object_id:u64,binding:crate::ivp_sphere_constructor::Binding,offset:Option<[f32;3]>,radius:f32,friction:f32)->Result<usize,&'static str>{
   if object_id==0||self.state.frames.contains_key(&object_id)||!friction.is_finite()||offset.is_some_and(|v|v.iter().any(|x|!x.is_finite())){return Err("invalid created contact identity/material/frame");}
   let (object,body,history,properties)=binding;let id=body.id;let frame=ObjectFrame{shift:offset.map(Vec3::from_array),rotation:None};
   let cache=body.prediction.prepare_object_cache(self.clock.now,frame,0);let rotation=cache.pose.rotation.transpose();let contact=ContactObject{core:id,rotation:[rotation.x_axis,rotation.y_axis,rotation.z_axis],translation:cache.pose.position,radius,material_flags:0,friction};
-  let mut next=self.clone();next.state.response.append_physical_body_in_candidate(body,object_id,contact,properties.inertia,false)?;
+  let mut next=self.clone();next.state.response.append_physical_body_in_candidate(body,object_id,contact,properties.inertia,properties.limits,false)?;
   for metadata in next.state.metadata.values_mut(){metadata.register_object(object)?;}
   next.state.impact_counts.insert(id,0);next.state.objects.push(object);next.state.histories.insert(id,history);next.state.properties.insert(id,properties);next.state.object_offsets.insert(id,offset);next.state.frames.insert(object_id,frame);next.state.contact_cores.insert(object_id,id);*self=next;Ok(id)
  }
@@ -368,7 +391,7 @@ impl ContactWorld{
   for c in &definition.constraints{if next.state.retired_constraints.contains(&c.id)||next.state.metadata.values().any(|m|m.order().entries().iter().any(|e|e.id==c.id))||c.objects[0]==c.objects[1]{return Err("invalid new group constraint");}
    let class=match c.joint{crate::ivp_joint_mixed::Joint::Fixed(_)=>0,crate::ivp_joint_mixed::Joint::Ragdoll(_)=>3,crate::ivp_joint_mixed::Joint::Hinge(_)=>1};
    metadata.insert_constraint(crate::ivp_group_members::Constraint{entry:crate::ivp_constraint_order::Entry{id:c.id,class},objects:[c.objects[1],c.objects[0]]})?;
-   for object in c.objects{next.state.response.physical_bodies_mut()?.get_mut(object).ok_or("missing new-group physical body")?.object_flags|=0x1000;next.state.object_joint_listeners.entry(object).or_default().insert(c.id);}
+   for object in c.objects{next.state.response.physical_bodies_mut()?.get_mut(object).ok_or("missing new-group physical body")?.object_flags|=0x1000;next.state.object_joint_listeners.entry(object).or_default().insert(c.id);next.state.object_notifications.push(object);}
   }
   let members=metadata.objects().to_vec();let mut offsets=vec![];
   for object in &members{let offset=*definition.offsets.get(object).ok_or("missing new-group object offset")?;let b=next.bodies().get(*object).ok_or("missing new-group body")?;
@@ -387,12 +410,24 @@ impl ContactWorld{
  }
  /// Public ragdoll/hinge selection uses this owner's current physical state.
  pub fn ragdoll_definition(&self,id:usize,objects:[usize;2],parameters:crate::ivp_ragdoll_constructor::Parameters,offsets:&BTreeMap<usize,Option<[f32;3]>>)->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  let joint=crate::ivp_ragdoll_constructor::construct(parameters,self.joint_constructor_members(objects,offsets)?)?;Ok(crate::ivp_registered_physical::JointDefinition{id,objects,joint})
+ }
+ pub fn ragdoll_definition_cached(&self,id:usize,objects:[usize;2],parameters:crate::ivp_ragdoll_constructor::Parameters,offsets:&BTreeMap<usize,Option<[f32;3]>>,poses:[crate::ivp_motion::Pose;2])->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  let joint=crate::ivp_ragdoll_constructor::construct_cached(parameters,self.joint_constructor_members(objects,offsets)?,poses)?;Ok(crate::ivp_registered_physical::JointDefinition{id,objects,joint})
+ }
+ pub fn hinge_definition(&self,id:usize,objects:[usize;2],parameters:crate::ivp_hinge_constructor::Parameters,offsets:&BTreeMap<usize,Option<[f32;3]>>)->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  let joint=crate::ivp_hinge_constructor::construct(parameters,self.joint_constructor_members(objects,offsets)?)?;Ok(crate::ivp_registered_physical::JointDefinition{id,objects,joint:crate::ivp_joint_mixed::Joint::Hinge(joint)})
+ }
+ pub fn hinge_definition_cached(&self,id:usize,objects:[usize;2],parameters:crate::ivp_hinge_constructor::Parameters,offsets:&BTreeMap<usize,Option<[f32;3]>>,poses:[crate::ivp_motion::Pose;2])->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  let joint=crate::ivp_hinge_constructor::construct_cached(parameters,self.joint_constructor_members(objects,offsets)?,poses)?;Ok(crate::ivp_registered_physical::JointDefinition{id,objects,joint:crate::ivp_joint_mixed::Joint::Hinge(joint)})
+ }
+ fn joint_constructor_members(&self,objects:[usize;2],offsets:&BTreeMap<usize,Option<[f32;3]>>)->Result<[crate::ivp_group_complete::Member;2],&'static str>{
   if objects[0]==objects[1]{return Err("self-bound contact-world public joint");}
   let mut pair=vec![];for object in objects{let body=*self.bodies().get(object).ok_or("unknown contact-world public joint object")?;let offset=*offsets.get(&object).ok_or("missing contact-world public joint offset")?;
    if offset.is_some()!=(body.object_flags&0x800==0)||offset.is_some_and(|v|v.iter().any(|x|!x.is_finite()))||self.state.object_offsets.get(&object).is_some_and(|old|old.map(|v|v.map(f32::to_bits))!=offset.map(|v|v.map(f32::to_bits))){return Err("invalid contact-world public joint offset");}
    pair.push(crate::ivp_group_complete::Member{body,object_offset:offset});
   }
-  let joint=crate::ivp_ragdoll_constructor::construct(parameters,[pair[0],pair[1]])?;Ok(crate::ivp_registered_physical::JointDefinition{id,objects,joint})
+  Ok([pair[0],pair[1]])
  }
  pub fn insert_joint(&mut self,group:usize,c:crate::ivp_registered_physical::JointDefinition,offsets:&BTreeMap<usize,Option<[f32;3]>>)->Result<(),&'static str>{
   if !self.state.joints.contains_key(&group)||self.state.retired_constraints.contains(&c.id)||self.state.metadata.values().any(|m|m.order().entries().iter().any(|e|e.id==c.id))||c.objects[0]==c.objects[1]{return Err("invalid contact-world joint insertion");}
@@ -407,7 +442,7 @@ impl ContactWorld{
   }
   let active=next.state.joints.get_mut(&group).unwrap();if !members.starts_with(&active.solver.tail.members){return Err("insertion changed retained contact-world member indices");}
   active.solver.bindings.push(crate::ivp_joint_mixed::Binding{bodies:c.objects.map(|object|members.iter().position(|&id|id==object).unwrap()),joint:c.joint});active.constraint_ids.push(c.id);active.solver.tail.members=members;active.offsets=bound_offsets;
-  for object in c.objects{next.state.response.physical_bodies_mut()?[object].object_flags|=0x1000;next.state.object_joint_listeners.entry(object).or_default().insert(c.id);}
+  for object in c.objects{next.state.response.physical_bodies_mut()?[object].object_flags|=0x1000;next.state.object_joint_listeners.entry(object).or_default().insert(c.id);next.state.object_notifications.push(object);}
   next.state.effects(next.clock.now,next.clock.deadline)?;*self=next;Ok(())
  }
  /// A public constraint can die while the group and its core vector remain.
@@ -418,7 +453,7 @@ impl ContactWorld{
   let endpoints=active.solver.bindings[slot].bodies.map(|i|active.solver.tail.members[i]);
   let mut next=self.clone();for id in endpoints{next.wake(id)?;}
   next.state.metadata.get_mut(&group).ok_or("missing contact-world group metadata")?.remove_constraint(constraint)?;
-  for id in endpoints{let listeners=next.state.object_joint_listeners.get_mut(&id).ok_or("missing contact-world joint listeners")?;if !listeners.remove(&constraint){return Err("missing contact-world constraint listener");}if listeners.is_empty(){next.state.response.physical_bodies_mut()?[id].object_flags&=!0x1000;}}
+  for id in endpoints{let listeners=next.state.object_joint_listeners.get_mut(&id).ok_or("missing contact-world joint listeners")?;if !listeners.remove(&constraint){return Err("missing contact-world constraint listener");}if listeners.is_empty(){next.state.response.physical_bodies_mut()?[id].object_flags&=!0x1000;}next.state.object_notifications.push(id);}
   let active=next.state.joints.get_mut(&group).unwrap();active.constraint_ids.remove(slot);active.solver.bindings.remove(slot);
   *self=next;Ok(())
  }
@@ -436,7 +471,7 @@ impl ContactWorld{
  pub fn destroy_detached_joint(&mut self,id:usize)->Result<(),&'static str>{
   let endpoints=*self.state.detached_constraints.get(&id).ok_or("unknown detached contact-world wrapper")?;if !self.state.retired_constraints.contains(&id){return Err("unreserved detached contact-world wrapper");}
   let mut next=self.clone();for object in endpoints{next.wake(object)?;}
-  for object in endpoints{let listeners=next.state.object_joint_listeners.get_mut(&object).ok_or("missing detached contact-world listeners")?;if !listeners.remove(&id){return Err("missing detached contact-world listener");}if listeners.is_empty(){next.state.response.physical_bodies_mut()?[object].object_flags&=!0x1000;}}
+  for object in endpoints{let listeners=next.state.object_joint_listeners.get_mut(&object).ok_or("missing detached contact-world listeners")?;if !listeners.remove(&id){return Err("missing detached contact-world listener");}if listeners.is_empty(){next.state.response.physical_bodies_mut()?[object].object_flags&=!0x1000;}next.state.object_notifications.push(object);}
   next.state.detached_constraints.remove(&id);next.state.retired_constraints.remove(&id);*self=next;Ok(())
  }
  pub fn queue_recovery(&mut self,id:usize,a:Option<usize>,b:Option<usize>)->Result<bool,&'static str>{Ok(self.state.joints.get_mut(&id).ok_or("unknown contact-world joint group")?.solver.tail.queue(a,b))}
@@ -511,6 +546,17 @@ impl ContactWorld{
  }
  pub fn advance_with_lifecycle_context(&mut self,delta:f32,
   mut prepare:impl FnMut(&[Body],&[usize],crate::ivp_world_cache::Context)->Result<(),&'static str>,
+  started:impl FnMut(&mut CollisionContext<'_>,crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
+  completed_unit:impl FnMut(&mut CollisionContext<'_>,&[usize],crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
+  predicted:impl FnMut(&mut CollisionContext<'_>,&[usize],&[usize],crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
+  event:impl FnMut(&mut CollisionContext<'_>,usize,crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>)->Result<(),&'static str>{
+  self.advance_with_prepared_lifecycle_context(delta,|b,ids,clock|{prepare(b,ids,clock)?;Ok(None)},started,completed_unit,predicted,event)
+ }
+ /// The shared cache may already hold a frame prepared before wake/reset work.
+ /// Use that retained frame for contact geometry instead of independently
+ /// interpolating the now-modified predictor a second time at the same serial.
+ pub fn advance_with_prepared_lifecycle_context(&mut self,delta:f32,
+  mut prepare:impl FnMut(&[Body],&[usize],crate::ivp_world_cache::Context)->Result<Option<Vec<(u64,[Vec3;3],Vec3)>>,&'static str>,
   mut started:impl FnMut(&mut CollisionContext<'_>,crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
   mut completed_unit:impl FnMut(&mut CollisionContext<'_>,&[usize],crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
   mut predicted:impl FnMut(&mut CollisionContext<'_>,&[usize],&[usize],crate::ivp_world_cache::Context,f64,&mut crate::ivp_event_queue::Queue)->Result<(),&'static str>,
@@ -565,7 +611,7 @@ impl State{
   let bodies=self.response.physical_bodies_mut()?;let mut forces=cores.iter().map(|&id|{let b=bodies[id];let p=self.properties[&id];(id,crate::ivp_base_controller::Body{core:core(b),flags:b.flags as u8,movement:(b.flags>>8) as u8,linear_rate:p.linear_rate,angular_rate:p.angular_rate})}).collect();
   crate::ivp_base_controller::Controller{gravity:self.gravity,alternate:self.alternate}.execute(&mut forces,cores,self.dt)?;for (id,f) in forces{write_core(&mut bodies[id],f.core);}Ok(())
  }
- fn step(&mut self,now:f64,deadline:f64,mut prepare:impl FnMut(&[Body],&[usize])->Result<(),&'static str>,mut lifecycle:impl FnMut(&mut CollisionContext<'_>,Option<&[usize]>)->Result<(),&'static str>)->Result<(),&'static str>{
+ fn step(&mut self,now:f64,deadline:f64,mut prepare:impl FnMut(&[Body],&[usize])->Result<Option<Vec<(u64,[Vec3;3],Vec3)>>,&'static str>,mut lifecycle:impl FnMut(&mut CollisionContext<'_>,Option<&[usize]>)->Result<(),&'static str>)->Result<(),&'static str>{
   self.prediction_motion.clear();
   self.response.set_physical_time(now)?;lifecycle(&mut CollisionContext{state:self,now,deadline},None)?;self.response.begin_physical_psi()?;self.effects(now,deadline)?;self.refresh_context(now)?;let mut processed=vec![];
   loop{
@@ -574,7 +620,7 @@ impl State{
     let mut values=cores.iter().map(|&id|bodies[id]).collect::<Vec<_>>();let result=crate::ivp_unit_prepare::prepare(&mut values,flags,now)?;
     for b in values{if let Some(count)=counts.get_mut(&b.id){*count=0;}if result.reset_movement_clock{histories.get_mut(&b.id).ok_or("missing contact-world preparation history")?.reset_clock(now)?;}bodies[b.id]=b;}processed.extend(cores.iter().rev().copied());Ok(())
    })?;let Some(work)=work else{break;};
-   for (key,cores) in work.controllers(){#[cfg(any(test,debug_assertions))] self.calls.push(*key);match *key{ControllerKey::Base=>self.base(cores)?,ControllerKey::Joint(id)=>self.joint(id,cores)?,ControllerKey::Contact{system,phase}=>{if phase==crate::ivp_unit_registry::ContactPhase::Refresh{let ids=self.response.refresh_cache_cores(system)?;prepare(self.response.physical_bodies()?,&ids)?;}self.response.execute_in_candidate(system,phase)?;}}}
+   for (key,cores) in work.controllers(){#[cfg(any(test,debug_assertions))] self.calls.push(*key);match *key{ControllerKey::Base=>self.base(cores)?,ControllerKey::Joint(id)=>self.joint(id,cores)?,ControllerKey::Contact{system,phase}=>{if phase==crate::ivp_unit_registry::ContactPhase::Refresh{let ids=self.response.refresh_cache_cores(system)?;if let Some(frames)=prepare(self.response.physical_bodies()?,&ids)?{self.response.set_selected_physical_context(now,&frames)?;}}self.response.execute_in_candidate(system,phase)?;}}}
    //100ff090 can reset movement clocks during a contact controller.
    // Publish those effects before100eace0 reads the movement history;
    // otherwise its stale clocks can put a still-active unit to sleep.
@@ -586,7 +632,14 @@ impl State{
    self.response.finish_polled_physical_unit(polled)?;self.effects(now,deadline)?;
   }
   self.effects(now,deadline)?;
-  for id in processed.into_iter().rev(){self.prediction_calls.push(id);let b=&mut self.response.physical_bodies_mut()?[id];let p=self.properties[&id];let result=b.prediction.advance(crate::ivp_motion::MotionStep{time:now,dt:self.dt,velocity:Vec3::new(b.linear[0],b.linear[1],b.linear[2]),angular:Vec3::new(b.angular[0],b.angular[1],b.angular[2]),inertia:p.inertia,inverse_inertia:Vec3::new(b.inverse[0],b.inverse[1],b.inverse[2]),limits:p.limits,angular_limit_exact:p.angular_limit_exact,gyro:p.gyro});b.linear[..3].copy_from_slice(&b.prediction.velocity.to_array());b.angular[..3].copy_from_slice(&result.angular.to_array());
+  for id in processed.into_iter().rev(){self.prediction_calls.push(id);let b=&mut self.response.physical_bodies_mut()?[id];let p=self.properties[&id];
+   #[cfg(test)]
+   if now>8.39&&now<8.44{if let Some(path)=std::env::var_os("L4D2R_TRACE_PREDICTION_INPUTS"){
+    use std::io::Write;
+    let row=serde_json::json!({"core":id,"now":now.to_bits(),"dt":self.dt.to_bits(),"body":crate::ivp_joint_apply::tests::snapshot(*b),"inertia":p.inertia.to_array().map(f32::to_bits),"limits":p.limits.to_array().map(f32::to_bits),"angular_limit_exact":p.angular_limit_exact.to_bits(),"gyro":p.gyro});
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap(),"{row}").unwrap();
+   }}
+   let result=b.prediction.advance(crate::ivp_motion::MotionStep{time:now,dt:self.dt,velocity:Vec3::new(b.linear[0],b.linear[1],b.linear[2]),angular:Vec3::new(b.angular[0],b.angular[1],b.angular[2]),inertia:p.inertia,inverse_inertia:Vec3::new(b.inverse[0],b.inverse[1],b.inverse[2]),limits:p.limits,angular_limit_exact:p.angular_limit_exact,gyro:p.gyro});b.linear[..3].copy_from_slice(&b.prediction.velocity.to_array());b.angular[..3].copy_from_slice(&result.angular.to_array());
    self.prediction_motion.insert(id,crate::ivp_motion::PredictionMotion{time:now,dt:self.dt,delta:result.delta,rotation:b.current.rotation,inverse_dt:b.prediction.inverse_dt});
    if !b.prediction.start.is_finite()||!b.prediction.velocity.is_finite()||!result.angular.is_finite()||b.prediction.rotation_end.iter().any(|v|!v.is_finite()){return Err("contact-world prediction overflow");}
   }Ok(())

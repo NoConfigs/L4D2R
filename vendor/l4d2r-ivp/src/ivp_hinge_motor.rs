@@ -66,7 +66,7 @@ mod tests {
     use serde_json::{Value, json};
     #[test]
     fn native_initial_hinge_limit_motor_matches_angular_and_persistent_target_bits() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-motor.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-motor.json")).unwrap();
         let f = |v: &Value| f32::from_bits(v.as_u64().unwrap() as u32);
         let mut total = 0; let mut targets_changed = 0;
         for (index, call) in data["calls"].as_array().unwrap().iter().enumerate() {

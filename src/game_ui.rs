@@ -1450,7 +1450,7 @@ pub fn update(
             };
         }
         let value = match label {
-            Label::Fuel => if let Some(line) = crate::versus::hud_text() { line } else if s.infected || s.dead { String::new() } else {
+            Label::Fuel => if s.infected || s.dead { String::new() } else {
                 logic.as_ref().and_then(|l|l.world.scavenge_progress()).map(|(n,total)| match crate::scavenge_rules::hud_text() {
                     Some(clock) => format!("{clock}   FUEL {n} / {total}"),
                     None => format!("FUEL {n} / {total}"),

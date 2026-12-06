@@ -84,7 +84,7 @@ impl Policy{
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn fixture()->serde_json::Value{serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-broadphase.json")).unwrap()}
+    fn fixture()->serde_json::Value{serde_json::from_str(&crate::native_fixture("native-ivp-broadphase.json")).unwrap()}
     fn pair_policy(v:&serde_json::Value)->Policy{Policy{lookahead:v[0].as_f64().unwrap() as f32,radius_factor:v[1].as_f64().unwrap() as f32,minimum:v[2].as_f64().unwrap() as f32,maximum:v[3].as_f64().unwrap() as f32,minimum_time:v[4].as_f64().unwrap() as f32}}
     #[test]
     fn owned_margin_constructor_and_all_numeric_controls_match_exact_float_bits(){
@@ -110,7 +110,7 @@ mod tests{
     }
     #[test]
     fn actual_broadphase_callbacks_renew_bounds_cells_and_thresholds_exactly(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-broadphase-calls.json")).unwrap();let mut types=[0;3];
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-broadphase-calls.json")).unwrap();let mut types=[0;3];
         for c in d["cases"].as_array().unwrap(){
             let head=&c["before"]["entries"][0];let method=head["methods_rva"][1].as_u64().unwrap();let role=match method{0x112490=>0,0x1280a0=>1,0x10d500=>2,_=>panic!("unknown listener")};types[role]+=1;if role!=0{continue;}
             let b=&head["broadphase"];let f=|k:&str|b[k].as_f64().unwrap() as f32;

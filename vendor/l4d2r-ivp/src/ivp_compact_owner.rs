@@ -1,7 +1,7 @@
-//! Transactional ordinary compact tick composition. The canonical physical
+//! Transactional ordinary/recursive compact tick composition. The canonical physical
 //! world owns bodies and the clock; this owner stages contact/cache/hull state.
-//! Recursive counters, custom controllers and held/wheel lifecycle remain
-//! explicit unsupported branches rather than shallow-cloned mutable aliases.
+//! Recursive counter forests are independently snapshotted for each candidate.
+//! Custom controllers and held/wheel lifecycle remain explicit unsupported branches.
 use super::{Discovery,Lifecycle,Created,FarRegistration,CreationInput,RecursiveInput};
 use crate::{ivp_surface_admission::contacts::{Entry,ownership::Ownership,TimedEvent,Registration},
  ivp_world_cache::{WorldCache,Context as Clock},ivp_joint_apply::Body,
@@ -27,15 +27,7 @@ impl<'a> Owner<'a>{
  }
  /// Take already registered/discovered state without rebuilding contacts or
  /// resampling caches. Physical endpoint IDs and cache-object IDs are explicit.
- pub fn from_parts(discovery:Discovery<'a>,ownership:Ownership,cache:WorldCache,physical:&ContactWorld,gravity:[f32;3],config:Config,face_epsilon:f32)->Result<Self,&'static str>{
-  Self::from_parts_checked(discovery,ownership,cache,physical,gravity,config,face_epsilon,false)
- }
- /// Validation-only transfer while full recursive world replay is unfinished.
- #[cfg(test)]
- pub fn from_recursive_parts_for_test(discovery:Discovery<'a>,ownership:Ownership,cache:WorldCache,physical:&ContactWorld,gravity:[f32;3],config:Config,face_epsilon:f32)->Result<Self,&'static str>{
-  Self::from_parts_checked(discovery,ownership,cache,physical,gravity,config,face_epsilon,true)
- }
- fn from_parts_checked(discovery:Discovery<'a>,ownership:Ownership,mut cache:WorldCache,physical:&ContactWorld,gravity:[f32;3],config:Config,face_epsilon:f32,recursive_validation:bool)->Result<Self,&'static str>{
+ pub fn from_parts(discovery:Discovery<'a>,mut ownership:Ownership,mut cache:WorldCache,physical:&ContactWorld,gravity:[f32;3],config:Config,face_epsilon:f32)->Result<Self,&'static str>{
   if discovery.dt.to_bits()!=physical.clock().timestep().to_bits()||!ownership.controllers.is_empty()||ownership.queue.first().is_some()||!ownership.graph.fast().is_empty(){return Err("unsupported compact owner transfer boundary");}
   if gravity.into_iter().any(|v|!v.is_finite())||!face_epsilon.is_finite()||face_epsilon<0.||config.targets.iter().any(|v|!v.is_finite()||*v<0.)||[config.slow_gate,config.time_scale,config.gap].into_iter().any(|v|!v.is_finite()||v<0.){return Err("invalid compact owner configuration");}
   if cache.metadata().0.iter().any(|s|s.references!=0){return Err("compact owner transfer retains external cache leases");}
@@ -46,10 +38,10 @@ impl<'a> Owner<'a>{
    let (_,cached,_)=cache.object_inputs(id)?;
    if frame.shift.map(|v|v.to_array().map(f32::to_bits))!=cached.shift.map(|v|v.to_array().map(f32::to_bits))||frame.rotation.map(|v|v.map(f32::to_bits))!=cached.rotation.map(|v|v.map(f32::to_bits)){return Err("compact owner object frames differ");}
    cache.bind_contact_object(id as u64,id)?;
+   let listeners=physical.joint_listener_ids(core)?;if ownership.controllers.notifications.set_delegated(id,physical.bodies()[core].object_flags,&listeners)?!=physical.bodies()[core].object_flags{return Err("initial compact listener ownership differs");}
   }
   if core_objects.keys().copied().ne(0..physical.bodies().len())||discovery.locations.keys().any(|&id|id==physical.clock().prediction_owner()){return Err("compact owner bank or queue namespace differs");}
-  if discovery.has_recursive_contacts()&&!recursive_validation{return Err("recursive compact lifecycle dispatch is not connected");}
-  if recursive_validation{discovery.snapshot_with_counters(&mut super::super::CounterSnapshot::default());}else{discovery.try_clone_ordinary()?;}ownership.try_clone_unbound()?;
+  ownership.try_clone_unbound()?;
   let flags=discovery.objects.iter().map(|(&id,o)|(id,physical.bodies()[o.core].object_flags)).collect();
   Ok(Self{discovery,ownership,cache,flags,core_objects,gravity,config,face_epsilon,psi_owner:physical.clock().prediction_owner()})
  }
@@ -58,6 +50,23 @@ impl<'a> Owner<'a>{
   Ok(Self{discovery:self.discovery.snapshot_with_counters(&mut super::super::CounterSnapshot::default()),ownership:self.ownership.try_clone_unbound()?,cache:self.cache.clone(),flags:self.flags.clone(),core_objects:self.core_objects.clone(),gravity:self.gravity,config:self.config,face_epsilon:self.face_epsilon,psi_owner:self.psi_owner})
  }
  pub fn into_parts(self)->(Discovery<'a>,Ownership,WorldCache){(self.discovery,self.ownership,self.cache)}
+ /// Read public hinge anchors through this world's retained object caches.
+ /// Cache preparation is committed only after numeric construction succeeds.
+ pub fn hinge_definition(&mut self,physical:&ContactWorld,id:usize,objects:[usize;2],parameters:crate::ivp_hinge_constructor::Parameters)->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  if objects[0]==objects[1]||self.cache.metadata().0.iter().any(|s|s.references!=0){return Err("invalid compact hinge cache boundary");}
+  let mut cache=self.cache.clone();let clock=Clock{time:physical.clock().now,frame:physical.clock().clock_serial};let mut poses=vec![];
+  for core in objects{let object=*self.core_objects.get(&core).ok_or("unknown compact hinge core")?;let b=physical.bodies().get(core).ok_or("missing compact hinge body")?;cache.update_core(core,b.prediction)?;cache.set_flags(object,b.object_flags)?;let slot=cache.access(object,clock)?;poses.push(cache.get(slot)?.pose);}
+  let result=physical.hinge_definition_cached(id,objects,parameters,physical.object_offsets(),[poses[0],poses[1]])?;self.cache=cache;Ok(result)
+ }
+ /// Only the one-free-axis selection path requests public transform caches.
+ /// Rejected constructors do not commit their candidate cache preparations.
+ pub fn ragdoll_definition(&mut self,physical:&ContactWorld,id:usize,objects:[usize;2],parameters:crate::ivp_ragdoll_constructor::Parameters)->Result<crate::ivp_registered_physical::JointDefinition,&'static str>{
+  if parameters.axes.iter().filter(|a|a.min!=a.max).count()!=1{return physical.ragdoll_definition(id,objects,parameters,physical.object_offsets());}
+  if objects[0]==objects[1]||self.cache.metadata().0.iter().any(|s|s.references!=0){return Err("invalid compact ragdoll cache boundary");}
+  let mut cache=self.cache.clone();let clock=Clock{time:physical.clock().now,frame:physical.clock().clock_serial};let mut poses=vec![];
+  for core in objects{let object=*self.core_objects.get(&core).ok_or("unknown compact ragdoll core")?;let b=physical.bodies().get(core).ok_or("missing compact ragdoll body")?;cache.update_core(core,b.prediction)?;cache.set_flags(object,b.object_flags)?;let slot=cache.access(object,clock)?;poses.push(cache.get(slot)?.pose);}
+  let result=physical.ragdoll_definition_cached(id,objects,parameters,physical.object_offsets(),[poses[0],poses[1]])?;self.cache=cache;Ok(result)
+ }
  #[cfg(test)]
  pub fn snapshot(&self)->serde_json::Value{
   serde_json::json!({"cache_frames":self.core_objects.iter().map(|(&core,&object)|self.cache.object_frame(object).ok().map(|f|serde_json::json!({"core":core,"object":object,"frame":f.frame_stamp,"quaternion":f.quaternion.map(f32::to_bits),"matrix":f.pose.rotation.to_cols_array().map(f32::to_bits)}))).collect::<Vec<_>>(),"bounds":format!("{:?}",self.discovery.world),"ownership":format!("{:?}",self.ownership),"cache":format!("{:?}",self.cache),
@@ -79,7 +88,7 @@ impl<'a> Owner<'a>{
  pub fn advance_observed(&mut self,physical:&mut ContactWorld,delta:f32,mut observe:impl FnMut(Event<'_>)->Result<(),&'static str>)->Result<(),&'static str>{
   if physical.clock().prediction_owner()!=self.psi_owner||physical.bodies().len()!=self.core_objects.len(){return Err("compact tick physical membership changed");}
   let next=RefCell::new(self.staged()?);let observer=RefCell::new(&mut observe);
-  physical.advance_with_lifecycle_context(delta,|bodies,ids,clock|next.borrow_mut().prepare(bodies,ids,clock),|context,clock,deadline,queue|{
+  physical.advance_with_prepared_lifecycle_context(delta,|bodies,ids,clock|next.borrow_mut().prepare(bodies,ids,clock).map(Some),|context,clock,deadline,queue|{
    let queued=context.pending_cores().into_iter().rev().map(|core|next.borrow().core_objects[&core]).collect::<Vec<_>>();
    next.borrow_mut().wake_endpoints(queued,context,clock,deadline,queue,None)?;
    let notices=context.take_object_notifications();next.borrow_mut().notify_objects(context,&notices,clock,deadline,queue)
@@ -146,16 +155,23 @@ impl<'a> Owner<'a>{
    for core in awakened{flags.insert(core_objects[&core],physical.bodies()?[core].object_flags);}
   }Ok(())
  }
- fn prepare(&mut self,bodies:&[Body],ids:&[usize],clock:Clock)->Result<(),&'static str>{
-  for &core in ids{let object=*self.core_objects.get(&core).ok_or("unregistered compact cache core")?;self.cache.update_core(core,bodies[core].prediction)?;self.cache.set_flags(object,bodies[core].object_flags)?;self.cache.access(object,clock)?;}Ok(())
+ fn prepare(&mut self,bodies:&[Body],ids:&[usize],clock:Clock)->Result<Vec<(u64,[bevy::prelude::Vec3;3],bevy::prelude::Vec3)>,&'static str>{
+  let mut frames=BTreeMap::new();
+  // Keep every native-order lookup (including repeated endpoints), but publish
+  // one retained transform per object to the numerical response owner.
+  for &core in ids{let object=*self.core_objects.get(&core).ok_or("unregistered compact cache core")?;self.cache.update_core(core,bodies[core].prediction)?;self.cache.set_flags(object,bodies[core].object_flags)?;let slot=self.cache.access(object,clock)?;let frame=self.cache.get(slot)?;let r=frame.pose.rotation.transpose();frames.insert(object as u64,([r.x_axis,r.y_axis,r.z_axis],frame.pose.position));}Ok(frames.into_iter().map(|(id,(r,p))|(id,r,p)).collect())
  }
  fn notify_objects(&mut self,context:&mut CollisionContext<'_>,notices:&[usize],clock:Clock,deadline:f64,queue:&mut Queue)->Result<(),&'static str>{
   let Self{discovery,ownership,cache,gravity,config,face_epsilon,psi_owner,core_objects,flags} = self;
   let dt=discovery.dt;
   for &core in notices{
    let object=*core_objects.get(&core).ok_or("unregistered compact notification core")?;
+   let listeners=context.joint_listener_ids(core)?;let published=ownership.controllers.notifications.set_delegated(object,context.bodies()?[core].object_flags,&listeners)?;context.bodies_mut()?[core].object_flags=published;
    if flags.get(&object)==Some(&context.bodies()?[core].object_flags){continue;}
    let before=*flags.get(&object).ok_or("missing compact object flags")?;let after=context.bodies()?[core].object_flags;
+   if (before^after)&!0x1000==0{
+    discovery.sync_listener_flags(object,after,cache)?;flags.insert(object,after);continue;
+   }
    if before&!255==after&!255&&(1..=3).contains(&(before&255))&&(1..=3).contains(&(after&255)){
     discovery.sync_active_flags(object,after,cache)?;flags.insert(object,after);continue;
    }

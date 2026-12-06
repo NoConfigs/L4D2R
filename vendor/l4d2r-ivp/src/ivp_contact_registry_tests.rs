@@ -39,7 +39,7 @@ fn replay(case:&Value)->Vec<Value>{
     out
 }
 pub fn verify(){
-    let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-registry.json")).unwrap();
+    let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-registry.json")).unwrap();
     let mut count=0;
     for case in data["cases"].as_array().unwrap(){
         let actual=replay(case);

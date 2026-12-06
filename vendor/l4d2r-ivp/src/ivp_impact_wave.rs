@@ -89,7 +89,7 @@ impl Wave{
  fn features(cores:[usize;2])->[crate::ivp_managed_response::Feature;2]{cores.map(|id|crate::ivp_managed_response::Feature{material_code:0,endpoint:crate::ivp_create::Endpoint{object:id as u64+1,feature:crate::ivp_create::Feature{kind:3,edge:0,opposite:0,triangle:0,ledge:0,vertex:0,vertices:[Vec3::ZERO;3]}},vertices:[Vec3::ZERO;3],canonical:[Vec3::ZERO;3]})}
  #[test]
  fn native_neighbor_waves_select_and_solve_over_the_source_body_bank(){
-  let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-neighbor.json")).unwrap();let mut queries=0;let mut solves=0;
+  let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-neighbor.json")).unwrap();let mut queries=0;let mut solves=0;
   let bank=|b:&[crate::ivp_joint_apply::Body]|serde_json::json!(b.iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>());
   for c in data["cases"].as_array().unwrap(){
    let dt=1./60.;let mut world=crate::ivp_registered_contacts::ContactWorld::empty_native(dt,c["initial_seed"].as_u64().unwrap() as u32,Vec3::new(0.,-0.,0.),Vec3::ZERO).unwrap();

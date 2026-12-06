@@ -141,9 +141,9 @@ impl Factors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-active-factor.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-active-factor.json")).unwrap()}
     fn floats(case:&serde_json::Value,key:&str)->Vec<f32> {case[key].as_array().unwrap().iter().map(|v|v.as_f64().unwrap() as f32).collect()}
-    fn updates()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-factor-updates.json")).unwrap()}
+    fn updates()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-factor-updates.json")).unwrap()}
     fn factors(value:&serde_json::Value)->Factors {Factors {size:value["size"].as_u64().unwrap() as usize,epsilon:value["epsilon"].as_f64().unwrap() as f32,left:floats(value,"left"),upper:floats(value,"upper")}}
     fn assert_factors(actual:&Factors,expected:&serde_json::Value) {
         assert_eq!(actual.size,expected["size"].as_u64().unwrap() as usize);assert_eq!(actual.left,floats(expected,"left"));assert_eq!(actual.upper,floats(expected,"upper"));

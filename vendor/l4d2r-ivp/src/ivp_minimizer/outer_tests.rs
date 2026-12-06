@@ -8,15 +8,15 @@ fn frame(row:&serde_json::Value,i:usize)->PreparedObjectCache{
 fn geometry(q:&Query)->[u32;5]{let g=q.geometry.unwrap();[g.projection.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]}
 #[test]
 fn native_outer_retries_preferred_order_and_four_frame_continuation(){
-    check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-outer.json"),4608,0);
+    check(&crate::native_fixture("native-ivp-minimizer-outer.json"),4608,0);
 }
 #[test]
 fn native_outer_overlap_coincident_and_retirement_requests(){
-    check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-retirement.json"),1152,397);
+    check(&crate::native_fixture("native-ivp-minimizer-retirement.json"),1152,397);
 }
 #[test]
 fn native_outer_lifecycle_flags_gate_callback_without_changing_query_geometry(){
-    let data:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-minimizer-retirement-policy.json")).unwrap();
+    let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-minimizer-retirement-policy.json")).unwrap();
     let mut ordinary=0;let mut callback=0;let mut suppressed=0;
     for (n,c) in data["cases"].as_array().unwrap().iter().enumerate(){
         let hulls:Vec<_>=c["hulls"].as_array().unwrap().iter().map(|h|CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(word(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f32::from_bits(word(&h[20+i*4+j]))))).collect()}).collect();
@@ -37,7 +37,7 @@ fn native_outer_lifecycle_flags_gate_callback_without_changing_query_geometry(){
 }
 fn check(raw:&str,expected_count:usize,expected_retired:usize){
     let data:serde_json::Value=serde_json::from_str(raw).unwrap();
-    let budgets:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-minimizer-budget.json")).unwrap();
+    let budgets:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-minimizer-budget.json")).unwrap();
     assert_eq!(data["cases"].as_array().unwrap().len(),1152);let mut count=0;let mut retired=0;
     for (n,c) in data["cases"].as_array().unwrap().iter().enumerate(){
         let hulls:Vec<_>=c["hulls"].as_array().unwrap().iter().map(|h|CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(word(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f32::from_bits(word(&h[20+i*4+j]))))).collect()}).collect();

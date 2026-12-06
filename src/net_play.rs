@@ -184,6 +184,7 @@ pub(crate) fn host() -> bool {
 #[derive(Clone, Copy, Default)]
 struct Applied {
     serial: u64,
+    common_hit_serial: u64,
     health: f32,
     temporary: f32,
     incap: bool,
@@ -214,6 +215,8 @@ pub(crate) struct NetPlay {
     /// Shots already sounded per remote player.
     heard: HashMap<u32, u64>,
     last_send: f64,
+    last_versus: f64,
+    pub(crate) versus_board: Option<(String, crate::versus::BoardSnapshot)> ,
     /// Received gameplay messages of other kinds (net_infected reads them).
     pub(crate) other: Vec<(u32, Value)>,
     /// Messages queued by fixed-tick systems; `exchange` sends them.
@@ -342,6 +345,7 @@ pub(crate) fn exchange(
         Option<Res<Squad>>,
         Option<Res<crate::campaign_settings::Catalog>>,
         Option<Res<crate::game_ui::HudSource>>,
+        Option<Res<crate::versus::VersusMatch>>,
     ),
 ) {
     let inbox = std::mem::take(&mut session.inbox);
@@ -355,6 +359,8 @@ pub(crate) fn exchange(
         net.tracks.clear();
         net.announced = None;
         net.other.clear();
+        net.versus_board = None;
+        net.last_versus = 0.;
         net.outgoing.clear();
         net.flow.clear();
         net.applied.clear();
@@ -366,7 +372,7 @@ pub(crate) fn exchange(
     for message in std::mem::take(&mut net.outgoing) {
         session.core.game(message);
     }
-    let (mut requests, squad, catalog, source) = world;
+    let (mut requests, squad, catalog, source, versus) = world;
     follow_map(
         &mut net,
         &mut session,
@@ -379,8 +385,29 @@ pub(crate) fn exchange(
         source.as_deref(),
     );
     let now = time.elapsed_secs_f64();
+    let map = settings.as_ref().and_then(|s| s.map.file_stem()).and_then(|s| s.to_str());
+    if net.versus_board.as_ref().is_some_and(|(key, _)| Some(key.as_str()) != map) {
+        net.versus_board = None;
+    }
+    if net.host && now - net.last_versus >= 0.25 && crate::game_modes::current().versus_rules() {
+        if let Some(v) = versus.as_ref().filter(|v| Some(v.map.as_str()) == map) {
+            let board = v.board_snapshot();
+            session.core.game(json!({"k":"vsboard", "map":v.map, "scores":board.scores,
+                "limit":board.limit, "lanes":board.lanes}));
+            net.last_versus = now;
+        }
+    }
     for (from, message) in inbox {
         let kind = message.get("k").and_then(Value::as_str).unwrap_or("");
+        if kind == "vsboard" {
+            if !net.host && from == 0 && crate::game_modes::current().versus_rules()
+                && let Some(key) = message.get("map").and_then(Value::as_str).filter(|k| Some(*k) == map)
+                && let Some(board) = crate::versus::BoardSnapshot::from_wire(&message)
+            {
+                net.versus_board = Some((key.into(), board));
+            }
+            continue;
+        }
         // Someone shot our survivor.
         if kind == "ff" {
             let me = settings.as_deref().map(|s| s.survivor.name());
@@ -547,7 +574,9 @@ fn apply(
                 if m.damage_serial != before.serial {
                     let amount = damage_since(before, m);
                     if amount > 0. {
-                        net.outgoing.push(json!({"k": "dmg", "s": track.survivor, "a": (amount * 100.).round() / 100.}));
+                        net.outgoing.push(json!({"k": "dmg", "s": track.survivor,
+                            "a": (amount * 100.).round() / 100.,
+                            "common": m.common_hit_serial != before.common_hit_serial}));
                     }
                 } else if before.incap && !m.incap && !m.dead && !net.revived.contains_key(&index) {
                     net.outgoing.push(json!({"k": "rev", "s": track.survivor}));
@@ -654,6 +683,7 @@ fn apply(
         if owned {
             net.applied.insert(index, Applied {
                 serial: m.damage_serial,
+                common_hit_serial: m.common_hit_serial,
                 health: m.health,
                 temporary: m.temporary,
                 incap: m.incap,

@@ -103,7 +103,7 @@ mod tests{
     use super::*;
     use crate::{ivp_distance_schedule as schedule,ivp_event_queue::Queue};
     let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");assert!(root.exists(),"installed PHY inputs required for this parity control");let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-    let timing:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-feature-handler.json")).unwrap();let schedules:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-distance-schedule.json")).unwrap();
+    let timing:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-feature-handler.json")).unwrap();let schedules:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-distance-schedule.json")).unwrap();
     let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;let v3=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));let q4=|v:&serde_json::Value|std::array::from_fn(|i|f(&v[i]));
     let prediction=|p:&serde_json::Value|Prediction{start:v3(&p["start"]),velocity:v3(&p["velocity"]),rotation_start:q4(&p["rotation_start"]),rotation_end:q4(&p["rotation_end"]),time:p["time"].as_f64().unwrap(),inverse_dt:f(&p["inverse_dt"])};
     let frame=|p:&serde_json::Value|ObjectFrame{shift:(p["flags"].as_u64().unwrap()&0x800==0).then(||v3(&p["shift"])),rotation:p["extra"].as_bool().unwrap().then(||q4(&p["object_rotation"]))};
@@ -129,7 +129,7 @@ mod tests{
  fn recovered_feature_candidates_feed_the_native_scheduling_gates_without_recorded_times(){check(true);}
  fn check(compose:bool){
     let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");if !root.exists(){return;}let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-feature-handler.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-feature-handler.json")).unwrap();
     let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;let v3=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|k|f(&v[k])));let q4=|v:&serde_json::Value|std::array::from_fn(|k|f(&v[k]));
     let prediction=|p:&serde_json::Value|Prediction{start:v3(&p["start"]),velocity:v3(&p["velocity"]),rotation_start:q4(&p["rotation_start"]),rotation_end:q4(&p["rotation_end"]),time:p["time"].as_f64().unwrap(),inverse_dt:f(&p["inverse_dt"])};
     let frame=|p:&serde_json::Value|ObjectFrame{shift:(p["flags"].as_u64().unwrap()&0x800==0).then(||v3(&p["shift"])),rotation:p["extra"].as_bool().unwrap().then(||q4(&p["object_rotation"]))};
@@ -155,7 +155,7 @@ mod tests{
     if let Some(path)=std::env::var_os("L4D2R_PHY_FEATURE_INPUT_REPORT"){std::fs::write(path,serde_json::to_vec_pretty(&input_audit).unwrap()).unwrap();}
     if compose{
         use crate::ivp_distance_schedule as schedule;
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-distance-schedule.json")).unwrap();let mut calls=0;let mut derived=0;let mut queued=0;
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-distance-schedule.json")).unwrap();let mut calls=0;let mut derived=0;let mut queued=0;
         for c in fixture["cases"].as_array().unwrap(){for packet in c["schedules"].as_array().unwrap(){
             let input=schedule::captured_input(packet);let mut decision=schedule::prepare(&input).unwrap();
             let (kind,candidate)=if let schedule::Action::Feature{closing_bound,..}=decision.action{

@@ -70,7 +70,7 @@ mod tests {
     }
     #[test]
     fn owned_constructor_and_all_distance_allowances_match_exactly() {
-        let data: serde_json::Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hull-policy.json")).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&crate::native_fixture("native-ivp-hull-policy.json")).unwrap();
         let policy = Policy::default();
         assert_eq!([policy.lookahead, policy.radius_factor, policy.minimum, policy.maximum, policy.minimum_time],
             std::array::from_fn(|i| data["hull_policy_defaults"][i].as_f64().unwrap() as f32));
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn actual_distance_callbacks_renew_both_object_thresholds_exactly() {
         let mut types = [0; 3];
-        for capture in [include_str!("../../../tools/fixtures/native-ivp-hull-manager.json"), include_str!("../../../tools/fixtures/native-ivp-hull-manager-wake.json")] {
+        for capture in [&crate::native_fixture("native-ivp-hull-manager.json"), &crate::native_fixture("native-ivp-hull-manager-wake.json")] {
          let data: serde_json::Value = serde_json::from_str(capture).unwrap();
          for c in data["cases"].as_array().unwrap() {
             let head = &c["before"]["entries"][0];

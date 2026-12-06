@@ -45,7 +45,7 @@ fn choose(frames:[[[f32;3];3];2],anchors:[[f32;3];2],b:[Member;2])->usize{
         if best<score{best=score;chosen=axis;}
     }chosen
 }
-fn hinge(p:Parameters,b:[Member;2],axis:usize)->Result<Joint,&'static str>{
+fn hinge(p:Parameters,b:[Member;2],axis:usize,poses:Option<[crate::ivp_motion::Pose;2]>)->Result<Joint,&'static str>{
     let sample=b[0].body.prediction.sample(b[0].body.clock,ObjectFrame{shift:b[0].object_offset.map(Vec3::from_array),rotation:None});let r=sample.rotation;let scale=f32::from_bits(1109228278);
     let body=[[r.x_axis.x,r.z_axis.x,-r.y_axis.x],[r.x_axis.z,r.z_axis.z,-r.y_axis.z],[-r.x_axis.y,-r.z_axis.y,r.y_axis.y]];
     let position=[sample.position.x*scale,sample.position.z*scale,-(sample.position.y*scale)];let reference=p.frames[0];
@@ -56,13 +56,23 @@ fn hinge(p:Parameters,b:[Member;2],axis:usize)->Result<Joint,&'static str>{
     let attached=p.frames[1];let other=std::array::from_fn(|i|(attached[i][1]*local[1]+attached[i][0]*local[0])+attached[i][2]*local[2]);
     let a=p.axes[axis];let limits=if p.clockwise{[a.min,a.max]}else{[-a.max,-a.min]};
     let parameters=crate::ivp_hinge_constructor::Parameters{position:world_position,direction:world_axis,limits,velocity:a.velocity,torque:torque_units(b[0].body.mass,a.torque),strength:1.,force_limit:p.force_limit,torque_limit:p.torque_limit,mass_scale:p.mass_scale};
-    Ok(Joint::Hinge(crate::ivp_hinge_constructor::construct_extended(parameters,b,[perp,other])?))
+    Ok(Joint::Hinge(if let Some(poses)=poses{crate::ivp_hinge_constructor::construct_cached_extended(parameters,b,[perp,other],poses)?}else{crate::ivp_hinge_constructor::construct_extended(parameters,b,[perp,other])?}))
 }
 pub fn construct(p:Parameters,b:[Member;2])->Result<Joint,&'static str>{
+    construct_with_cache(p,b,None)
+}
+/// Public97470/e9790 samples the reference matrix fresh; only the selected
+/// hinge's anchor conversion uses the supplied retained endpoint caches.
+/// Full three-axis ragdolls keep using their local frames/current core state.
+pub fn construct_cached(p:Parameters,b:[Member;2],poses:[crate::ivp_motion::Pose;2])->Result<Joint,&'static str>{
+    if poses.iter().any(|p|!p.position.is_finite()||!p.rotation.is_finite()){return Err("invalid ragdoll object cache pose");}
+    construct_with_cache(p,b,Some(poses))
+}
+fn construct_with_cache(p:Parameters,b:[Member;2],poses:Option<[crate::ivp_motion::Pose;2]>)->Result<Joint,&'static str>{
     if !cfg!(any(target_arch="x86",target_arch="x86_64")){return Err("native ragdoll constructor arithmetic backend unavailable");}
     if p.frames.into_iter().flatten().flatten().chain(p.axes.into_iter().flat_map(|a|[a.min,a.max,a.velocity,a.torque])).chain([p.force_limit,p.torque_limit]).chain(p.mass_scale).any(|v|!v.is_finite()){return Err("non-finite public ragdoll parameters");}
     if [p.force_limit,p.torque_limit].into_iter().any(|v|v!=0.&&v<f32::MAX)||p.mass_scale.into_iter().any(|v|v!=0.&&v!=1.){return Err("breakable ragdoll wrapper is not owned");}
-    let free=p.axes.iter().enumerate().filter(|(_,a)|a.min!=a.max).map(|(i,_)|i).collect::<Vec<_>>();if free.len()==1{return hinge(p,b,free[0]);}
+    let free=p.axes.iter().enumerate().filter(|(_,a)|a.min!=a.max).map(|(i,_)|i).collect::<Vec<_>>();if free.len()==1{return hinge(p,b,free[0],poses);}
     let radians=f32::from_bits(0x3c8efa35);let unit=f32::from_bits(0x3cd013a9);let mapping=[0,2,1];let mut low=[0.;3];let mut high=[0.;3];
     for src in 0..3{let a=p.axes[src];let values=if src==2{[-a.max*radians,-a.min*radians]}else{[a.min*radians,a.max*radians]};let values=if p.clockwise{[-values[1],-values[0]]}else{values};low[mapping[src]]=values[0];high[mapping[src]]=values[1];}
     let spans=std::array::from_fn::<_,3,_>(|i|high[i]-low[i]);let centers=std::array::from_fn::<_,3,_>(|i|(low[i]+high[i])*0.5);

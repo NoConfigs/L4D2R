@@ -153,7 +153,7 @@ mod tests {
     }
     #[test]
     fn native_cached_hinge_sweeps_keep_source_owned_shared_velocities_and_caches() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-cached.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-cached.json")).unwrap();
         let all = data["calls"].as_array().unwrap(); let mut compared = 0; let mut groups = 0;
         for case in data["cases"].as_array().unwrap() {
             let scenario = case["scenario"].as_u64().unwrap(); let order = case["order"].as_array().unwrap();
@@ -190,7 +190,7 @@ mod tests {
     }
     #[test]
     fn native_cached_hinge_packets_match_all_five_rows_and_static_core_updates() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-cached.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-cached.json")).unwrap();
         let mut total = 0; let mut skipped = 0;
         for (index, call) in data["calls"].as_array().unwrap().iter().enumerate() {
             let p = &call["before"];
@@ -224,7 +224,7 @@ mod tests {
     }
     #[test]
     fn native_five_row_inverse_matches_scaled_positive_matrices_and_preserves_padding_bits() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-inverse.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-inverse.json")).unwrap();
         let mut total = 0;
         for (index, case) in data["cases"].as_array().unwrap().iter().enumerate() {
             let mut matrix = std::array::from_fn(|row| std::array::from_fn(|col| f(&case["before"][row * 8 + col])));

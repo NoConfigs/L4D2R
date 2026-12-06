@@ -67,13 +67,13 @@ pub fn closing_speed_exact(a:Motion,b:Motion,normal:Vec3)->Option<f64>{
 #[cfg(test)]
 mod tests {
  use super::*;
- fn fixture()->serde_json::Value{serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-bounds.json")).unwrap()}
+ fn fixture()->serde_json::Value{serde_json::from_str(&crate::native_fixture("native-ivp-bounds.json")).unwrap()}
  fn vector(v:&serde_json::Value)->Vec3{Vec3::from_array(std::array::from_fn(|i|v[i].as_f64().unwrap() as f32))}
  fn pair(v:&serde_json::Value)->Bounds{Bounds{radius:v[0].as_f64().unwrap() as f32,angular_radius:v[1].as_f64().unwrap() as f32}}
  fn compact(v:&serde_json::Value)->Compact{Compact{center:vector(&v["center"]),radius:v["radius"].as_f64().unwrap() as f32,factor:v["factor"].as_u64().unwrap() as u8}}
  #[test]
  fn native_directional_bound_preserves_safety_factor_and_extended_square(){
-  let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-time-refine.json")).unwrap();let mut count=0;
+  let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-time-refine.json")).unwrap();let mut count=0;
   for c in data["cases"].as_array().unwrap(){if c["evaluator_rva"]!=0x113970{continue;}let normal=vector(&c["normal"]);if normal!=Vec3::Y&&normal!=-Vec3::Y{continue;}
    let motion=|i|{let v=&c["objects"][i];Motion{axis:vector(&v["sweep_axis"]),velocity:vector(&v["velocity"]),angular_bound:v["angular_bound"].as_f64().unwrap() as f32}};
    assert_eq!(closing_speed(motion(0),motion(1),normal).unwrap(),c["bound_speed"].as_f64().unwrap() as f32,"{} step{}",c["model"],c["step"]);count+=1;
@@ -97,7 +97,7 @@ mod tests {
  fn installed_compact_bounds_preserve_original_radius_and_packed_byte(){
   let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");if !root.exists(){return;}
   let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-  let initial:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-bound-cores.json")).unwrap();
+  let initial:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-bound-cores.json")).unwrap();
   let controls=fixture();let mut count=0;
   for p in controls["profiles"].as_array().unwrap().iter().chain(initial["profiles"].as_array().unwrap()){let bytes=assets.read(p["model"].as_str().unwrap()).unwrap();let solids=l4d2_formats::phy::parse_phy(&bytes).unwrap();let shape=Compact::from(solids[p["solid"].as_u64().unwrap() as usize].bounds.unwrap());let expected=compact(&p["surface"]);assert_eq!(shape.center,expected.center);assert_eq!(shape.radius,expected.radius);assert_eq!(shape.factor,expected.factor);assert_eq!(shape.at(shape.center).unwrap(),pair(&p["initial"]));count+=1;}assert_eq!(count,62);
  }

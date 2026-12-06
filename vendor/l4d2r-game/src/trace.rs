@@ -1024,6 +1024,10 @@ impl Tracer {
         t
     }
 
+    pub fn surface_flags(&self, texinfo: usize) -> Option<i32> {
+        self.bsp.texinfo.get(texinfo).map(|t| t.flags)
+    }
+
     pub fn set_colliders(&self, c: Vec<Collider>) {
         self.epoch.set(self.epoch.get().wrapping_add(1));
         *self.collider_owners.borrow_mut() = (0..c.len()).collect();

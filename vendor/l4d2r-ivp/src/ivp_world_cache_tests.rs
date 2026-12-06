@@ -9,7 +9,7 @@ fn populated_native_time_resets_preserve_cache_payloads_and_select_unit_members(
  use bevy::prelude::Vec3;
  use crate::ivp_motion::{Prediction,ObjectFrame};
  use crate::ivp_hull_budget::Budget;
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-body-time.json")).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-body-time.json")).unwrap();
  let float=|v:&Value|f32::from_bits(v.as_u64().unwrap() as u32);
  let vector=|v:&Value|Vec3::new(float(&v[0]),float(&v[1]),float(&v[2]));
  let quat=|v:&Value|std::array::from_fn(|i|float(&v[i]));
@@ -73,7 +73,7 @@ fn populated_native_time_resets_preserve_cache_payloads_and_select_unit_members(
 }
 #[test]
 fn current_object_inputs_do_not_replace_a_retained_same_frame_pose(){
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-object-cache.json")).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-object-cache.json")).unwrap();
  let (mut prediction,_,time,stamp)=controls(&data["cases"][0]["before"]);
  let frame=crate::ivp_motion::ObjectFrame{shift:Some(bevy::prelude::Vec3::new(0.2,0.3,0.4)),rotation:None};
  let mut cache=WorldCache::new(8).unwrap();let core=cache.register_core(prediction);let object=cache.register_object(core,0x101,frame).unwrap();
@@ -86,7 +86,7 @@ fn current_object_inputs_do_not_replace_a_retained_same_frame_pose(){
 }
 #[test]
 fn registered_cache_replays_native_reference_lifetimes_without_metadata_reseeding(){
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-lifecycle.json")).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-lifecycle.json")).unwrap();
  let(mut preparations,mut retains,mut releases,mut allocations,mut borrows)=(0,0,0,0,0);let mut retained_reads=0;
  for profile in data["profiles"].as_array().unwrap(){
   let inputs=profile["inputs"].as_array().unwrap();let events=profile["events"].as_array().unwrap();let native=profile["frames"].as_array().unwrap();
@@ -122,7 +122,7 @@ fn registered_cache_replays_native_reference_lifetimes_without_metadata_reseedin
 
 #[test]
 fn registered_objects_share_core_predictions_and_recycle_unretained_slots(){
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-object-cache.json")).unwrap();let mut cache=WorldCache::new(8).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-object-cache.json")).unwrap();let mut cache=WorldCache::new(8).unwrap();
  let mut cores=std::collections::HashMap::new();let mut held=None;let mut count=0;
  for c in data["cases"].as_array().unwrap(){if c["capture"]==2{continue;}
   let p=&c["before"];let(pred,frame,time,stamp)=controls(p);
@@ -142,7 +142,7 @@ fn registered_objects_share_core_predictions_and_recycle_unretained_slots(){
 #[test]
 fn native_cache_detach_preserves_references_stamps_and_foreign_aliases(){
  use crate::ivp_cache_pool::{Slot,Object,detach};
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-detach.json")).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-detach.json")).unwrap();
  for c in data["cases"].as_array().unwrap(){let bound=c["bound"].as_bool().unwrap();let refs=c["references"].as_u64().unwrap() as u32;let frame=c["frame"].as_u64().unwrap() as u32;
   let mut slots=vec![Slot{owner:Some(c["owner_before"].as_u64().unwrap() as usize),references:refs,frame_stamp:frame}];let mut objects=vec![Object{flags:257,cache:bound.then_some(0)},Object{flags:272,cache:Some(0)}];
   detach(&mut slots,&mut objects,0).unwrap();assert_eq!(objects[0].cache.is_some(),c["bound_after"].as_bool().unwrap());assert_eq!(slots[0].owner.map_or(-1,|i|i as i64),c["owner_after"].as_i64().unwrap());assert_eq!(objects[1].cache,Some(0));assert_eq!((slots[0].references,slots[0].frame_stamp),(refs,frame));

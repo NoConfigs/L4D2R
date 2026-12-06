@@ -35,6 +35,9 @@ pub struct Body {
     hulls: Vec<crate::rigid_contact::Hull>,
     failed_recovery: Option<(Vec3, Vec3, (usize, u64))>,
     debris_motion: Option<crate::articulated::Articulation>,
+    /// A regular lightweight prop on real convex contacts, not loose gibs.
+    /// It must have support before going to sleep and can still stack.
+    hull_supported_prop: bool,
     /// Exact entity matrix we last published. Own Euler/Source round trips
     /// must not masquerade as authored motion and invalidate physical state.
     debris_pose: Option<l4d2r_math::Mat4>,
@@ -42,6 +45,23 @@ pub struct Body {
     /// it; 0.1 m ~ 4 units since c4m3 shards jitter ~3 units), asleep because of it). c4m3's pre-broken window shards jittered
     /// on their thin faces forever, ~30 ms of physics a frame.
     progress: (Vec3, f32, bool),
+    /// See `rattle`.
+    rattling: (Vec3, f32),
+}
+/// Debris that keeps rattling about one spot: (the spot, seconds near it).
+/// c4m3's window shards bounced inside their own frames for good (about 0.8 ms
+/// a step each). After a while some of the speed goes each step, so gravity
+/// settles them and the ordinary sleep rules apply.
+fn rattle(watch: &mut (Vec3, f32), at: Vec3, dt: f32) -> f32 {
+    /// Across the larger windows (about 180 units).
+    const REACH: f32 = 4.5;
+    const GRACE: f32 = 3.;
+    if at.distance(watch.0) > REACH {
+        *watch = (at, 0.);
+    } else {
+        watch.1 += dt;
+    }
+    if watch.1 > GRACE { 0.9f32.powf(dt * 60.) } else { 1. }
 }
 impl Body {
     pub(crate) fn launch_debris(&mut self, velocity: Vec3, angular: Vec3, disabled: bool) {
@@ -72,6 +92,24 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rattling_debris_loses_speed_only_after_staying_near_one_spot() {
+        let mut watch = (Vec3::ZERO, 0.);
+        let dt = 1. / 60.;
+        // Bouncing across a window for 3 s changes nothing, then speed bleeds.
+        for i in 0..170 {
+            assert_eq!(rattle(&mut watch, Vec3::X * (i % 4) as f32, dt), 1.);
+        }
+        for _ in 0..20 {
+            rattle(&mut watch, Vec3::X, dt);
+        }
+        assert!((rattle(&mut watch, Vec3::X, dt) - 0.9).abs() < 1e-4);
+        // The same loss per second at 30 and 60 steps a second.
+        assert!((rattle(&mut watch, Vec3::X, 2. * dt) - 0.81).abs() < 1e-4);
+        // Leaving the spot ends it.
+        assert_eq!(rattle(&mut watch, Vec3::X * 9., dt), 1.);
+        assert_eq!(watch, (Vec3::X * 9., 0.));
+    }
     #[test]
     #[ignore="manual matched owned PHY free/drop trajectory comparison"]
     fn replay_owned_phy_motion() {
@@ -665,6 +703,30 @@ mod tests {
     }
 
     #[test]
+    fn streets_tilted_dumpster_drops_from_authored_height() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        if !root.exists() { return; }
+        let path = root.join("left4dead2/maps/c1m2_streets.bsp");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let mut collision = crate::collision::Collision::load(&path).unwrap();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        collision.add_terrain(&crate::bsp::load_file(&path, root).unwrap());
+        let spot = l4d2r_math::Vec3::new(-32., 2912., 472.);
+        let id = logic.world.ents.iter().position(|e| e.me.origin.distance(spot) < 0.5
+            && e.me.mdl.as_deref() == Some("models/props_junk/dumpster_2.mdl")).unwrap();
+        assert_eq!(logic.physics.0[&id].mass, 800.);
+        for _ in 0..120 {
+            if logic.physics.tick(&mut logic.world, &logic.prop_bounds, &collision, 1. / 30.) {
+                collision.sync_entities(&logic);
+            }
+        }
+        let settled = logic.world.ents[id].me.origin;
+        println!("Streets dumpster: {spot:?} -> {settled:?}, native retail z=463.3125");
+        assert!(logic.physics.0[&id].hull_supported_prop);
+        assert!((settled.z - 463.3125).abs() < 4., "dumpster far from retail resting height");
+    }
+
+    #[test]
     fn sleeping_contact_islands_only_run_when_connected_to_an_awake_body() {
         let mut pairs = vec![(2, 3), (1, 2), (0, 1), (4, 5), (3, 6), (6, 7), (7, 8)];
         let mut active = std::collections::HashSet::from([0]);
@@ -708,6 +770,7 @@ mod tests {
                         resting_on: None,
                         support_clock: 0.,
                         progress: (Vec3::ZERO, 0., false),
+                        rattling: (Vec3::ZERO, 0.),
                         surface: default(),
                         on_floor: false,
                         inverse_inertia: crate::rigid_contact::inverse_box_inertia(
@@ -717,7 +780,7 @@ mod tests {
                         ),
                         center: Vec3::ZERO, damping:0.2, angular_damping:0.5, 
                     rotation: Quat::IDENTITY,
-                        failed_recovery: None, debris_motion: None, debris_pose:None,
+                        failed_recovery: None, debris_motion: None, hull_supported_prop: false, debris_pose:None,
                         hulls: Vec::new(),
                     },
                 )
@@ -792,6 +855,69 @@ mod tests {
         );
     }
     #[test]
+    fn stock_chair_shot_and_tilted_tire_settle_on_physical_hulls() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        if !root.exists() { return; }
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let floor = crate::collision::Collision::test_solid_floor();
+        let unit = crate::collision::UNIT;
+        for (model, start, angles, shot) in [
+            ("models/props_urban/plastic_chair001.mdl", 1.5,
+                l4d2r_math::Vec3::new(0., 40., 0.), true),
+            ("models/props_urban/tire001.mdl", 66.,
+                l4d2r_math::Vec3::new(74., 25., 8.), false),
+            ("models/props_junk/dumpster_2.mdl", 96.,
+                l4d2r_math::Vec3::new(-82., 195., -10.), false),
+            ("models/props_fortifications/orange_cone001_reference.mdl", 40.,
+                l4d2r_math::Vec3::new(38., 42., 5.), true),
+            ("models/props_urban/shopping_cart001.mdl", 40.,
+                l4d2r_math::Vec3::new(19., 72., -8.), true),
+        ] {
+            let (mut world, _, _) = pair_world();
+            world.ents.truncate(1);
+            world.ents[0].me.origin = l4d2r_math::Vec3::new(0., 0., start);
+            world.ents[0].me.angles = angles;
+            world.ents[0].me.mdl = Some(model.into());
+            let mut props = Props::load(&world, &mut assets);
+            let vertices = props.0[&0].hulls.iter().flat_map(|h| h.vertices.iter().copied()).collect::<Vec<_>>();
+            assert!(!vertices.is_empty(), "{model} has no native collision");
+            let source = |v: Vec3| l4d2r_math::Vec3::new(v.x, -v.z, v.y) / unit;
+            let (lo, hi) = vertices.iter().fold((l4d2r_math::Vec3::splat(f32::MAX), l4d2r_math::Vec3::splat(f32::MIN)),
+                |(lo, hi), v| (lo.min(source(*v)), hi.max(source(*v))));
+            let bounds = HashMap::from([(0, (lo, hi))]);
+            for _ in 0..60 { props.tick(&mut world, &bounds, &floor, 1. / 60.); }
+            let before = world.ents[0].me.origin;
+            if shot { props.impulse(0, Vec3::Z, props.0[&0].mass * 2., Vec3::Y * 0.34); }
+            for _ in 0..420 { props.tick(&mut world, &bounds, &floor, 1. / 60.); }
+            let stop = world.ents[0].me.origin;
+            let transform = crate::l4d2r_cinematic::transform(world.world_matrix(0));
+            let bottom = vertices.iter().map(|v| (transform.translation + transform.rotation * *v).y / unit)
+                .fold(f32::INFINITY, f32::min);
+            for _ in 0..60 { props.tick(&mut world, &bounds, &floor, 1. / 60.); }
+            let creep = stop.distance(world.ents[0].me.origin);
+            println!("{model} hull={}, bottom={bottom:.2}u, creep={creep:.3}u, {before:?} -> {stop:?}",
+                props.0[&0].hull_supported_prop);
+            assert!(props.0[&0].hull_supported_prop, "{model} did not use native hull contacts");
+            assert!((-1.0..2.5).contains(&bottom), "{model} floats or clips: {bottom} Source units");
+            assert!(creep < 2., "{model} still glides after settling: {creep} Source units");
+            if shot {
+                assert!(stop.distance(before) > 2.);
+                let body = props.0.get_mut(&0).unwrap();
+                // Explicit impact must invalidate both failed recovery and
+                // no-progress sleep before the next simulation step.
+                body.progress.2 = true;
+                body.asleep = true;
+                let mass = body.mass;
+                props.impulse(0, Vec3::new(0., 0.6, 0.8), mass * 2., Vec3::Y * 0.08);
+                assert!(!props.0[&0].progress.2);
+                assert!(!props.0[&0].asleep);
+                for _ in 0..18 { props.tick(&mut world, &bounds, &floor, 1. / 60.); }
+                assert!(world.ents[0].me.origin.distance(stop) > 1., "{model} did not wake a second time");
+            }
+        }
+    }
+
+    #[test]
     fn dropped_prop_settles_and_a_shot_wakes_sleeping_clutter() {
         let mut data = vec![0; 1036];
         data[..4].copy_from_slice(b"VBSP");
@@ -825,6 +951,7 @@ mod tests {
                     resting_on: None,
                     support_clock: 0.,
                     progress: (Vec3::ZERO, 0., false),
+                    rattling: (Vec3::ZERO, 0.),
                     surface: default(),
                     on_floor: false,
                     inverse_inertia: crate::rigid_contact::inverse_box_inertia(
@@ -834,7 +961,7 @@ mod tests {
                     ),
                     center: Vec3::ZERO, damping:0.2, angular_damping:0.5, 
                     rotation: Quat::IDENTITY,
-                    failed_recovery: None, debris_motion: None, debris_pose:None,
+                    failed_recovery: None, debris_motion: None, hull_supported_prop: false, debris_pose:None,
                     hulls: Vec::new(),
                 },
             )]),
@@ -986,6 +1113,15 @@ fn retain_active_pairs(
     }
     pairs.retain(|(a, b)| active.contains(a) || active.contains(b));
 }
+// Retail Streets fixture: one Magnum round put a 3 kg shopping cart
+// near 3 m/s; a shove starts around 4 m/s and a bat swing near 8 m/s.
+// Feed impulses in kg*m/s, then let the actual PHY mass determine delta-v.
+pub(crate) fn survivor_shot_impulse(damage: f32) -> f32 {
+    damage * 0.12
+}
+pub(crate) const SURVIVOR_SHOVE_IMPULSE: f32 = 12.;
+pub(crate) const SURVIVOR_MELEE_IMPULSE: f32 = 24.;
+
 impl Props {
     pub(crate) fn environment_surfaces(&self) -> &[crate::physics_data::Surface] {
         &self.2
@@ -1096,6 +1232,7 @@ impl Props {
                     resting_on: None,
                     support_clock: 0.,
                     progress: (Vec3::ZERO, 0., false),
+                    rattling: (Vec3::ZERO, 0.),
                     surface,
                     on_floor: false,
                     inverse_inertia,
@@ -1105,7 +1242,7 @@ impl Props {
                     
                     hulls,
                     rotation: crate::l4d2r_cinematic::transform(world.world_matrix(id)).rotation,
-                    failed_recovery: None, debris_motion: None, debris_pose:None,
+                    failed_recovery: None, debris_motion: None, hull_supported_prop: false, debris_pose:None,
                 },
             );
         }
@@ -1141,6 +1278,11 @@ impl Props {
             body.support_clock = 0.;
             body.failed_recovery = None;
             body.on_floor = false;
+            if body.hull_supported_prop {
+                body.hull_supported_prop = false;
+                body.debris_motion = None;
+                body.debris_pose = None;
+            }
         }
     }
     pub fn center_world(&self,id:usize,world:&l4d2r_game_core::entities::EntityWorld)->Option<Vec3> {
@@ -1168,6 +1310,9 @@ impl Props {
         }
         body.asleep = false;
         body.supported_sleep = false;
+        body.support_clock = 0.;
+        body.progress.2 = false;
+        body.failed_recovery = None;
         let inertia = crate::rigid_contact::world_inverse(body.rotation, body.inverse_inertia);
         let force=direction*impulse;
         let linear=force*(1./body.mass);let angular=inertia*offset.cross(force);
@@ -1247,6 +1392,28 @@ impl Props {
                 + rotation.y_axis.abs() * half.y
                 + rotation.z_axis.abs() * half.z;
             let center = matrix.transform_point(local_center);
+            // The broadphase box is not a contact surface. A tipped heavy
+            // dumpster, like a chair or tyre, must rest on its actual PHY.
+            if !body.asleep && body.debris_motion.is_none()
+                && !body.hulls.is_empty()
+                && body.hulls.iter().map(|h| h.vertices.len()).sum::<usize>() <= 192
+            {
+                let tilted = (matrix.rotation * Vec3::Y).dot(Vec3::Y) < 0.99;
+                let file = world.ents[id].me.mdl.as_deref().unwrap_or("")
+                    .rsplit('/').next().unwrap_or("");
+                let is_dumpster = file == "dumpster_2.mdl";
+                let is_cone_or_cart = file == "orange_cone001_reference.mdl"
+                    || file == "shopping_cart001.mdl";
+                let moving = body.velocity.length_squared() > 0.01
+                    || body.angular.length_squared() > 0.01;
+                let use_hull = file.contains("chair") || file.contains("tire")
+                    || is_dumpster && tilted || is_cone_or_cart && (tilted || moving)
+                    || tilted && (3.0..=100.0).contains(&body.mass);
+                if use_hull {
+                    body.launch_debris(body.velocity, body.angular, false);
+                    body.hull_supported_prop = true;
+                }
+            }
             if let Some(rigid) = body.debris_motion.as_mut() {
                 if rigid.bodies[0].vertices.is_empty() { continue; }
                 if body.debris_pose != Some(source_matrix) {
@@ -1255,6 +1422,7 @@ impl Props {
                     b.pose_cache=None;
                     body.asleep=false;body.supported_sleep=false;body.support_clock=0.;
                     body.progress=(b.position,0.,false);
+                    body.rattling=(b.position,0.);
                 }
                 if body.asleep {
                     // Stalled debris stays asleep until something moves it
@@ -1263,6 +1431,8 @@ impl Props {
                     body.support_clock += dt;
                     if body.support_clock < 0.1 { continue; }
                     body.support_clock = 0.;
+                    if body.resting_on.is_some_and(|s| resting.contains(&s)) { continue; }
+                    body.resting_on = None;
                     if rigid.supported(&debris_collision) { continue; }
                     body.asleep = false;
                 }
@@ -1271,7 +1441,7 @@ impl Props {
                 let started = std::time::Instant::now();
                 let (supported, speed) = rigid.step(dt, &debris_collision);
                 // L4D2R_SLOW_PROPS: debug, debris props whose step takes > 5 ms.
-                if std::env::var_os("L4D2R_SLOW_PROPS").is_some() && started.elapsed().as_secs_f32() > 0.0005 {
+                if started.elapsed().as_secs_f32() > 0.0005 && std::env::var_os("L4D2R_SLOW_PROPS").is_some() {
                     let e = &world.ents[id];
                     println!("L4D2R slow prop {id} {} {:?} at {:?}: {:.1} ms, {} vertices", e.me.classname, e.me.mdl, e.me.origin, started.elapsed().as_secs_f32() * 1000., rigid.bodies[0].vertices.len());
                 }
@@ -1283,9 +1453,18 @@ impl Props {
                     body.asleep = true; body.supported_sleep = true;
                     body.velocity = Vec3::ZERO; body.angular = Vec3::ZERO;
                 }
+                let keep = if supported || !body.hull_supported_prop {
+                    rattle(&mut body.rattling, b.position, dt)
+                } else {
+                    1.
+                };
+                if keep < 1. {
+                    body.velocity *= keep;
+                    body.angular *= keep;
+                }
                 // No progress for a second: sleep even without a clean
                 // support certificate.
-                if b.position.distance(body.progress.0) > 0.1 {
+                if body.hull_supported_prop || b.position.distance(body.progress.0) > 0.1 {
                     body.progress = (b.position, 0., false);
                 } else {
                     body.progress.1 += dt;
@@ -1487,7 +1666,11 @@ impl Props {
             let (ca, ha) = geometry[&a];
             for &b in &items[i + 1..] {
                 // Native loose debris does not collide with other debris.
-                if self.0[&a].debris_motion.is_some() && self.0[&b].debris_motion.is_some() { continue; }
+                let loose = |id: usize| {
+                    let body = &self.0[&id];
+                    body.debris_motion.is_some() && !body.hull_supported_prop
+                };
+                if loose(a) && loose(b) { continue; }
                 let (cb, hb) = geometry[&b];
                 if cb.x - hb.x > ca.x + ha.x + 0.003 {
                     break;
@@ -1708,7 +1891,9 @@ impl Props {
                     }
                     if n.y < -0.6 {
                         ba.supported_sleep = true;
-                        if ba.velocity.length_squared() < 0.001 {
+                        if ba.velocity.length_squared() < 0.001
+                            && (!ba.hull_supported_prop || ba.angular.length_squared() < 0.001)
+                        {
                             ba.asleep = true;
                             ba.velocity = Vec3::ZERO;
                             ba.resting_on = Some(b);
@@ -1716,7 +1901,9 @@ impl Props {
                     }
                     if n.y > 0.6 {
                         bb.supported_sleep = true;
-                        if bb.velocity.length_squared() < 0.001 {
+                        if bb.velocity.length_squared() < 0.001
+                            && (!bb.hull_supported_prop || bb.angular.length_squared() < 0.001)
+                        {
                             bb.asleep = true;
                             bb.velocity = Vec3::ZERO;
                             bb.resting_on = Some(a);

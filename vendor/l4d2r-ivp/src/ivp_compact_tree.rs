@@ -66,7 +66,7 @@ mod tests{
     use super::*;
     #[test]
     fn native_compact_tree_bounds_order_and_x87_modes_match_owned_packets(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-compact-tree.json")).unwrap();let mut count=0;
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-compact-tree.json")).unwrap();let mut count=0;
         for c in d["compact_tree_controls"].as_array().unwrap(){
             let mut tree=CompactTree::default();tree.root=c["root"].as_u64().unwrap() as usize;
             for n in c["nodes"].as_array().unwrap(){
@@ -86,7 +86,7 @@ mod tests{
         let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
         if !root.exists(){return;}
         let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-compact-tree-authored.json")).unwrap();
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-compact-tree-authored.json")).unwrap();
         let mut count=0;let mut coarse_count=0;
         for c in d["cases"].as_array().unwrap(){
             let solids=if c["role"]=="body"{

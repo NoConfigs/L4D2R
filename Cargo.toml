@@ -21,11 +21,15 @@ l4d2r-game-core = { path = "vendor/l4d2r-game" }
 l4d2r-xbox-link = { path = "vendor/l4d2r-xbox-link" }
 cpal = "=0.17.3"
 l4d2r-math = { package = "glam", version = "0.30" }
+
 # Windows' default process heap fragments badly once a large map is freed
 # (every later allocation slows down); mimalloc does not.
 mimalloc = { version = "=0.1.52", default-features = false }
 # Opt-in per-system timing (profile-trace); normal builds do not enable it.
 bevy_ecs_trace = { package = "bevy_ecs", version = "=0.19.1", optional = true, features = ["trace", "debug"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 
 # Steam name, lobbies and relayed connections on desktop (Steamworks SDK;
 # needs steam_api64.dll next to the exe and Steam running). Not on phones.
@@ -35,6 +39,10 @@ steamworks = { version = "=0.13.1", features = ["raw-bindings"] }
 [features]
 mobile-materials = []
 profile-trace = ["dep:bevy_ecs_trace"]
+
+# Expose IVP inspection hooks only while compiling game tests.
+[dev-dependencies]
+l4d2r-ivp = { path = "vendor/l4d2r-ivp", features = ["test-diagnostics"] }
 
 [build-dependencies]
 cc = "=1.6.0"
@@ -51,6 +59,11 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# IVP's large native-fixture test binary exhausted C: while producing full
+# symbols. Keep optimized incremental tests and assertions; omit only symbols.
+[profile.test.package.l4d2r-ivp]
+debug = 0
 
 # AccessKit's Windows adapter panics when SetPropW fails at start-up (seen as
 # "Not enough memory resources" on a first launch); the patched copy retries

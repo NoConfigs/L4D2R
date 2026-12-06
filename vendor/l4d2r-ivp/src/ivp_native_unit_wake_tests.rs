@@ -3,7 +3,7 @@ use crate::ivp_surface_admission::contacts::ownership::{Ownership,controllers::C
 use crate::ivp_joint_apply::tests::snapshot;
 #[test]
 fn native_whole_unit_wakes_preserve_per_member_callback_timing_and_mixed_entries(){
- let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-unit-wake-notify.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);let mut warm=0;
+ let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-unit-wake-notify.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);let mut warm=0;
  for c in d["cases"].as_array().unwrap(){
   let mut world=ContactWorld::empty_native(f(&c["dt"]),123,Vec3::ZERO,Vec3::ZERO).unwrap();
   for (id,p) in c["descriptions"].as_array().unwrap().iter().enumerate(){world.create_sphere(id as u64+1,crate::ivp_sphere_constructor::Parameters{radius:f(&c["radius"]),position:std::array::from_fn(|i|f(&p["position"][i])),angles:std::array::from_fn(|i|f(&c["angles"][i])),mass:f(&p["mass"]),inertia_scale:1.,damping:0.,angular_damping:0.,rotational_limit:0.1,fixed:false,collisions:false},0.8).unwrap();}

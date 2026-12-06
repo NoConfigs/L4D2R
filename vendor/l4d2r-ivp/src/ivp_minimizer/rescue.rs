@@ -77,7 +77,7 @@ mod tests{
  #[test]
  fn dynamic_recovery_generation_and_application_match_complete_native_body_banks(){
     use crate::ivp_joint_apply::tests::{body,snapshot,command};
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-retirement-rescue-apply.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);let mut commands=0;let mut changed=0;
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-retirement-rescue-apply.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);let mut commands=0;let mut changed=0;
     for c in d["cases"].as_array().unwrap(){let mut bodies=std::array::from_fn(|i|body(&c["before"][i]));let response=apply_dynamic(&mut bodies,f(&c["dt"]),std::array::from_fn(|i|f(&c["gravity"][i]))).unwrap();
         assert_eq!(response.strength.to_bits(),c["scale"].as_u64().unwrap() as u32,"case{} strength",c["id"]);
         commands+=response.commands.len();assert_eq!(serde_json::json!(response.commands.into_iter().map(command).collect::<Vec<_>>()),c["commands"],"case{} commands",c["id"]);
@@ -88,7 +88,7 @@ mod tests{
  fn fixed_recovery_drives_native_ordinary_velocity_banks_and_clock_stamps(){
     use crate::{ivp_joint_apply,ivp_motion::{Pose,Prediction}};
     use l4d2_formats::phy::{CompactTopology,CompactEdge};
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-retirement-fixed-rescue-apply.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-retirement-fixed-rescue-apply.json")).unwrap();
     let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let v=|a:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f(&a[i])));let bank=|a:&serde_json::Value|std::array::from_fn(|i|if i<3{f(&a[i])}else{0.});let mut pushes=0;
     for c in d["cases"].as_array().unwrap(){let h=&c["hull"];let hull=CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(w(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f(&h[20+i*4+j])))).collect()};
         let pose=Pose{position:v(&c["origin"]),rotation:Mat3::from_cols_array(&std::array::from_fn(|i|f(&c["pose"][(i%3)*4+i/3])))};
@@ -105,7 +105,7 @@ mod tests{
  #[test]
  fn actual_fixed_ledge_handler_matches_planes_escape_direction_and_direct_push(){
     use l4d2_formats::phy::{CompactTopology,CompactEdge};
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-retirement-fixed-rescue.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-retirement-fixed-rescue.json")).unwrap();
     let word=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(word(v));let vector=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));let mut counts=[0;3];
     assert_eq!(d["constants"],serde_json::json!([1036831949u32,3769465068u32]));
     for c in d["cases"].as_array().unwrap(){let h=&c["hull"];let topology=CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(word(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f(&h[20+i*4+j])))).collect()};
@@ -119,7 +119,7 @@ mod tests{
  }
  #[test]
  fn actual_default_handler_recovery_matches_all_native_command_packets(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-retirement-rescue.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-retirement-rescue.json")).unwrap();
     let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);let mut commands=0;
     assert_eq!(d["constants"][0],4f32.to_bits());assert_eq!(d["constants"][1],0.01f64.to_bits());assert_eq!(d["constants"][2],786163455u32);
     for c in d["cases"].as_array().unwrap(){let b=std::array::from_fn(|i|{let p=&c["before"][i];Body{id:i,flags:p["flags"].as_u64().unwrap() as u16,mass:f(&p["mass"]),position:std::array::from_fn(|j|f(&p["position"][j]))}});

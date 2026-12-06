@@ -1604,6 +1604,15 @@ impl EntityWorld {
     }
 
     pub fn damage_entity(&mut self, ent: usize, dmg: f32, kind: DamageKind) -> bool {
+        self.damage_entity_for_team(ent, dmg, kind, false)
+    }
+    pub fn damage_entity_for_team(&mut self, ent: usize, dmg: f32, kind: DamageKind, versus_special: bool) -> bool {
+        // Brush barricades with an authored infected-only break type are not
+        // damaged by survivor weapons, ordinary commons, or campaign hits.
+        if self.ents.get(ent).is_some_and(|e| e.me.classname == "func_breakable"
+            && e.me.kv_i32("BreakableType") == Some(1)) && !versus_special {
+            return false;
+        }
         if std::env::var_os("L4D2R_BREAK_LOG").is_some() {
             let me = &self.ents[ent].me;
             println!("L4D2RDAMAGE t={:.2} ent={ent} {} {:?} dmg={dmg} kind={kind:?}", self.time, me.classname, me.mdl);
@@ -1785,6 +1794,14 @@ impl EntityWorld {
                 self.fog.changed(ent,&self.ents[ent]);
                 return;
             }
+        }
+        if inp == "skin" {
+            if let Ok(skin @ 0..=255) = param.trim().parse::<i32>() {
+                let e = &mut self.ents[ent].me.ent.0;
+                e.retain(|(key, _)| !key.eq_ignore_ascii_case("skin"));
+                e.push(("skin".into(), skin.to_string()));
+            }
+            return;
         }
         if matches!(
             inp.as_str(),

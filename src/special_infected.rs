@@ -25,6 +25,7 @@ pub const HUNTER_WEAPON: &str = "weapon_melee_infected_hunter";
 pub const HUNTER_MODEL: &str = "models/infected/hunter.mdl";
 pub const HUNTER_VIEW: &str = "models/v_models/weapons/v_claw_hunter.mdl";
 pub const MARKER_LAYER: usize = 29;
+pub const VERSUS_BARRICADE_LAYER: usize = 30;
 /// Playable special-infected roles. The Witch is not playable; see `witch`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SpecialClass {
@@ -499,6 +500,7 @@ pub struct Hunter {
     /// `None` means the attacker's feet (correct for Hunter/Charger/Jockey).
     pub rescue_point: Option<Vec3>,
     airborne: bool,
+    launch_yaw: Option<f32>,
     rebound_normal: Vec3,
     rebound_time: f32,
     jump_stamina: f32,
@@ -652,6 +654,41 @@ pub(crate) fn can_spawn(c: &Collision, position: Vec3, squad: &Squad) -> bool {
                 .fraction
                     < 1.
         })
+}
+fn contact_pin_yaw(delta: Vec3, launch_yaw: f32) -> f32 {
+    let travel = delta.xz();
+    let approach = if travel.length_squared() > 1e-6 {
+        (-travel.x).atan2(-travel.y)
+    } else { launch_yaw };
+    // The pair's authored model axes are opposite; align both with the
+    // incoming lunge, not the camera after a mid-flight turn.
+    approach + std::f32::consts::PI
+}
+#[test]
+fn player_pounce_facing_follows_contact_motion_not_camera() {
+    for direction in [Vec3::NEG_Z, Vec3::X, Vec3::Z] {
+        let yaw = contact_pin_yaw(direction, 2.1);
+        assert!((pin_rotation(yaw, true) * Vec3::X).dot(direction) > 0.999);
+        assert!((pin_rotation(yaw, false) * Vec3::NEG_X).dot(direction) > 0.999);
+    }
+}
+fn hunter_open_contact(c: &Collision, contact: Vec3, victim: Vec3, height: f32) -> bool {
+    // Check the actual contact slice, not a line from the camera's post-step
+    // eye. A doorway edge may block an eye ray even when the lunging hull
+    // reaches the exposed part of the survivor.
+    [0.28, 0.50, 0.74].into_iter().any(|part| {
+        let lift = Vec3::Y * height * part;
+        let hit = c.trace(contact + lift, victim + lift, Vec3::ZERO);
+        !hit.start_solid && hit.fraction >= 0.999
+    })
+}
+#[test]
+fn pounce_contact_respects_a_closed_door_but_not_an_overhead_frame() {
+    let mut c = Collision::test_solid_floor();
+    c.test_add_box(Vec3::new(-0.1, 1.6, -1.), Vec3::new(0.1, 2.4, 1.));
+    assert!(hunter_open_contact(&c, Vec3::NEG_X, Vec3::X, HEIGHT));
+    c.test_add_box(Vec3::new(-0.1, 0., -1.), Vec3::new(0.1, 1.6, 1.));
+    assert!(!hunter_open_contact(&c, Vec3::NEG_X, Vec3::X, HEIGHT));
 }
 fn segment_distance(point: Vec3, from: Vec3, to: Vec3) -> f32 {
     let delta = to - from;
@@ -864,6 +901,7 @@ pub fn tick(
             body.velocity = stamina_launch(direction, &mut hunter.jump_stamina);
             body.grounded = false;
             hunter.airborne = true;
+            hunter.launch_yaw = Some(body.yaw);
             hunter.cooldown = 0.1;
             hunter.rebound_time = 0.;
             hunter.previous = body.feet;
@@ -891,17 +929,18 @@ pub fn tick(
                     )
                     .map(|fraction| (i, fraction))
                 })
-                .filter(|(i, _)| {
-                    collision
-                        .trace(eye, squad.0[*i].position + Vec3::Y, Vec3::ZERO)
-                        .fraction
-                        >= 0.99
+                .filter(|(i, fraction)| {
+                    let victim = &squad.0[*i];
+                    let height = if victim.state.incap { crate::collision::DUCK_HEIGHT } else { HEIGHT };
+                    hunter_open_contact(&collision, hunter.previous.lerp(body.feet, *fraction),
+                        victim.position, height)
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i);
             if let Some(i) = victim {
                 hunter.pin = Some(i);
-                hunter.pin_yaw = body.yaw;
+                hunter.pin_yaw = contact_pin_yaw(body.feet - hunter.previous,
+                    hunter.launch_yaw.unwrap_or(body.yaw));
                 hunter.airborne = false;
                 hunter.damage_clock = 1.;
                 pin_member(&mut squad, i, SpecialClass::Hunter);
@@ -951,7 +990,7 @@ pub fn tick(
                 sounds.play("Claw.HitFlesh", None);
             } else if logic
                 .as_mut()
-                .is_some_and(|l| l.pound_obstacle(body.feet, direction, &collision))
+                .is_some_and(|l| l.pound_obstacle(body.feet, direction, &collision, true))
             {
                 sounds.play("Claw.Hit", None);
             } else {

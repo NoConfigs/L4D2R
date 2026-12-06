@@ -32,10 +32,20 @@ pub struct Checkpoint {
 pub const DOOR_CHECK_INTERVAL: f32 = 2.;
 /// Distance (m) from the door at which the bot uses it.
 pub const DOOR_USE_RANGE: f32 = 1.6;
-pub fn carry_state(mut state: Match) -> Match {
+pub fn carry_state(state: Match) -> Match {
+    carry_state_with_respawn(state, crate::source_commands::survivor_respawn_health)
+}
+
+fn carry_state_with_respawn(mut state: Match, respawn_health: impl FnOnce() -> f32) -> Match {
+    // These attachments belong to entities or positions on the old map.
     state.ladder_pose = None;
+    state.pinned = false;
+    state.pinned_by = None;
+    state.ledge = None;
+    state.ledge_climb = None;
     if state.dead {
         state.resuscitate();
+        state.health = respawn_health();
     }
     state.paused = true;
     state.action = 0.;
@@ -47,6 +57,7 @@ pub fn carry_state(mut state: Match) -> Match {
     state.burst_left = 0;
     state.shove = 0.;
     state.damage_flash = 0.;
+    state.common_hit_speed = 1.;
     state.throw_stage = 0;
     state.throw_class = None;
     state.throw_clock = 0.;
@@ -87,6 +98,15 @@ pub fn finale_won(
         *clock = 0.;
     }
 }
+const GATHER_HINT: &str = "Gather every living survivor in the safe room";
+const DOOR_HINT: &str = "Close the checkpoint door to continue";
+
+fn clear_checkpoint_hint(state: &mut Match) {
+    if matches!(state.hint.as_str(), GATHER_HINT | DOOR_HINT) {
+        state.hint.clear();
+    }
+}
+
 pub fn update(
     time: Res<Time<Fixed>>,
     session: Res<SessionSettings>,
@@ -101,6 +121,13 @@ pub fn update(
     mut requests: ResMut<crate::map_transition::Requests>,
 ) {
     let _timing = crate::performance::scope("campaign_flow::update");
+    // The local infected never counts as a survivor touching the exit.
+    // Versus separately checks the actual survivor team when we play infected.
+    if state.infected {
+        clear_checkpoint_hint(&mut state);
+        *checkpoint = Checkpoint::default();
+        return;
+    }
     // In multiplayer the host leads chapter changes; guests follow it
     // (net_play.rs).
     if state.paused || state.dead || state.incap || logic.active || requests.0.is_some() || crate::net_play::guest() {
@@ -165,6 +192,7 @@ pub fn update(
         Some((id, model, path))
     });
     let Some((id, model, path)) = exit else {
+        clear_checkpoint_hint(&mut state);
         *checkpoint = Checkpoint::default();
         return;
     };
@@ -201,13 +229,14 @@ pub fn update(
         checkpoint.clock = 0.;
         checkpoint.exit = Some(id);
         state.hint = if !gathered {
-            "Gather every living survivor in the safe room"
+            GATHER_HINT
         } else {
-            "Close the checkpoint door to continue"
+            DOOR_HINT
         }
         .into();
         return;
     }
+    clear_checkpoint_hint(&mut state);
     if checkpoint.exit != Some(id) {
         checkpoint.clock = 0.;
         checkpoint.exit = Some(id);
@@ -295,7 +324,7 @@ mod tests {
         s.action = 3.;
         s.burst_left = 2;
         s.ladder_pose = Some(crate::ai_ladder::Pose { facing: Vec3::X, descending: false });
-        let next = carry_state(s);
+        let next = carry_state_with_respawn(s, || panic!("a living survivor must not respawn"));
         assert_eq!(next.health, 37.);
         assert!(next.medkit && next.adrenaline);
         assert_eq!(next.throwable.as_deref(), Some("weapon_pipe_bomb"));
@@ -303,6 +332,29 @@ mod tests {
         assert_eq!(next.action, 0.);
         assert_eq!(next.burst_left, 0);
         assert!(next.ladder_pose.is_none());
+    }
+    #[test]
+    fn chapter_carry_respawns_dead_survivor_without_old_map_attachments() {
+        let mut s = Match::new(&crate::game_state::tests_weapon());
+        s.dead = true;
+        s.health = 0.;
+        s.pinned = true;
+        s.pinned_by = Some(crate::special_infected::SpecialClass::Smoker);
+        s.ledge = Some(crate::ledge_hang::Hang {
+            hang: Vec3::ZERO,
+            stand: Vec3::Y,
+            health: 27.,
+            temporary: 0.,
+            stage: 0,
+            grabbed: 4.,
+        });
+        s.ledge_climb = Some(Vec3::Y);
+
+        let next = carry_state_with_respawn(s, || 72.);
+        assert!(!next.dead && !next.incap);
+        assert_eq!(next.health, 72.);
+        assert!(!next.pinned && next.pinned_by.is_none());
+        assert!(next.ledge.is_none() && next.ledge_climb.is_none());
     }
     #[test]
     fn checkpoint_waits_for_the_party_and_closed_door_then_queues_native_destination() {
@@ -367,6 +419,13 @@ mod tests {
             .init_resource::<Checkpoint>()
             .init_resource::<crate::map_transition::Requests>();
         app.world_mut().spawn(Body::at(feet));
+        app.world_mut().resource_mut::<Match>().infected = true;
+        app.world_mut().resource_mut::<Match>().hint = GATHER_HINT.into();
+        app.world_mut().run_system_once(update).unwrap();
+        assert!(app.world().resource::<Match>().hint.is_empty());
+        assert!(app.world().resource::<Checkpoint>().goal.is_none());
+        assert!(app.world().resource::<crate::map_transition::Requests>().0.is_none());
+        app.world_mut().resource_mut::<Match>().infected = false;
         for stage in 0..3 {
             if stage >= 1 {
                 app.world_mut().resource_mut::<Squad>().0[0].position = feet;

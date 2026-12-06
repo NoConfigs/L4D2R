@@ -7,6 +7,9 @@ license = "Apache-2.0"
 # Physics tests: `cargo test -p l4d2r-ivp` (incremental dev profile, one build
 # job; builds only this crate). See PHYSICS_PERFORMANCE.md before changes.
 
+[features]
+test-diagnostics = []
+
 [dependencies]
 # Only Bevy's math types are used; the name keeps `use bevy::prelude::*`.
 bevy = { package = "bevy_math", version = "=0.19.1" }

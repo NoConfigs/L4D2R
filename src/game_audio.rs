@@ -10,7 +10,13 @@ use bevy::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Resource, Default)]
-pub struct Queue(pub VecDeque<Request>, pub Vec<usize>);
+pub struct Queue(pub VecDeque<Request>, pub Vec<usize>, pub(crate) Vec<ActorSound>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct ActorSound {
+    pub source: Entity,
+    pub position: Vec3,
+}
 pub struct Request {
     pub name: String,
     pub position: Option<Vec3>,
@@ -107,6 +113,14 @@ pub fn attenuate(
     }
 }
 impl Queue {
+    pub(crate) fn play_infected(&mut self, source: Entity, name: impl Into<String>, position: Vec3) {
+        // Keep AI notification separate from the local mix/playback budget.
+        if self.2.len() < 256 {
+            self.2.push(ActorSound { source, position });
+        }
+        self.play(name, Some(position));
+    }
+
     pub fn play(&mut self, name: impl Into<String>, position: Option<Vec3>) {
         if self.0.len() < 64 {
             self.0.push_back(Request {
@@ -750,6 +764,9 @@ pub fn verify(root: &std::path::Path) -> std::io::Result<()> {
         "pistol.clipout",
         "pistol.clipin",
         "painpills.use",
+        "event.down",
+        "event.scenariolose",
+        "c1.intro.chopperleave",
     ] {
         let definition = registry
             .definitions

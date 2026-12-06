@@ -104,7 +104,7 @@ mod tests {
  use super::*;
  #[test]
  fn native_registered_alias_notification_flags_and_self_unregistration_match(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-object-alias-notify.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,2),(3,3)]).unwrap();for object in 1..4{c.set_sleeping(object,true).unwrap();}
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-object-alias-notify.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,2),(3,3)]).unwrap();for object in 1..4{c.set_sleeping(object,true).unwrap();}
   for channel in 0..4{for listener in 0..3{c.listen(channel,listener).unwrap();}}
   let mut bank=Bank::default();bank.insert(c).unwrap();for object in 0..4{bank.notifications.bind(object,2056).unwrap();}
   let objects=|id:usize|if id%2==0{[0,1+id%3]}else{[1+id%3,0]};let mut callbacks=0;
@@ -121,7 +121,7 @@ mod tests {
  }
  #[test]
  fn native_sleeping_alias_suppression_and_delayed_core_exit_phases_match(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-alias-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,2),(3,3)]).unwrap();for object in 1..4{c.set_sleeping(object,true).unwrap();}
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-alias-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,2),(3,3)]).unwrap();for object in 1..4{c.set_sleeping(object,true).unwrap();}
   for channel in 0..4{for listener in 0..3{c.listen(channel,listener).unwrap();}}
   let objects=|id:usize|if id%2==0{[0,1+id%3]}else{[1+id%3,0]};let mut callbacks=0;
   let check=|c:&Controller,r:&serde_json::Value,events:Vec<[usize;8]>|{
@@ -137,7 +137,7 @@ mod tests {
  }
  #[test]
  fn native_shared_core_reference_counts_and_callback_phases_match(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-core-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,1),(3,3)]).unwrap();
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-core-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();c.track_cores([(1,1),(2,1),(3,3)]).unwrap();
   for channel in 0..4{for listener in 0..3{c.listen(channel,listener).unwrap();}}
   let objects=|id:usize|if id%2==0{[0,1+id%3]}else{[1+id%3,0]};let mut events_count=0;
   for (step,r) in d["steps"].as_array().unwrap().iter().enumerate(){let id=r["pair"].as_u64().unwrap() as usize;let add=r["add"].as_bool().unwrap();let mut events=vec![];
@@ -151,7 +151,7 @@ mod tests {
  }
  #[test]
  fn native_contact_membership_peer_reference_counts_and_callback_phases_match(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-controller.json")).unwrap();let mut c=Controller::new(0,0.1,true).unwrap();
   for channel in 0..3{for listener in 0..3{c.listen(channel,listener).unwrap();}}
   let objects=|id:usize|if id%2==0{[0,1+id%3]}else{[1+id%3,0]};let mut events_count=0;
   for (step,r) in d["steps"].as_array().unwrap().iter().enumerate(){let id=r["pair"].as_u64().unwrap() as usize;let add=r["add"].as_bool().unwrap();let mut events=vec![];

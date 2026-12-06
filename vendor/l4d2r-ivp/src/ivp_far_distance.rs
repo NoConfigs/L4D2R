@@ -1,6 +1,8 @@
 //! Normal far-mindist1010c8a0: conservative rearm or geometry reactivation.
 //! Coarse10121600 handling and the activation callback itself remain separate.
 use bevy::prelude::*;
+#[cfg(test)]
+thread_local!{pub static FAR_AUDIT:std::cell::RefCell<Option<Vec<serde_json::Value>>>=const{std::cell::RefCell::new(None)};}
 use crate::ivp_hull_budget::Budget;
 #[derive(Clone,Copy,Debug)]
 pub struct Core {pub time:f64,pub start:Vec3,pub velocity:Vec3,pub linear:f32,pub angular:f32}
@@ -35,6 +37,7 @@ pub fn update(i:&Input,c:Config)->Result<Action,&'static str>{
  let scale=available/total;let keys=std::array::from_fn(|k|scale*speeds[k]+i.budgets[k].motion_at(i.now));
  let geometry=Geometry{projection,linear_delta,distance:available-i.gap,normal:n};
  if !keys.iter().all(|v|v.is_finite())||![geometry.distance,geometry.projection,geometry.linear_delta].iter().all(|v|v.is_finite()){return Err("nonfinite far rearm result");}
+ #[cfg(test)] FAR_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().as_mut(){let g=i.geometry;rows.push(serde_json::json!({"now":i.now,"dt":i.dt,"gap":i.gap,"flags":i.flags,"before":{"projection":g.projection,"linear_delta":g.linear_delta,"distance":g.distance,"normal":g.normal.to_array()},"cores":i.cores.map(|k|serde_json::json!({"time":k.time,"start":k.start.to_array(),"velocity":k.velocity.to_array(),"linear":k.linear,"angular":k.angular})),"budgets":i.budgets.map(crate::ivp_hull_budget::audit_state),"after":{"projection":geometry.projection,"linear_delta":geometry.linear_delta,"distance":geometry.distance,"keys":keys}}));}});
  Ok(Action::Rearm{geometry,keys,first:selected})
 }
 #[cfg(test)]
@@ -42,7 +45,7 @@ mod tests{
  use super::*;
  #[test]
  fn native_rebase_changes_only_the_retained_linear_delta(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-far-distance.json")).unwrap();let mut count=0;
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-far-distance.json")).unwrap();let mut count=0;
   for c in d["rebase_controls"].as_array().unwrap(){let f=|name:&str|f32::from_bits(c[name].as_u64().unwrap() as u32);
    let mut geometry=Geometry{projection:0.25,linear_delta:f("before_bits"),distance:0.5,normal:Vec3::Y};geometry.rebase(f("motion_bits"),f("linear_bits"));
    assert_eq!(geometry.linear_delta.to_bits(),c["after_bits"].as_u64().unwrap() as u32,"control{}",c["index"]);assert_eq!((geometry.projection,geometry.distance,geometry.normal),(0.25,0.5,Vec3::Y));count+=1;
@@ -50,7 +53,7 @@ mod tests{
  }
  #[test]
  fn actual_native_far_callbacks_match_branch_and_exact_rearm_state(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-far-distance.json")).unwrap();let(mut count,mut rearmed,mut activated)=(0,0,0);
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-far-distance.json")).unwrap();let(mut count,mut rearmed,mut activated)=(0,0,0);
   let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;let vec=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|k|f(&v[k])));
   for c in d["cases"].as_array().unwrap(){for s in c["calls"].as_array().unwrap(){let b=&s["before"];
    let input=Input{flags:b["flags"].as_u64().unwrap() as u32,now:s["now"].as_f64().unwrap(),dt:f(&s["dt"]),gap:f(&s["gap"]),

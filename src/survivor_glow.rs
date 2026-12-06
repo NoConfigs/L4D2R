@@ -1104,6 +1104,26 @@ fn map_highlights(logic: &crate::l4d2r_cinematic::MapLogic, eye: Vec3) -> std::c
 mod whitaker_glow_tests {
     use super::*;
     #[test]
+    fn installed_hotel_elevator_panel_stops_highlighting_after_use() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c1m1_hotel.bsp");
+        if !path.exists() { return; }
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let button = logic.world.find("elevator_button")[0];
+        let panel = logic.world.find("elevator_panel")[0];
+        logic.world.input(button, "Unlock", "", None, None);
+        logic.world.flush_io();
+        let (lo, hi) = logic.bounds(button).unwrap();
+        let eye = (lo + hi) * 0.5;
+        assert!(map_highlights(&logic, eye).contains(&panel));
+        logic.world.use_ent(button, None);
+        logic.world.flush_io();
+        assert_eq!(logic.world.ents[panel].me.kv_i32("glowstate"), Some(0));
+        assert_eq!(logic.world.ents[panel].me.kv_i32("skin"), Some(1));
+        assert!(!map_highlights(&logic, eye).contains(&panel));
+    }
+
+    #[test]
     fn installed_whitaker_button_highlights_authored_lock_only_nearby() {
         let root=std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
         if !root.exists() { return; }

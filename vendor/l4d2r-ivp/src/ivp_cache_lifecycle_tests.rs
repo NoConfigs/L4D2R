@@ -33,7 +33,7 @@ pub fn state_crc(slots:&[Slot],objects:&[Object],cursor:usize,frame:u32)->u64{
 
 #[test]
 fn actual_reference_lifetimes_choose_all_retained_preparations_without_reseeding(){
-    let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-lifecycle.json")).unwrap();
+    let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-lifecycle.json")).unwrap();
     let (mut event_count,mut increments,mut decrements,mut prepared,mut allocated,mut unretained,mut retained)=(0,0,0,0,0,0,0);
     for profile in data["profiles"].as_array().unwrap(){
         let inputs=profile["inputs"].as_array().unwrap();let native_frames=profile["frames"].as_array().unwrap();

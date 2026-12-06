@@ -165,7 +165,7 @@ mod tests {
     fn v(v: &Value) -> [f32; 3] { [f(&v[0]), f(&v[1]), f(&v[2])] }
     #[test]
     fn cached_native_angular_rows_match_all_velocity_and_motor_target_bits() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-angular.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-angular.json")).unwrap();
         let mut total = 0; let mut motors = 0; let mut skipped = 0;
         for (index, case) in data["calls"].as_array().unwrap().iter().enumerate() {
             let before = &case["before"]; let after = &case["after"];
@@ -208,7 +208,7 @@ mod tests {
     }
     #[test]
     fn fresh_native_dynamic_rows_and_initial_impulses_match_every_packet_bit() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-angular.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-angular.json")).unwrap();
         let mut total = 0;
         for (index, case) in data["fresh_calls"].as_array().unwrap().iter().enumerate() {
             let before = &case["before"]; let after = &case["after"];

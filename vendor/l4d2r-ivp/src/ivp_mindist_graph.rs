@@ -126,7 +126,7 @@ mod tests{
  fn state(g:&Graph)->serde_json::Value{serde_json::json!({"active":g.active(),"fast":g.fast(),"objects":(0..g.objects.len()).map(|i|g.object_links(i).unwrap().iter().map(|s|serde_json::json!({"pair":s.pair,"side":s.side})).collect::<Vec<_>>()).collect::<Vec<_>>(),"flags":(0..g.pairs.len()).map(|i|g.flags(i).unwrap()).collect::<Vec<_>>()})}
  #[test]
  fn native_active_object_and_fast_lists_match_all_continuous_owned_operations(){
-  let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-mindist-links.json")).unwrap();let mut count=0;
+  let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-mindist-links.json")).unwrap();let mut count=0;
   for c in d["mindist_link_controls"].as_array().unwrap(){let mut g=Graph::new(4);
    for (i,p) in c["bindings"].as_array().unwrap().iter().enumerate(){assert_eq!(g.register([p[0].as_u64().unwrap() as usize,p[1].as_u64().unwrap() as usize]).unwrap(),i);}
    assert_eq!(state(&g),c["initial"]);

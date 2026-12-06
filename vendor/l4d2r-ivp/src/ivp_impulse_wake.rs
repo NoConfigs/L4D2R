@@ -52,7 +52,7 @@ mod tests {
     use super::*;
     use crate::ivp_joint_apply::tests::{body, snapshot, check_pose, command};
     use serde_json::{Value, json};
-    fn data() -> Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impulse-wake.json")).unwrap() }
+    fn data() -> Value { serde_json::from_str(&crate::native_fixture("native-ivp-impulse-wake.json")).unwrap() }
     fn setup(input: &Value) -> (Vec<Body>, Registry, Vec<Binding>) {
         let bodies = input["cores"].as_array().unwrap().iter().map(body).collect::<Vec<_>>();
         let mut registry = Registry::new(99);

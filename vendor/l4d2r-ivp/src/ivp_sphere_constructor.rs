@@ -63,7 +63,7 @@ pub fn construct_at(id:usize,p:Parameters,dt:f32,context:crate::ivp_group_effect
 #[cfg(test)]mod zero_origin_tests{
  use super::*;
  #[test]fn native_sphere_origins_compose_rotated_zero_offsets(){
-  let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-zero-origin.json")).unwrap();
+  let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-zero-origin.json")).unwrap();
   for c in data["cases"].as_array().unwrap(){let v=|name:&str|std::array::from_fn(|i|f32::from_bits(c[name][i].as_u64().unwrap() as u32));
    let (_,body,_,_)=construct(0,Parameters{radius:16.1,position:v("position_bits"),angles:v("angle_bits"),mass:10.,inertia_scale:1.,damping:0.125,angular_damping:0.25,rotational_limit:0.1,fixed:c["fixed"].as_bool().unwrap(),collisions:true},1./60.).unwrap();
    assert_eq!(crate::ivp_joint_apply::tests::snapshot(body),c["physical"],"zero origin {}",c["scenario"]);

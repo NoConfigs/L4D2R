@@ -94,7 +94,7 @@ impl Members {
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn data()->Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-members.json")).unwrap() }
+    fn data()->Value { serde_json::from_str(&crate::native_fixture("native-ivp-group-members.json")).unwrap() }
     fn fixed(s:usize,id:usize)->bool { match s%3 {1=>id==0||id==6,2=>id%2==1,_=>false} }
     fn check(m:&Members,e:&Value) {
         let ids=|name:&str|e[name].as_array().unwrap().iter().map(|v|v.as_u64().unwrap() as usize).collect::<Vec<_>>();
@@ -139,7 +139,7 @@ mod tests {
     }
     #[test]
     fn native_live_constraint_object_deletion_matches_active_and_inactive_groups() {
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-destroy.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-group-destroy.json")).unwrap();
         let mut snapshots=0;let mut destroyed=0;
         let compare=|m:&Members,e:&Value|{check(m,e);assert_eq!(m.active(),e["active"].as_u64().unwrap()!=0);};
         for case in data["cases"].as_array().unwrap() {
@@ -166,7 +166,7 @@ mod tests {
     }
     #[test]
     fn native_object_listener_notifications_match_reverse_stable_registration_across_four_graphs() {
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-destroy-events.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-group-destroy-events.json")).unwrap();
         let edge=|s:usize,j:usize|match s/64 {0=>[j,j+1],1=>[0,j+1],2=>[j,(j+1)%6],_=>[[0,1],[0,2],[0,3],[1,4],[1,5],[1,6]][j]};
         let mut snapshots=0;let mut events=0;
         for case in data["cases"].as_array().unwrap() {

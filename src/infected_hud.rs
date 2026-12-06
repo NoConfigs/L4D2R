@@ -219,7 +219,11 @@ fn update(
         // Keep the model-shadow light layer on the world camera.
         let shadows = crate::model_shadows::LAYER;
         layer.set_if_neq(if visible {
-            RenderLayers::from_layers(&[0, 1, shadows, MARKER_LAYER])
+            let mut layers = RenderLayers::from_layers(&[0, 1, shadows, MARKER_LAYER]);
+            if cinematic.as_ref().is_some_and(|c| c.mode == crate::bsp::MapMode::Versus) {
+                layers = layers.with(crate::special_infected::VERSUS_BARRICADE_LAYER);
+            }
+            layers
         } else {
             RenderLayers::from_layers(&[0, 1, shadows])
         });

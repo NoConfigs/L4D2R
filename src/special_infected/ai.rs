@@ -307,6 +307,16 @@ fn mode_label(mode: &Mode) -> &'static str {
     }
 }
 impl AiSpecial {
+    fn begin_wall_pound(&mut self, model: &str, dt: f32) {
+        let slam = super::charger::slam_delay(true);
+        if self.slam_wall && self.clock >= slam && self.pound.is_empty() {
+            self.pounds = self.pounds.wrapping_add(1);
+            self.pound = super::charger::pound_label(model);
+            // The pound branch advances a full step below. Subtract the
+            // part of that step which still belonged to the slam.
+            self.pound_clock = (self.clock - slam).min(dt) - dt;
+        }
+    }
     pub fn new(class: SpecialClass) -> Self {
         Self {
             class,
@@ -396,7 +406,9 @@ impl AiSpecial {
             (SpecialClass::Hunter, Mode::Airborne(_)) => "ACT_TERROR_HUNTER_LUNGE_IDLE",
             (SpecialClass::Hunter, Mode::Pin(_)) if self.clock < HUNTER_POUNCE_IMPACT => "ACT_TERROR_HUNTER_POUNCE",
             (SpecialClass::Hunter, Mode::Pin(_)) => "ACT_TERROR_HUNTER_POUNCE_MELEE",
-            (SpecialClass::Jockey, Mode::Airborne(_)) => "ACT_JOCKEY_POUNCE",
+            // Retail bot leaps into a ride on the default jump sequence.
+            // This does not change playable Jockey ability or leap physics.
+            (SpecialClass::Jockey, Mode::Airborne(_)) => "ACT_JUMP",
             (SpecialClass::Jockey, Mode::Pin(_)) => "ACT_TERROR_JOCKEY_RIDE",
             // tongue_attack_grab_survivor while the tongue flies.
             (_, Mode::Tongue { .. }) => "ACT_TERROR_SMOKER_SENDING_OUT_TONGUE",
@@ -1342,7 +1354,7 @@ pub(crate) fn tick(
                         director.as_deref_mut(),
                     ),
                     SpecialClass::Spitter => {
-                        queue.play("SpitterZombie.Death", Some(feet));
+                        queue.play_infected(entity, "SpitterZombie.Death", feet);
                         if let Some(spit) = spit.as_mut() {
                             spit.detonate(&collision, feet + Vec3::Y * u(1.), 2);
                         }
@@ -1350,7 +1362,7 @@ pub(crate) fn tick(
                     SpecialClass::Tank => queue.play("HulkZombie.Die", Some(feet)),
                     SpecialClass::Smoker => {
                         for sound in super::voice::death(SpecialClass::Smoker) {
-                            queue.play(*sound, Some(feet));
+                            queue.play_infected(entity, *sound, feet);
                         }
                     }
                     class => queue.play(&format!("{}.Death", voice(class)), Some(feet)),
@@ -1425,7 +1437,7 @@ pub(crate) fn tick(
         // --- Pain ----------------------------------------------------------
         ai.pain = (ai.pain - dt).max(0.);
         if enemy.health < ai.previous_health && ai.pain <= 0. {
-            queue.play(&format!("{}.Pain", voice(ai.class)), Some(feet));
+            queue.play_infected(entity, &format!("{}.Pain", voice(ai.class)), feet);
             ai.pain = PAIN_INTERVAL;
         }
         // Hit flinch toward the side the shot came from (the nearest
@@ -1461,7 +1473,7 @@ pub(crate) fn tick(
                     unpin(&mut state, &mut squad, v);
                     println!("AI {} shoved off {:?}", ai.class.name(), v);
                     if ai.class == SpecialClass::Smoker {
-                        queue.play("SmokerZombie.TongueRetract", Some(feet));
+                        queue.play_infected(entity, "SmokerZombie.TongueRetract", feet);
                         ai.ability = super::smoker::HIT_DELAY;
                     } else if ai.class == SpecialClass::Jockey {
                         // z_leap_interval_post_ride: a dismounted Jockey
@@ -1497,7 +1509,7 @@ pub(crate) fn tick(
         let sees = target.is_some_and(|t| clear(&c, eye, t.chest()));
         if sees && !ai.alerted {
             ai.alerted = true;
-            queue.play(&alert_sound(ai.class), Some(feet));
+            queue.play_infected(entity, &alert_sound(ai.class), feet);
         }
         let distance = target.map_or(f32::INFINITY, |t| t.feet.distance(feet) / UNIT);
         let mut chase_to = target.map(|t| t.feet);
@@ -1514,7 +1526,7 @@ pub(crate) fn tick(
                             if ai.ability <= 0. && grounded && distance <= POUNCE_READY_RANGE =>
                         {
                             ai.mode = Mode::Crouch(POUNCE_CROUCH_DELAY);
-                            queue.play("HunterZombie.Warn", Some(feet));
+                            queue.play_infected(entity, "HunterZombie.Warn", feet);
                         }
                         SpecialClass::Jockey
                             if ai.ability <= 0. && grounded && distance <= LEAP_RANGE && !t.incap =>
@@ -1535,19 +1547,19 @@ pub(crate) fn tick(
                                     tip: eye,
                                 };
                                 ai.clock = 0.;
-                                queue.play("SmokerZombie.TongueAttack", Some(feet));
+                                queue.play_infected(entity, "SmokerZombie.TongueAttack", feet);
                             }
                         }
                         SpecialClass::Boomer if ai.ability <= 0. && distance <= VOMIT_RANGE => {
                             ai.mode = Mode::Vomit(VOMIT_DURATION);
                             ai.ability = VOMIT_INTERVAL;
-                            queue.play("BoomerZombie.Vomit", Some(feet));
+                            queue.play_infected(entity, "BoomerZombie.Vomit", feet);
                         }
                         SpecialClass::Spitter if ai.ability <= 0. && distance <= SPIT_RANGE => {
                             ai.mode = Mode::Spit(super::spitter::SPIT_LATENCY);
                             ai.clock = 0.;
                             ai.ability = super::spitter::SPIT_INTERVAL;
-                            queue.play("SpitterZombie.Spit", Some(feet));
+                            queue.play_infected(entity, "SpitterZombie.Spit", feet);
                         }
                         SpecialClass::Charger
                             if ai.ability <= 0.
@@ -1568,7 +1580,7 @@ pub(crate) fn tick(
                                 ai.mode = Mode::Swing { clock: 0., hit: false, low: t.incap };
                                 ai.swing_hits = 0;
                                 enemy.attack_serial = enemy.attack_serial.wrapping_add(1);
-                                queue.play("HulkZombie.Attack", Some(feet));
+                                queue.play_infected(entity, "HulkZombie.Attack", feet);
                             } else if ai.ability <= 0.
                                 && grounded
                                 && distance >= TANK_THROW_ALLOW_RANGE
@@ -1584,7 +1596,7 @@ pub(crate) fn tick(
                                     % super::tank::THROWS.len() as u32) as usize;
                                 ai.mode = Mode::Throw { clock: 0., aim: t.chest(), released: false, variant };
                                 ai.ability = TANK_THROW_MIN_INTERVAL + super::tank::THROWS[variant].1;
-                                queue.play("HulkZombie.Throw.Pickup", Some(feet));
+                                queue.play_infected(entity, "HulkZombie.Throw.Pickup", feet);
                             }
                         }
                         _ => {}
@@ -1669,7 +1681,7 @@ pub(crate) fn tick(
                     let velocity = super::tank::rock_launch(start, aim);
                     let id = rocks.serial;
                     rocks.rocks.push(super::tank::Rock::launched(id, start, velocity, spin));
-                    queue.play("HulkZombie.Throw", Some(feet));
+                    queue.play_infected(entity, "HulkZombie.Throw", feet);
                     queue.play("HulkZombie.Throw.FlyLoop", Some(start));
                 }
                 ai.mode = if now >= duration {
@@ -1692,7 +1704,7 @@ pub(crate) fn tick(
                             ai.velocity = super::launch_velocity(pounce_direction(eye, t.chest()));
                             ai.mode = Mode::Airborne(feet);
                             ai.clock = 0.;
-                            queue.play("HunterZombie.Pounce", Some(feet));
+                            queue.play_infected(entity, "HunterZombie.Pounce", feet);
                         }
                         None => ai.mode = Mode::Chase,
                     }
@@ -1780,7 +1792,7 @@ pub(crate) fn tick(
                     SpecialClass::Hunter => {
                         transform.translation = victim.feet;
                         transform.rotation = super::pin_rotation(ai.pin_yaw, true);
-                        let fall = if ai.clock < 1.2 {
+                        let fall = if victim.incap && ai.clock < 1.2 {
                             "ACT_TERROR_INCAP_FROM_POUNCE"
                         } else {
                             "ACT_IDLE_POUNCED"
@@ -1883,6 +1895,10 @@ pub(crate) fn tick(
                             let rolls = (1 + seed % 100, seed / 100);
                             super::charger::next_pound(current, &victim_model, up, north, rolls)
                         };
+                        // Hotel wall-slam trace: the first down pound starts
+                        // as soon as the wall stagger ends. Only the ground
+                        // route retains its pummel intro.
+                        ai.begin_wall_pound(&victim_model, dt);
                         let (pose, act) = if ai.clock < slam {
                             if ai.slam_wall {
                                 (VictimPose::SlammedWall, "ACT_TERROR_SLAMMED_WALL")
@@ -1894,7 +1910,7 @@ pub(crate) fn tick(
                             let t = ai.clock - slam;
                             let sound = super::charger::PUMMEL_INTRO_SOUND * super::charger::PUMMEL_INTRO;
                             if t - dt < sound && t >= sound {
-                                queue.play("ChargerZombie.Pummel", Some(feet));
+                                queue.play_infected(entity, "ChargerZombie.Pummel", feet);
                             }
                             if t >= super::charger::PUMMEL_INTRO * super::charger::PUMMEL_INTRO_END {
                                 ai.pound = choose_pound(&mut ai, "");
@@ -1911,11 +1927,11 @@ pub(crate) fn tick(
                             let after = before + dt;
                             let (vocal, impact) = super::charger::pound_events(ai.pound, before, after);
                             if vocal {
-                                queue.play("ChargerZombie.VocalizePummel", Some(feet));
+                                queue.play_infected(entity, "ChargerZombie.VocalizePummel", feet);
                             }
                             if impact {
                                 damage(&mut state, &mut squad, who, super::charger::POUND_DAMAGE);
-                                queue.play("ChargerZombie.Pummel", Some(feet));
+                                queue.play_infected(entity, "ChargerZombie.Pummel", feet);
                             }
                             if after >= length {
                                 let current = ai.pound;
@@ -1966,13 +1982,13 @@ pub(crate) fn tick(
                     ai.mode = Mode::Chase;
                     ai.ability = super::smoker::MISS_DELAY;
                     ai.end_tongue = SMOKER_END_TONGUE;
-                    queue.play("SmokerZombie.TongueRetract", Some(feet));
+                    queue.play_infected(entity, "SmokerZombie.TongueRetract", feet);
                 } else if tip.distance(goal) < u(5.) && victim.pinned {
                     // Another special got there first: the tongue misses.
                     ai.mode = Mode::Chase;
                     ai.ability = super::smoker::MISS_DELAY;
                     ai.end_tongue = SMOKER_END_TONGUE;
-                    queue.play("SmokerZombie.TongueRetract", Some(feet));
+                    queue.play_infected(entity, "SmokerZombie.TongueRetract", feet);
                 } else if tip.distance(goal) < u(5.) {
                     ai.mode = Mode::Reel {
                         victim: who,
@@ -2017,7 +2033,7 @@ pub(crate) fn tick(
                     ai.mode = Mode::Chase;
                     ai.ability = super::smoker::release_delay(choking, victim.incap);
                     ai.end_tongue = SMOKER_END_TONGUE;
-                    queue.play("SmokerZombie.TongueRetract", Some(feet));
+                    queue.play_infected(entity, "SmokerZombie.TongueRetract", feet);
                     continue;
                 }
                 let toward = (feet - victim.feet) * Vec3::new(1., 0., 1.);
@@ -2152,7 +2168,7 @@ pub(crate) fn tick(
                         carried: None,
                     };
                     ai.clock = 0.;
-                    queue.play("ChargerZombie.Charge", Some(feet));
+                    queue.play_infected(entity, "ChargerZombie.Charge", feet);
                 } else {
                     ai.mode = Mode::Warmup(remaining);
                 }
@@ -2376,10 +2392,10 @@ pub(crate) fn tick(
                     && ((next - feet) * Vec3::new(1., 0., 1.)).dot(toward) < wanted * 0.35
                     && logic
                         .as_mut()
-                        .is_some_and(|l| l.pound_obstacle(feet, toward, &c))
+                        .is_some_and(|l| l.pound_obstacle(feet, toward, &c, true))
                 {
-                    queue.play("Claw.Swing", Some(feet));
-                    queue.play("Claw.Hit", Some(feet));
+                    queue.play_infected(entity, "Claw.Swing", feet);
+                    queue.play_infected(entity, "Claw.Hit", feet);
                     ai.claw = 1.;
                     // Clawing a door is progress: no stuck reposition.
                     ai.stuck = 0.;
@@ -2455,7 +2471,7 @@ pub(crate) fn tick(
             let start = transform.translation + Vec3::Y * u(5.);
             let t = c.trace(start, start - Vec3::Y * u(75.), Vec3::new(u(10.), u(5.), u(10.)));
             if !t.start_solid && t.fraction >= 1. {
-                queue.play("BoomerZombie.Fall", Some(transform.translation));
+                queue.play_infected(entity, "BoomerZombie.Fall", transform.translation);
                 ai.fall_yell = 2.45;
             }
         }
@@ -2933,6 +2949,24 @@ fn draw_tongues(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ai_wall_pound_bypasses_intro_and_jockey_uses_retail_jump() {
+        let mut charger = AiSpecial::new(SpecialClass::Charger);
+        charger.mode = Mode::Pin(Victim::Player);
+        charger.slam_wall = true;
+        charger.clock = super::super::charger::WALL_PUMMEL_DELAY - 0.01;
+        charger.begin_wall_pound("models/survivors/survivor_gambler.mdl", 1. / 30.);
+        assert_eq!(charger.activity(), "ACT_TERROR_SHOVED_BACKWARD");
+        charger.clock += 0.02;
+        charger.begin_wall_pound("models/survivors/survivor_gambler.mdl", 1. / 30.);
+        assert_eq!(charger.activity(), "ACT_TERROR_CHARGER_POUND_DOWN");
+        assert!((charger.pound_clock + 1. / 30. - 0.01).abs() < 1e-5);
+        charger.begin_wall_pound("models/survivors/survivor_gambler.mdl", 1. / 30.);
+        assert_eq!(charger.pounds, 1);
+        let mut jockey = AiSpecial::new(SpecialClass::Jockey);
+        jockey.mode = Mode::Airborne(Vec3::ZERO);
+        assert_eq!(jockey.activity(), "ACT_JUMP");
+    }
     use super::*;
     #[test]
     fn shoves_and_flinches_follow_the_survivors_side() {

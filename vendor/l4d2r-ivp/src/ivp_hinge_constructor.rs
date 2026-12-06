@@ -25,14 +25,23 @@ fn perpendicular(v:[f32;3])->[f32;3]{
 }
 pub fn construct(p:Parameters,bodies:[Member;2])->Result<Joint,&'static str>{construct_extended(p,bodies,[[0.;3];2])}
 pub fn construct_extended(p:Parameters,bodies:[Member;2],perps:[[f32;3];2])->Result<Joint,&'static str>{
+    let poses=bodies.map(|m|m.body.prediction.prepare_object_cache(m.body.clock,ObjectFrame{shift:m.object_offset.map(Vec3::from_array),rotation:None},0).pose);
+    construct_cached_extended(p,bodies,perps,poses)
+}
+/// Public1007c370 retains an asleep object's existing transform cache. The
+/// containing cache owner supplies those poses, rather than recreating them.
+pub fn construct_cached(p:Parameters,bodies:[Member;2],poses:[crate::ivp_motion::Pose;2])->Result<Joint,&'static str>{
+    construct_cached_extended(p,bodies,[[0.;3];2],poses)
+}
+pub(crate) fn construct_cached_extended(p:Parameters,bodies:[Member;2],perps:[[f32;3];2],poses:[crate::ivp_motion::Pose;2])->Result<Joint,&'static str>{
+    if poses.iter().any(|p|!p.position.is_finite()||!p.rotation.is_finite()){return Err("invalid hinge object cache pose");}
     if !cfg!(any(target_arch="x86",target_arch="x86_64")){return Err("native hinge constructor arithmetic backend unavailable");}
     if p.position.into_iter().chain(p.direction).chain(p.limits).chain([p.velocity,p.torque,p.strength,p.force_limit,p.torque_limit]).chain(p.mass_scale).chain(perps.into_iter().flatten()).any(|v|!v.is_finite()){return Err("non-finite public hinge parameters");}
     if [p.force_limit,p.torque_limit].into_iter().any(|v|v!=0.&&v<f32::MAX)||p.mass_scale.into_iter().any(|v|v!=0.&&v!=1.){return Err("breakable hinge wrapper is not owned");}
     let unit=f32::from_bits(0x3cd013a9);let radians=f32::from_bits(0x3c8efa35);
     let position=convert(p.position.map(|x|x*unit));let world=normalize(convert(p.direction));
     let directions=bodies.map(|m|inverse(m.body.current.rotation,world));
-    let anchors=bodies.map(|m|{
-        let pose=m.body.prediction.prepare_object_cache(m.body.clock,ObjectFrame{shift:m.object_offset.map(Vec3::from_array),rotation:None},0).pose;
+    let anchors=poses.map(|pose|{
         inverse(pose.rotation,std::array::from_fn(|i|position[i]-pose.position[i]))
     });
     let mut perpendiculars=perps.map(|v|normalize(convert(v)));

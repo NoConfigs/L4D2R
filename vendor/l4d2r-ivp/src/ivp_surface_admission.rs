@@ -54,7 +54,7 @@ mod tests{
  fn actual_surface_inputs_and_continuous_pair_identities_match_native_admission(){
     let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");if !root.exists(){return;}
     let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-admission.json")).unwrap();let mut count=0;let mut queries_count=0;let mut births=0;let mut deaths=0;
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-admission.json")).unwrap();let mut count=0;let mut queries_count=0;let mut births=0;let mut deaths=0;
     let v3=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|v[i].as_f64().unwrap() as f32));
     let q4=|v:&serde_json::Value|std::array::from_fn(|i|v[i].as_f64().unwrap() as f32);
     let pairs_json=|v:&Vec<Pair>|serde_json::Value::Array(v.iter().map(|p|serde_json::json!({"slots":p.slots,"ledges":p.ledges})).collect());
@@ -105,7 +105,7 @@ mod tests{
  }
  #[test]
  fn retained_pair_prefix_and_removal_order_match_native_hash_packets(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-pair-partition.json")).unwrap();let mut cases=0;
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-pair-partition.json")).unwrap();let mut cases=0;
     for c in d["pair_partition_controls"].as_array().unwrap(){
         let key=|v:&serde_json::Value|Pair{slots:[0,1],ledges:[v[0].as_u64().unwrap() as usize,v[1].as_u64().unwrap() as usize]};
         let mut pairs=c["initial"].as_array().unwrap().iter().map(key).collect::<Vec<_>>();

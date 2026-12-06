@@ -25,7 +25,7 @@ pub fn trim(state:&mut State,limit:f32,friction:f32,force:f32,threshold_extra:f3
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn fixture()->Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-slip.json")).unwrap()}
+    fn fixture()->Value {serde_json::from_str(&crate::native_fixture("native-ivp-slip.json")).unwrap()}
     fn f(v:&Value)->f32 {v.as_f64().unwrap() as f32}
     fn coeffs(v:&Value)->Vec<Coefficients> {v.as_array().unwrap().iter().map(|c|Coefficients {force:f(&c[0]),friction:f(&c[1]),inverse_response:f(&c[2])}).collect()}
     fn state(v:&Value)->State {State {mix:[f(&v["mix"][0]),f(&v["mix"][1])],energy:f(&v["energy"]),marker:v["marker"].as_u64().unwrap() as u8}}

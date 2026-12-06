@@ -1112,7 +1112,8 @@ mod tests {
         assert!(logic.pound_obstacle(
             p + out * 0.5 - Vec3::Y,
             -out,
-            &crate::collision::Collision::default()
+            &crate::collision::Collision::default(),
+            false,
         ));
         assert!(!logic.break_surfaces[&id].intact(0, 0));
         assert!(

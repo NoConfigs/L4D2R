@@ -194,7 +194,7 @@ pub(crate) fn swing(
             if wall.fraction < 1. && !swing.world {
                 swing.world = true;
                 if let Some(logic) = cinematic.as_mut() {
-                    logic.shoot_prop(origin, d, length, weapon.damage * 2., &c);
+                    logic.shoot_prop(origin, d, length, crate::prop_physics::SURVIVOR_MELEE_IMPULSE, &c);
                     logic.shoot_car_alarm(origin, d, length, &c);
                     logic.shoot_breakable(
                         origin,

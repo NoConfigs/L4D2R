@@ -43,7 +43,7 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn native_mass_bound_material_mode_and_provider_dispatch_match(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-mass-bound.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-mass-bound.json")).unwrap();
         let f=|v:&Value|v.as_f64().unwrap() as f32;let vector=|v:&Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));
         let mut count=0;let mut callback_count=0;let mut unit_count=0;let mut real_count=0;
         for row in fixture["cases"].as_array().unwrap(){
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn native_backend_registry_composes_into_complete_contact_mass_setup(){
         use crate::ivp_material_backend::{Backend,Manager};
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-backend-mass.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-backend-mass.json")).unwrap();
         let f=|v:&Value|v.as_f64().unwrap() as f32;let vector=|v:&Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));
         let mut count=0;let mut dispatches=0;let mut backend_calls=0;
         for row in fixture["cases"].as_array().unwrap(){

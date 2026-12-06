@@ -427,7 +427,7 @@ fn resolve_in_ivp<T: ImpactBody>(a: &mut T, b: &mut T, normal: Vec3, s: Settings
 mod tests {
     #[test]
     fn compression_scalars_match_observed_native_energy_impulse_and_refund_bits(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-scalars.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-scalars.json")).unwrap();
         let cases=data["cases"].as_array().unwrap();assert_eq!(cases.len(),72);let mut active=0;
         for case in cases{
             let s=&case["sample"];let n=&s["intermediates"];let pushes=case["pushes"].as_u64().unwrap() as u32;
@@ -446,7 +446,7 @@ mod tests {
     }
     #[test]
     fn response_length_matches_owned_native_x87_controls_without_float_spill(){
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-response-length.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-response-length.json")).unwrap();
         assert_eq!(fixture["rva"].as_u64().unwrap(),0xec3b0);
         let rows=fixture["rows"].as_array().unwrap();assert_eq!(rows.len(),256);
         for row in rows{
@@ -458,7 +458,7 @@ mod tests {
     }
     #[test]
     fn native_per_psi_impact_count_and_default_hold_match(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-hold.json")).unwrap();let mut holds=0;
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-hold.json")).unwrap();let mut holds=0;
         for c in d["impact_budget"].as_array().unwrap(){
             let mut budget=ImpactBudget{count:c["before_count"].as_i64().unwrap() as u16,flags:c["before_flags"].as_u64().unwrap() as u16,limit:c["limit"].as_i64().unwrap() as i32};
             let held=budget.register(true);
@@ -499,7 +499,7 @@ mod tests {
     }
     #[test]
     fn authored_glass_impacts_match_owned_kernel_entry_exit() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-glass-impacts.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-glass-impacts.json")).unwrap();
         let vec=|a:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32));
         let mut max_v=0f32;let mut max_w=0f32;
         for sample in data["cases"].as_array().unwrap() {
@@ -531,7 +531,7 @@ mod tests {
     }
     #[test]
     fn core_frame_impacts_match_owned_kernel_entry_exit() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-core-contacts.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(&crate::native_fixture("native-ivp-core-contacts.json")).unwrap();
         let vec = |v: &serde_json::Value| Vec3::new(v[0].as_f64().unwrap() as f32,v[1].as_f64().unwrap() as f32,v[2].as_f64().unwrap() as f32);
         let mut max_v = 0f32; let mut max_w = 0f32; let mut count=0;
         for case in fixture["cases"].as_array().unwrap() {

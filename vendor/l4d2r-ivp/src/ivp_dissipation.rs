@@ -78,7 +78,7 @@ mod tests {
     use super::*;use serde_json::Value;
     #[test]
     fn public_timestep_rebuilds_native_pair_work_decay(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-timestep-decay.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-timestep-decay.json")).unwrap();
         let cases=data["cases"].as_array().unwrap();assert_eq!(cases.len(),256);
         for (id,c) in cases.iter().enumerate(){let dt=f32::from_bits(c["dt"].as_u64().unwrap() as u32);assert_eq!(c["dt"],c["stored_dt"]);assert_eq!(dt.recip().to_bits(),c["inverse"].as_u64().unwrap() as u32,"case{id} inverse");assert_eq!(decay_for_timestep(dt).to_bits(),c["decay"].as_u64().unwrap() as u32,"case{id} decay");}
     }
@@ -91,7 +91,7 @@ mod tests {
     fn same_b(a:[Body;2],b:[Body;2]){for i in 0..2{assert_eq!(a[i].flags,b[i].flags);same(a[i].mass,b[i].mass);same_v(a[i].inertia,b[i].inertia);same(a[i].core.inverse_mass,b[i].core.inverse_mass);same_v(a[i].core.inverse_inertia,b[i].core.inverse_inertia);for (x,y) in a[i].rotation.to_cols_array().into_iter().zip(b[i].rotation.to_cols_array()){same(x,y);}same_v(a[i].core.linear,b[i].core.linear);same_v(a[i].core.angular,b[i].core.angular);same_v(a[i].core.pending_linear,b[i].core.pending_linear);same_v(a[i].core.pending_angular,b[i].core.pending_angular);}}
     #[test]
     fn native_pair_projection_caps_and_pending_dissipation_match(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-dissipation.json")).unwrap();let mut retained=None;
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-dissipation.json")).unwrap();let mut retained=None;
         let (mut count,mut reused,mut real)=(0,0,0);
         for row in data["cases"].as_array().unwrap(){
             let mut b=if row["repeat"]==1{reused+=1;retained.take().unwrap()}else{bodies(&row["before"])};same_b(b,bodies(&row["before"]));
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn native_group_clear_decay_pending_and_environment_work_compose(){
         use crate::ivp_contact_pipeline::FrictionGroup;
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-dissipation.json")).unwrap();let (mut calls,mut cleared,mut skipped)=(0,0,0);
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-dissipation.json")).unwrap();let (mut calls,mut cleared,mut skipped)=(0,0,0);
         for row in data["group_phases"].as_array().unwrap(){let before=&row["before"][0];let after=&row["after"][0];let flags=row["flags"].as_u64().unwrap() as u32;
             let mut group=FrictionGroup{timer:before["timer"].as_i64().unwrap() as i32,energy:f(&before["energy"])};
             let mut b=bodies(&before["bodies"]);let mut work=f(&before["environment_work"]);let k=settings(&row["constants"]);
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn native_geometry_work_then_clear_decay_and_pending_dissipation_compose(){
         use crate::ivp_contact_pipeline::{DistanceChange,FrictionGroup};
-        let d:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-geometry-work.json")).unwrap();let (mut positive,mut nonpositive)=(0,0);
+        let d:Value=serde_json::from_str(&crate::native_fixture("native-ivp-geometry-work.json")).unwrap();let (mut positive,mut nonpositive)=(0,0);
         for p in d["phases"].as_array().unwrap(){let g=&p["geometry"];let r=&p["refresh"];let before=&r["before"][0];let after=&r["after"][0];
             let mut group=FrictionGroup{timer:before["timer"].as_i64().unwrap() as i32,energy:f(&g["energy_before"])};
             let contacts=g["contacts"].as_array().unwrap().iter().map(|c|DistanceChange{before:f(&c["distance_before"]),after:f(&c["distance_after"]),force:f(&c["force_after"])}).collect::<Vec<_>>();

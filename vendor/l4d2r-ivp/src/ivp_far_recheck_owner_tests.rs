@@ -4,7 +4,7 @@ use crate::ivp_minimizer::owner::{Properties,Schedule};
 use l4d2_formats::phy::{CompactTopology,CompactEdge,TriangleHeader};
 #[test]
 fn far_callbacks_renew_or_reenter_actual_constructor_and_preserve_owned_lists(){
- let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-far-recheck-owner.json")).unwrap();
+ let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-far-recheck-owner.json")).unwrap();
  let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));
  let mut counts=[0usize;6];let mut routes=[0usize;2];
  for c in d["cases"].as_array().unwrap(){
@@ -29,7 +29,7 @@ fn far_callbacks_renew_or_reenter_actual_constructor_and_preserve_owned_lists(){
   let mut entry=Entry{key:Pair{slots:[0,1],ledges:[0,0]},contact:Contact::new([0,1],w(&c["input_flags"]),0.02).unwrap(),recursive:None};
   let t=&c["timing"];owner.counter=w(&t["counter_before"]);
   let config=crate::ivp_distance_schedule::Config{targets:std::array::from_fn(|j|f(&t["targets"][j])),slow_gate:f(&t["slow_gate"]),time_scale:f(&t["time_scale"]),gap:f(&t["gap"])};
-  let properties=std::array::from_fn(|j|{let p=&t["metadata"][j];Properties{radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
+  let properties=std::array::from_fn(|j|{let p=&t["metadata"][j];Properties{linear_bound:f(&p["linear_speed"]),radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
   let budgets=std::array::from_fn(|j|{let p=&t["metadata"][j];crate::ivp_distance_schedule::Budget{time:f64::from_bits(p["budget_time"].as_u64().unwrap()),flags:w(&p["budget_flags"]),rates:std::array::from_fn(|k|f(&p["rates"][k])),accumulated:std::array::from_fn(|k|f(&p["accumulated"][k]))}});
   let mut invalid_calls=0;
   let (update,result)=entry.initialize_owned(&mut owner,id,[false,false],&mut cache,clock,&mut bodies,[&convexes[0],&convexes[1]],std::array::from_fn(|k|f(&c["gravity"][k])),Schedule{deadline:f64::from_bits(t["deadline"].as_u64().unwrap()),dt:f(&c["dt"]),delay:255,config,face_epsilon:f(&t["face_epsilon"]),properties,budgets,allow_far:false},|entry,g,q|{

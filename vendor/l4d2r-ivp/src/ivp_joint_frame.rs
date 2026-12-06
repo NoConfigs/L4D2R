@@ -43,7 +43,7 @@ mod tests {
     use super::*;
     #[test]
     fn native_frame_matrices_reconstruct_every_captured_direction_and_coordinate_bit() {
-        let data: serde_json::Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-frame.json")).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-frame.json")).unwrap();
         let mut count = 0;
         for (index, case) in data["calls"].as_array().unwrap().iter().enumerate() {
             let input = &case["before"];
@@ -68,7 +68,7 @@ mod tests {
     fn native_frames_then_angular_preparation_and_impulses_match_complete_dynamic_packets() {
         use crate::ivp_joint_angular::{Axis, CoreInput, Row, prepare_rows, solve};
         use serde_json::{Value, json};
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-frame.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-frame.json")).unwrap();
         let f = |v: &Value| f32::from_bits(v.as_u64().unwrap() as u32);
         let vec = |v: &Value| [f(&v[0]), f(&v[1]), f(&v[2])];
         let mut count = 0; let mut fresh = 0;

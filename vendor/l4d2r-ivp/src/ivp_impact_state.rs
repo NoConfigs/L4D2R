@@ -28,7 +28,7 @@ impl Saved{
     use super::*;
     #[test]
     fn skipped_cores_and_failed_stage_leave_the_bank_unchanged(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-stage.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-stage.json")).unwrap();
         let original=crate::ivp_joint_apply::tests::body(&data["cases"][0]["before"]);
         for flags in [original.flags|0x10,(original.flags&0xff)|0x800]{
             let mut body=Body{flags,..original};let before=crate::ivp_joint_apply::tests::snapshot(body);
@@ -40,7 +40,7 @@ impl Saved{
     }
     #[test]
     fn native_impact_staging_and_unchanged_restore_match(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-stage.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-stage.json")).unwrap();
         for c in data["cases"].as_array().unwrap(){
             let mut body=crate::ivp_joint_apply::tests::body(&c["before"]);
             let saved=begin(&mut body,f64::from_bits(c["at"].as_u64().unwrap())).unwrap().unwrap();

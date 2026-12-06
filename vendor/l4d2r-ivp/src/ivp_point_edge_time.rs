@@ -11,7 +11,7 @@ pub(super) fn normalized(v:Vec3)->Vec3{
 #[cfg(test)]
 #[test]
 fn normalization_retains_native_reciprocal_through_component_products(){
- let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-normalization.json")).unwrap();
+ let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-normalization.json")).unwrap();
  assert_eq!(data["threshold"],serde_json::json!(786163455u32));let mut distinguishes_early_rounding=0;
  for case in data["cases"].as_array().unwrap(){
   let input=Vec3::from_array(std::array::from_fn(|k|f32::from_bits(case["input"][k].as_u64().unwrap() as u32)));
@@ -56,7 +56,7 @@ mod tests{
  use l4d2_formats::phy::CompactEdge;
  #[test]
  fn point_edge_distance_planes_and_neighbour_times_match_native_controls(){
-    let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-point-edge-time-settings.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let d=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());let mut counts=[0;4];let mut searches=0;
+    let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-point-edge-time-settings.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let d=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());let mut counts=[0;4];let mut searches=0;
     assert_eq!(data["constants"],serde_json::json!([0.5f32.to_bits(),0.9f32.to_bits(),0.001f32.to_bits(),0.001f32.to_bits(),0.003f32.to_bits(),2f32.to_bits(),(-0.3f32).to_bits()]));
     for c in data["cases"].as_array().unwrap(){let hulls:Vec<_>=c["hulls"].as_array().unwrap().iter().map(|h|CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(w(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f(&h[20+i*4+j])))).collect()}).collect();let reverse=w(&c["reverse"]) as usize;let order=[reverse,1-reverse];let physical:Vec<_>=c["before"].as_array().unwrap().iter().map(crate::ivp_joint_apply::tests::body).collect();
         let bodies=std::array::from_fn(|j|{let i=order[j];let b=physical[i];let frame=ObjectFrame{shift:(b.object_flags&0x800==0).then_some(Vec3::ZERO),rotation:None};let cache=b.prediction.prepare_object_cache(b.clock,frame,1);let n=&c["frames"][i];assert_eq!(cache.pose.position.to_array().map(f32::to_bits),std::array::from_fn::<_,3,_>(|k|w(&n[20+k])),"case{} cache origin{i}",c["id"]);assert_eq!(cache.pose.rotation.to_cols_array().map(f32::to_bits),std::array::from_fn::<_,9,_>(|k|w(&n[8+(k%3)*4+k/3])),"case{} cache rotation{i}",c["id"]);Body{prediction:b.prediction,frame,flags:b.object_flags,cached:cache.pose,angular_speed:f(&c["metadata"][i][1]),inverse_diameter:f(&c["metadata"][i][4])}});

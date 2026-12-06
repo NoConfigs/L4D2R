@@ -3334,6 +3334,7 @@ dependencies = [
  "l4d2r-ivp",
  "l4d2r-xbox-link",
  "mimalloc",
+ "raw-window-handle",
  "serde_json",
  "steamworks",
  "zip",

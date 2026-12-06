@@ -156,7 +156,7 @@ mod tests{
     }
     #[test]
     fn owned_tree_topology_hash_slots_pruning_and_ordered_queries_match_without_reseeding(){
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-spatial-tree.json")).unwrap();let mut count=0;let mut candidates=0;
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-spatial-tree.json")).unwrap();let mut count=0;let mut candidates=0;
         for c in d["spatial_tree_controls"].as_array().unwrap(){let mut tree=Tree::new();assert_eq!(snapshot(&tree),c["initial"]);
             for e in c["events"].as_array().unwrap(){let id=e["element"].as_u64().unwrap() as usize;let action=e["action"].as_u64().unwrap();let mut found=Vec::new();
                 if action==1||action==2{tree.remove(id).unwrap();}

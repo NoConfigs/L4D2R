@@ -38,15 +38,15 @@ mod edge_controls{
     use l4d2_formats::phy::CompactEdge;
     #[test]
     fn native_terminal_vertex_edge_geometry_and_role_ownership(){
-        check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-edge.json"),false);
+        check(&crate::native_fixture("native-ivp-minimizer-edge.json"),false);
     }
     #[test]
     fn native_face_admission_selects_edges_vertices_and_boundaries(){
-        check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-face-edge.json"),true);
+        check(&crate::native_fixture("native-ivp-minimizer-face-edge.json"),true);
     }
     #[test]
     fn native_face_neighbours_leave_via_edge_pair_descent(){
-        check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-face-neighbor.json"),true);
+        check(&crate::native_fixture("native-ivp-minimizer-face-neighbor.json"),true);
     }
     fn check(raw:&str,face_admission:bool){
         let data:serde_json::Value=serde_json::from_str(raw).unwrap();

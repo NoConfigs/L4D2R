@@ -24,7 +24,6 @@ use crate::{
 };
 use bevy::prelude::*;
 use std::sync::{
-    Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -66,6 +65,8 @@ pub struct VersusMatch {
     /// Each survivor's furthest share of the escape route this half
     /// (slot 0: the human survivor; 1..: squad bots).
     pub progress: Vec<f32>,
+    pub chapter_progress: [Option<[f32; 4]>; 2],
+    pub chapter_limit: u32,
     /// The half's result and the real time it ended.
     pub ended: Option<(Outcome, f64)>,
     /// Survival Versus: this half's time survived.
@@ -85,7 +86,6 @@ static REACHED: AtomicBool = AtomicBool::new(false);
 pub fn survivors_reached() {
     REACHED.store(true, Ordering::Relaxed);
 }
-static HUD: Mutex<Option<String>> = Mutex::new(None);
 
 /// A mode with team rounds is being played offline or as host.
 pub fn active() -> bool {
@@ -93,14 +93,6 @@ pub fn active() -> bool {
         && !crate::game_modes::current().base.eq(&crate::game_modes::Base::Scavenge)
         && !crate::net_play::guest()
 }
-/// The score line for the HUD.
-pub fn hud_text() -> Option<String> {
-    if !active() {
-        return None;
-    }
-    HUD.lock().ok().and_then(|h| h.clone())
-}
-
 /// After a chapter restart: the second half puts us on the infected team.
 pub fn on_restart(state: &mut Match, spawns: u32) {
     swap_in(state, spawns, active());
@@ -119,13 +111,60 @@ fn swap_in(state: &mut Match, spawns: u32, active: bool) {
 /// Distance points for one survivor half: the map's points shared by the
 /// four survivors' progress along the route.
 pub fn distance_points(completion: u32, progress: &[f32]) -> u32 {
-    let share: f32 = progress.iter().take(4).map(|p| p.clamp(0., 1.)).sum::<f32>() / 4.;
-    (completion as f32 * share).round() as u32
+    (completion as f32 * team_distance(progress)).round() as u32
 }
-/// Health bonus for the survivors who made it: half their health plus a
-/// quarter of their temporary health.
-pub fn health_bonus(survivors: &[(f32, f32)]) -> u32 {
-    survivors.iter().map(|(h, t)| h.max(0.) / 2. + t.max(0.) / 4.).sum::<f32>().round() as u32
+pub(crate) fn team_distance(progress: &[f32]) -> f32 {
+    progress.iter().take(4).filter(|p| p.is_finite()).map(|p| p.clamp(0., 1.)).sum::<f32>() / 4.
+}
+fn distance_lanes(progress: &[f32]) -> [f32; 4] {
+    std::array::from_fn(|i| progress.get(i).copied().filter(|p| p.is_finite())
+        .unwrap_or(0.).clamp(0., 1.))
+}
+#[test]
+fn versus_score_lanes_track_each_survivor_and_skip_the_infected_player() {
+    let mut round = VersusMatch {
+        half: Half::Infected, progress: vec![0., 1., 0.7, 0.4, 0.2], ..default()
+    };
+    assert_eq!(round.board_lanes(), [1., 0.7, 0.4, 0.2]);
+    round.chapter_progress[1] = Some([1.; 4]);
+    assert_eq!(round.board_lanes(), [1.; 4]);
+}
+#[derive(Clone, Copy)]
+pub(crate) struct BoardSnapshot {
+    pub scores: [u32; 2],
+    pub limit: u32,
+    pub lanes: [f32; 4],
+}
+impl BoardSnapshot {
+    pub(crate) fn from_wire(v: &serde_json::Value) -> Option<Self> {
+        let s = v.get("scores")?.as_array()?;
+        let p = v.get("lanes")?.as_array()?;
+        let limit = v.get("limit")?.as_u64()?;
+        if s.len() != 2 || p.len() != 4 || limit > 10_000 { return None; }
+        let scores = [u32::try_from(s[0].as_u64()?).ok()?, u32::try_from(s[1].as_u64()?).ok()?];
+        let mut lanes = [0.; 4];
+        for (dst, value) in lanes.iter_mut().zip(p) {
+            let p = value.as_f64()?;
+            if !(0.0..=1.0).contains(&p) { return None; }
+            *dst = p as f32;
+        }
+        Some(Self { scores, limit: limit as u32, lanes })
+    }
+}
+impl VersusMatch {
+    pub(crate) fn board_snapshot(&self) -> BoardSnapshot {
+        BoardSnapshot { scores: self.scores, limit: self.chapter_limit, lanes: self.board_lanes() }
+    }
+    pub(crate) fn board_lanes(&self) -> [f32; 4] {
+        let current = usize::from(self.half == Half::Infected);
+        self.chapter_progress[current].unwrap_or_else(|| {
+            distance_lanes(self.progress.get(current..).unwrap_or(&[]))
+        })
+    }
+}
+/// Retail PC vs_survival_bonus defaults to 25 points per finisher.
+fn survival_bonus(finishers: usize) -> u32 {
+    25 * finishers.min(4) as u32
 }
 
 /// missions/campaignN.txt "modes" "versus" "<n>" "VersusCompletionScore"
@@ -210,9 +249,6 @@ fn rounds(
         if !vs.map.is_empty() {
             *vs = VersusMatch::default();
         }
-        if let Ok(mut h) = HUD.lock() {
-            *h = None;
-        }
         return;
     }
     let (Some(session), Some(mut state), Some(squad), Some(body)) = (session, state, squad, body) else { return };
@@ -243,6 +279,7 @@ fn rounds(
         *completion = Some((map.clone(), points));
     }
     let points = completion.as_ref().map_or(DEFAULT_COMPLETION, |c| c.1);
+    vs.chapter_limit = points;
     let survival_vs = crate::game_modes::current().survival_versus();
     let we_survive = vs.half == Half::Survivors;
 
@@ -346,15 +383,7 @@ fn rounds(
         }
     }
 
-    let side = if we_survive { "SURVIVORS" } else { "INFECTED" };
-    let line = if survival_vs {
-        format!("SURVIVAL VERSUS  half {}  you: {side}", vs.survived_halves.len() + 1)
-    } else {
-        format!("VERSUS  you {}  them {}  playing {side}", vs.scores[0], vs.scores[1])
-    };
-    if let Ok(mut h) = HUD.lock() {
-        *h = Some(line);
-    }
+
 }
 
 fn bots_reached(
@@ -426,9 +455,10 @@ fn end_half(
                 }
             }
         }
+        vs.chapter_progress[team] = Some(distance_lanes(&progress));
         let distance = distance_points(points, &progress);
         let bonus = if outcome == Outcome::Reached {
-            health_bonus(&survivors.iter().filter(|s| !s.dead && !s.incap).map(|s| (s.health, s.temporary)).collect::<Vec<_>>())
+            survival_bonus(survivors.iter().filter(|s| !s.dead && !s.incap).count())
         } else {
             0
         };
@@ -437,7 +467,7 @@ fn end_half(
         vs.halves.push(score);
         let who = if we_survive { "Your survivors" } else { "Their survivors" };
         vs.text = format!(
-            "{who} {}: {distance} distance + {bonus} health bonus = {score}. Score: you {} - them {}",
+            "{who} {}: {distance} distance + {bonus} survival bonus = {score}. Score: you {} - them {}",
             if outcome == Outcome::Reached { "made it" } else { "were overwhelmed" },
             vs.scores[0],
             vs.scores[1]
@@ -573,9 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn health_bonus_counts_health_and_a_quarter_of_temporary() {
-        assert_eq!(health_bonus(&[(100., 0.), (40., 20.)]), 50 + 20 + 5);
-        assert_eq!(health_bonus(&[]), 0);
+    fn versus_finishers_get_the_stock_25_points_each() {
+        assert_eq!(survival_bonus(4), 100);
+        assert_eq!(survival_bonus(2), 50);
+        assert_eq!(survival_bonus(0), 0);
     }
 
     #[test]

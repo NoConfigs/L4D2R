@@ -1,6 +1,10 @@
 //! Numeric object-hull motion budget in owned1010f960. The hull-manager
 //! threshold callbacks, rebase lists and broadphase graph remain separate.
 //! This component does not schedule native probe times from a recording.
+#[cfg(test)]
+thread_local!{pub static BUDGET_AUDIT:std::cell::RefCell<Option<Vec<serde_json::Value>>>=const{std::cell::RefCell::new(None)};}
+#[cfg(test)]
+pub fn audit_state(b:Budget)->serde_json::Value{serde_json::json!({"time":b.time,"rates":b.rates,"accumulated":b.accumulated,"predicted":b.predicted,"threshold":b.threshold})}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budget {
     pub time: f64,
@@ -48,7 +52,7 @@ mod tests {
     }
     #[test]
     fn native_motion_budgets_and_recheck_insertions_match_every_observed_call() {
-        let data: serde_json::Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hull-budget.json")).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&crate::native_fixture("native-ivp-hull-budget.json")).unwrap();
         let mut queued = 0;
         for c in data["cases"].as_array().unwrap() {
             let mut source = state(&c["before"]);

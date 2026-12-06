@@ -57,7 +57,7 @@ impl Poll {
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn data()->Value{serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-movement.json")).unwrap()}
+    fn data()->Value{serde_json::from_str(&crate::native_fixture("native-ivp-movement.json")).unwrap()}
     fn f(v:&Value)->f32{v.as_f64().unwrap() as f32}
     fn v(a:&Value)->Vec3{Vec3::new(f(&a[0]),f(&a[1]),f(&a[2]))}
     fn q(a:&Value)->[f32;4]{std::array::from_fn(|i|f(&a[i]))}

@@ -27,7 +27,7 @@ pub fn run(queue:&mut Queue,owner:usize,i:Input,mut sample:impl FnMut(usize,f64)
     use bevy::prelude::*;
     #[test]
     fn single_feature_call_matches_pending_keys_and_increments_once(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-queue.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-queue.json")).unwrap();
         let mut states_checked=0;let mut entries_checked=0;
         for c in data["cases"].as_array().unwrap(){
             let rows=c["states"].as_array().unwrap();

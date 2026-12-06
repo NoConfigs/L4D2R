@@ -50,7 +50,7 @@ pub fn finish(cores:&mut [Core],commit:bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-energy.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-energy.json")).unwrap()}
     fn v(a:&serde_json::Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32))}
     fn cores(row:&serde_json::Value)->Vec<Core> {
         parse(&row["cores"])
@@ -61,7 +61,7 @@ mod tests {
     }
     #[test]
     fn actual_native_normal_energy_gate_decisions_match() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-energy-gates.json")).unwrap();let mut decisions=0;let mut rejected=0;let mut empty=0;
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-energy-gates.json")).unwrap();let mut decisions=0;let mut rejected=0;let mut empty=0;
         for row in data["cases"].as_array().unwrap() {
             let before=parse(&row["before"]);let after=parse(&row["after"]);
             let decision=accepts(&before,&after,row["dt"].as_f64().unwrap() as f32,row["allowance"].as_f64().unwrap() as f32);

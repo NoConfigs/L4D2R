@@ -38,7 +38,7 @@ pub fn timestep(dt:f32,base:f64)->Result<Timestep,&'static str>{
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn corpus()->Value{serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-unit-state.json")).unwrap()}
+    fn corpus()->Value{serde_json::from_str(&crate::native_fixture("native-ivp-unit-state.json")).unwrap()}
     fn u(v:&Value)->u32{v.as_u64().unwrap() as u32}
     fn f(v:&Value)->f32{v.as_f64().unwrap() as f32}
     #[test]

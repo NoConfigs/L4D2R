@@ -503,7 +503,7 @@ fn tick(
                 sounds.play("Claw.HitFlesh", Some(squad.0[i].position));
             } else if logic
                 .as_mut()
-                .is_some_and(|l| l.pound_obstacle(body.feet, forward, &collision))
+                .is_some_and(|l| l.pound_obstacle(body.feet, forward, &collision, true))
             {
                 sounds.play("Claw.Hit", None);
             }

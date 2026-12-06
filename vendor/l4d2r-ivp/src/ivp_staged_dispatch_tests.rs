@@ -40,7 +40,7 @@ use serde_json::{Value,json};
     }
 
 pub fn verify(){
- let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-controller-dispatch.json")).unwrap();
+ let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-controller-dispatch.json")).unwrap();
  let run=|data:&Value|{let mut calls=vec![];let snapshots=replay_with_execution(data,|_,w,_|{w.reset_time().unwrap();},|_,_|{},|index,key,cores|{let kind=match key{ControllerKey::Base=>0,ControllerKey::Joint(id)=>id+1,_=>panic!("legacy native control has no contacts")};calls.push(json!({"action":index,"kind":kind,"dt_bits":(1f32/60.).to_bits(),"cores":cores}));});(snapshots,calls)};
  let actual=run(&data);assert_eq!(actual.1,*data["calls"].as_array().unwrap());for (i,row) in data["states"].as_array().unwrap().iter().enumerate(){assert_eq!(actual.0[i],row["registry"],"staged native dispatch action{i}");}
  let mut bad=data.clone();bad["calls"]=Value::Null;for row in bad["states"].as_array_mut().unwrap(){row["registry"]=Value::Null;row["controllers"]=Value::Null;}assert_eq!(actual,run(&bad));

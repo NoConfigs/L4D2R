@@ -59,7 +59,10 @@ impl<'a> Discovery<'a>{
  #[cfg(test)]
  pub fn far_snapshot(&self,object:usize)->serde_json::Value{
   let mut rows=vec![];
-  for (&id,&delta) in &self.far{
+  // Native capture walks the object hull list. Birth-ID order only happened
+  // to agree when each object pair had a single ordinary descriptor.
+  for id in self.world.callback_hull_state(object).1{
+   let delta=self.far[&id];
    let keys=self.world.distance_keys(id).unwrap();let entry=self.entry_read(id);
    if let Some(side)=entry.key.slots.iter().position(|&o|o==object){let g=entry.contact.query.geometry.unwrap();rows.push(serde_json::json!({"objects":entry.key.slots,"flags":entry.contact.flags&0x3fffffff,"frame":entry.contact.query.frame,"key":keys[side].to_bits(),"geometry":[g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]}));}
   }
@@ -102,7 +105,7 @@ impl<'a> Discovery<'a>{
   let size=registered.keys().next_back().unwrap().checked_add(1).ok_or("compact discovery object arena overflow")?;
   let mut descriptors=(0..size).map(|_|bounds::Object::new(0,0,true,0.,[0.;3])).collect::<Vec<_>>();
   for (&id,o) in &registered{let b=bodies[o.core];descriptors[id]=bounds::Object::new(o.core,b.object_flags,b.flags&2!=0,o.core_radius,b.current.position.to_array());descriptors[id].body.linear=o.cached_motion[0];descriptors[id].body.angular=o.cached_motion[1];}
-  let motion=registered.iter().map(|(&id,o)|(id,crate::ivp_minimizer::owner::Properties{radius:o.core_radius,inverse_diameter:(2.*o.core_radius).recip(),angular_speed:0.,angular_bound:o.cached_motion[1],sweep_axis:bevy::prelude::Vec3::X})).collect();
+  let motion=registered.iter().map(|(&id,o)|(id,crate::ivp_minimizer::owner::Properties{linear_bound:o.cached_motion[0],radius:o.core_radius,inverse_diameter:(2.*o.core_radius).recip(),angular_speed:0.,angular_bound:o.cached_motion[1],sweep_axis:bevy::prelude::Vec3::X})).collect();
   Ok(Self{world:bounds::World::new(descriptors,order,dt)?,objects:registered,order:order.to_vec(),motion,far:BTreeMap::new(),coarse:BTreeMap::new(),locations:BTreeMap::new(),ledges,dt})
  }
  ///100eb7d0 visits each unit core and its objects backwards after movement
@@ -127,6 +130,11 @@ impl<'a> Discovery<'a>{
  /// notification. Keep both flag caches current without rebuilding queries.
  pub fn sync_active_flags(&mut self,id:usize,flags:u32,cache:&mut WorldCache)->Result<(),&'static str>{
   if !self.objects.contains_key(&id)||(flags&255)==0||(flags&255)>3{return Err("invalid active object flag copy");}
+  self.world.set_flags(id,flags);cache.set_flags(id,flags)
+ }
+ /// Constraint-listener registration changes no movement or collision shape.
+ pub fn sync_listener_flags(&mut self,id:usize,flags:u32,cache:&mut WorldCache)->Result<(),&'static str>{
+  if !self.objects.contains_key(&id)||(cache.object_inputs(id)?.2^flags)&!0x1000!=0{return Err("invalid joint-listener flag copy");}
   self.world.set_flags(id,flags);cache.set_flags(id,flags)
  }
  pub fn notify_wake(&mut self,id:usize,clock:Clock,cached_motion:[f32;2],bodies:&mut[Body],cache:&mut WorldCache,lifecycle:&mut dyn Lifecycle)->Result<Vec<bounds::Request>,&'static str>{
@@ -282,8 +290,8 @@ impl<'a> Discovery<'a>{
    let objects=self.order.iter().rev().copied().filter(|id|self.objects[id].core==core).collect::<Vec<_>>();
    for id in objects{
     let o=self.objects[&id];let (axis,speed,bound)=crate::ivp_motion::rotation_sweep(delta,motion.rotation,motion.inverse_dt,o.core_angular_radius);
-    self.motion.insert(id,crate::ivp_minimizer::owner::Properties{radius:o.core_radius,inverse_diameter:(2.*o.core_radius).recip(),angular_speed:speed,angular_bound:bound,sweep_axis:axis});
     let linear=crate::ivp_bounds::speed(bevy::prelude::Vec3::from_array(b.linear[..3].try_into().unwrap()));
+    self.motion.insert(id,crate::ivp_minimizer::owner::Properties{linear_bound:linear,radius:o.core_radius,inverse_diameter:(2.*o.core_radius).recip(),angular_speed:speed,angular_bound:bound,sweep_axis:axis});
     self.objects.get_mut(&id).unwrap().cached_motion=[linear,bound];
     predictions.push(bounds::Prediction{object:id,center:b.prediction.sample(clock.time,crate::ivp_motion::ObjectFrame{shift:None,rotation:None}).position.to_array(),linear,angular:bound});
    }

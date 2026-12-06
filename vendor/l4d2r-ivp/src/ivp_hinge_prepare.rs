@@ -94,7 +94,7 @@ mod tests {
     use serde_json::{Value, json};
     #[test]
     fn native_initial_hinge_geometry_rebuilds_all_five_rows_bias_and_inverse() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-initial.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-initial.json")).unwrap();
         let f = |v: &Value| f32::from_bits(v.as_u64().unwrap() as u32);
         let mut count = 0; let mut offset_cores = 0; let mut static_cores = 0;
         for (index, call) in data["calls"].as_array().unwrap().iter().enumerate() {

@@ -1,13 +1,13 @@
 //! Rescue closets (info_survivor_rescue): a survivor bot that has been
 //! dead for rescue_min_dead_time (60 s) comes back inside a closet near the
-//! team that nobody can see, alive with 50 health and a single pistol. It
+//! team that nobody can see, alive with configurable health (50 by default) and a single pistol. It
 //! waits there, calling for help, until a teammate opens the closet door
 //! (or, for a closet without a door, walks up to it with a clear view).
 //!
-//! The cvar names and defaults below are retail's (rescue_min_dead_time 60,
-//! rescue_distance 750). The closet choice (nearest unseen closet within
-//! rescue_distance of a living survivor) and the freeing rule are a
-//! reconstruction, not matched against server.dll.
+//! The death wait and voice cadence use retail cvars. Its Director searches
+//! by NAV path length and flow; this rewrite still uses a provisional
+//! straight-line search for nearby unseen closets. The release rule is also
+//! a reconstruction, not retail parity.
 //!
 //! Only the local game rescues: offline play, where every bot belongs to
 //! this machine. A dead human player still restarts the chapter as before.
@@ -22,11 +22,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Retail rescue_min_dead_time: seconds dead before a closet rescue.
 pub const MIN_DEAD_TIME: f32 = 60.;
-/// Retail rescue_distance (750 units): how near a living survivor a closet
-/// must be to take a dead teammate.
-pub const RESCUE_DISTANCE: f32 = 750. * UNIT;
-/// Health a rescued survivor comes back with.
-pub const RESCUE_HEALTH: f32 = 50.;
+/// Provisional straight-line radius, not retail's rescue_distance cvar
+/// (which measures team progress past a corpse).
+const CLOSET_SEARCH_RADIUS: f32 = 750. * UNIT;
 /// A door belongs to a closet when its hinge is this near the line from the
 /// rescue spot to its eye position.
 const DOOR_RANGE: f32 = 80. * UNIT;
@@ -35,8 +33,24 @@ const DOOR_OPEN: f32 = 0.1;
 /// Without a door, a teammate this near the eye position (with a clear
 /// view) lets the survivor out.
 const REACH: f32 = 72. * UNIT;
-/// Seconds between calls for help while trapped.
-const CALL_INTERVAL: f32 = 8.;
+const CALL_DELAY: f32 = 1.;
+const CALL_INTERVAL: f32 = 6.;
+
+fn timing_cvar(name: &str, fallback: f32, minimum: f32) -> f32 {
+    crate::source_commands::cvar(name)
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= minimum)
+        .unwrap_or(fallback)
+}
+
+fn advance_call(remaining: &mut f32, dt: f32, repeat: impl FnOnce() -> f32) -> bool {
+    *remaining -= dt;
+    if *remaining > 0. {
+        return false;
+    }
+    *remaining = repeat();
+    true
+}
 
 /// Squad slots waiting in a closet (bit per index).
 static TRAPPED: AtomicU32 = AtomicU32::new(0);
@@ -104,7 +118,7 @@ pub fn closet_door(closet: &Closet, doors: &[(usize, Vec3)]) -> Option<usize> {
 }
 
 /// The closet a dead survivor comes back in: unoccupied, shut, within
-/// RESCUE_DISTANCE of a living survivor, unseen by all of them; the one
+/// the provisional search radius of a living survivor, unseen by all; the one
 /// nearest the team.
 pub fn choose(
     closets: &[Closet],
@@ -119,19 +133,19 @@ pub fn choose(
         .filter(|(i, _)| !occupied.get(*i).copied().unwrap_or(false))
         .filter_map(|(i, c)| {
             let near = living.iter().map(|p| p.distance(c.spot)).fold(f32::INFINITY, f32::min);
-            (near <= RESCUE_DISTANCE).then_some((i, c, near))
+            (near <= CLOSET_SEARCH_RADIUS).then_some((i, c, near))
         })
         .filter(|(_, c, _)| !open(c) && !seen(c))
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(i, _, _)| i)
 }
 
-/// Back in the game inside a closet: alive, 50 health, a single pistol and
+/// Back in the game inside a closet: alive, configured health, a single pistol and
 /// nothing else.
-pub fn rescue(state: &mut Match, rules: &Rules) {
+fn rescue(state: &mut Match, rules: &Rules, health: f32) {
     state.resuscitate();
     let fresh = Match::new(&rules.pistol);
-    state.health = RESCUE_HEALTH;
+    state.health = health;
     state.primary = None;
     state.pistol = fresh.pistol;
     state.carried = None;
@@ -213,9 +227,14 @@ pub fn update(
         }
         c.dead_for[i] = if m.state.dead { c.dead_for[i] + dt } else { 0. };
     }
+    let min_dead_time = if squad.0.iter().any(|m| m.state.dead) {
+        timing_cvar("rescue_min_dead_time", MIN_DEAD_TIME, 0.)
+    } else {
+        MIN_DEAD_TIME
+    };
     let eligible: Vec<usize> = (0..n)
         .filter(|&i| {
-            c.dead_for[i] >= MIN_DEAD_TIME
+            squad.0[i].state.dead && c.dead_for[i] >= min_dead_time
                 && !crate::game_state::kicked(i)
                 && !crate::game_state::remote(i)
                 && !squad.0[i].state.infected
@@ -271,9 +290,7 @@ pub fn update(
             println!("Rescue closet: {} let out", squad.0[i].model);
             continue;
         }
-        c.call[i] -= dt;
-        if c.call[i] <= 0. {
-            c.call[i] = CALL_INTERVAL;
+        if advance_call(&mut c.call[i], dt, || timing_cvar("rescue_yell_interval", CALL_INTERVAL, 0.01)) {
             crate::source_dialogue::request(
                 &crate::source_dialogue::talker_name(&squad.0[i].model),
                 "CallForRescue",
@@ -291,18 +308,18 @@ pub fn update(
                 *o = true;
             }
         }
-        let seen = |k: &Closet| eyes.iter().any(|e| e.distance(k.eye) <= RESCUE_DISTANCE && clear(*e, k.eye));
+        let seen = |k: &Closet| eyes.iter().any(|e| e.distance(k.eye) <= CLOSET_SEARCH_RADIUS && clear(*e, k.eye));
         let Some(at) = choose(&list, &occupied, &feet, door_open, seen) else { break };
         let k = list[at];
         let member = &mut squad.0[i];
-        rescue(&mut member.state, &rules);
+        rescue(&mut member.state, &rules, crate::source_commands::survivor_respawn_health());
         member.position = k.spot;
         member.vertical = 0.;
         member.revive_time = 0.;
         member.aim = k.facing;
         c.inside[i] = Some(at);
         c.dead_for[i] = 0.;
-        c.call[i] = 1.;
+        c.call[i] = timing_cvar("rescue_yell_delay", CALL_DELAY, 0.);
         set_trapped(i, true);
         println!("Rescue closet: {} waits at {:?}", member.model, k.spot / UNIT);
     }
@@ -341,12 +358,21 @@ mod tests {
         let first = closets[0];
         let second = closets[1];
         assert_eq!(choose(&closets, &[false; 4], &team, |k: &Closet| *k == second, |k: &Closet| *k == first), Some(2));
-        // Beyond rescue_distance (750 units) of every survivor: none.
+        // Beyond the provisional search radius of every survivor: none.
         assert_eq!(choose(&closets[3..], &[false], &team, none, none), None);
         assert_eq!(choose(&closets, &[false; 4], &[], none, none), None);
     }
     #[test]
-    fn rescue_brings_back_fifty_health_and_a_single_pistol() {
+    fn calls_for_rescue_after_one_second_then_every_six_seconds() {
+        let mut remaining = CALL_DELAY;
+        assert!(!advance_call(&mut remaining, 0.75, || panic!("too early")));
+        assert!(advance_call(&mut remaining, 0.25, || CALL_INTERVAL));
+        assert!(!advance_call(&mut remaining, 5.75, || panic!("too early")));
+        assert!(advance_call(&mut remaining, 0.25, || CALL_INTERVAL));
+        assert_eq!(remaining, 6.);
+    }
+    #[test]
+    fn rescue_brings_back_configured_health_and_a_single_pistol() {
         let pistol = crate::game_state::tests_weapon();
         let rules = Rules { weapons: Default::default(), pistol };
         let mut s = Match::new(&rules.pistol);
@@ -358,9 +384,9 @@ mod tests {
         s.throwable = Some("weapon_molotov".into());
         s.revives = 2;
         s.black_white = true;
-        rescue(&mut s, &rules);
+        rescue(&mut s, &rules, 72.);
         assert!(!s.dead && !s.incap && !s.black_white);
-        assert_eq!(s.health, RESCUE_HEALTH);
+        assert_eq!(s.health, 72.);
         assert_eq!(s.revives, 0);
         assert!(s.primary.is_none() && !s.medkit && !s.pills && !s.defibrillator && s.throwable.is_none());
         assert_eq!(s.slot, 2);

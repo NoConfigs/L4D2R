@@ -65,7 +65,7 @@ mod tests{
     use l4d2_formats::phy::CompactEdge;
     #[test]
     fn native_general_selection_planes_and_complete_ordinary_descents(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-minimizer-general.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-minimizer-general.json")).unwrap();
         assert_eq!(data["cases"].as_array().unwrap().len(),3456);
         for (n,c) in data["cases"].as_array().unwrap().iter().enumerate(){
             let word=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let float=|v:&serde_json::Value|f32::from_bits(word(v));

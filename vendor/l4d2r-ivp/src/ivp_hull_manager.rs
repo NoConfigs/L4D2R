@@ -79,7 +79,7 @@ impl Manager {
         while at!=NONE {let e=&mut self.entries[at as usize];e.key-=amount;at=e.next;}
         self.budget.threshold-=amount;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-diagnostics"))]
     pub fn ordered_keys(&self)->Vec<(u16,usize,u32)>{
         let mut out=vec![];let mut at=self.head;
         while at!=NONE{let e=&self.entries[at as usize];out.push((at,e.owner,e.key.to_bits()));at=e.next;}
@@ -196,7 +196,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> serde_json::Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hull-lifecycle.json")).unwrap() }
+    fn fixture() -> serde_json::Value { serde_json::from_str(&crate::native_fixture("native-ivp-hull-lifecycle.json")).unwrap() }
     fn state(m: &Manager) -> serde_json::Value {
         let mut entries = Vec::new(); let mut at = m.head;
         while at != NONE {

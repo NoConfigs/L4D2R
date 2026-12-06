@@ -4,7 +4,7 @@ use crate::ivp_minimizer::owner::{Properties,Schedule};
 use l4d2_formats::phy::{CompactTopology,CompactEdge,TriangleHeader};
 #[test]
 fn pending_psi_controller_membership_event_and_hull_ownership_match_native(){
- let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-pending-psi.json")).unwrap();
+ let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-pending-psi.json")).unwrap();
  let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));
  let mut counts=[0usize;6];let mut changes=[0usize;4];let mut tested_binding_error=false;
  for c in d["cases"].as_array().unwrap(){
@@ -29,7 +29,7 @@ fn pending_psi_controller_membership_event_and_hull_ownership_match_native(){
   let mut entry=Entry{key:Pair{slots:[0,1],ledges:[0,0]},contact:Contact::new([0,1],w(&c["input_flags"]),0.02).unwrap(),recursive:None};
   let t=&c["timing"];owner.counter=w(&t["counter_before"]);
   let config=crate::ivp_distance_schedule::Config{targets:std::array::from_fn(|j|f(&t["targets"][j])),slow_gate:f(&t["slow_gate"]),time_scale:f(&t["time_scale"]),gap:f(&t["gap"])};
-  let properties=std::array::from_fn(|j|{let p=&t["metadata"][j];Properties{radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
+  let properties=std::array::from_fn(|j|{let p=&t["metadata"][j];Properties{linear_bound:f(&p["linear_speed"]),radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
   let budgets=std::array::from_fn(|j|{let p=&t["metadata"][j];crate::ivp_distance_schedule::Budget{time:f64::from_bits(p["budget_time"].as_u64().unwrap()),flags:w(&p["budget_flags"]),rates:std::array::from_fn(|k|f(&p["rates"][k])),accumulated:std::array::from_fn(|k|f(&p["accumulated"][k]))}});
   let (update,result)=entry.initialize_ordinary_owned(&mut owner,id,[false,false],&mut cache,clock,&mut bodies,[&convexes[0],&convexes[1]],std::array::from_fn(|k|f(&c["gravity"][k])),Schedule{deadline:f64::from_bits(t["deadline"].as_u64().unwrap()),dt:f(&c["dt"]),delay:255,config,face_epsilon:f(&t["face_epsilon"]),properties,budgets,allow_far:false}).unwrap_or_else(|e|panic!("case{} ordinary: {e}",c["id"]));
   counts[0]+=usize::from(entry.contact.flags&0xc000!=0);
@@ -64,7 +64,7 @@ fn pending_psi_controller_membership_event_and_hull_ownership_match_native(){
    let mut members=std::array::from_fn::<_,2,_>(|j|controllers[j].is_some()&&r["input_member"]==true);let mut adds=[0u32;2];let mut removes=[0u32;2];
    for j in 0..2{if let Some(threshold)=controllers[j]{let mut controller=ownership::controllers::Controller::new(j,threshold,false).unwrap();if members[j]{controller.change(id,[0,1],true,|_,_|Ok(())).unwrap();}controller.listen(2,0).unwrap();owner.controllers.insert(controller).unwrap();}}
    for j in 0..2{owner.hulls[j].budget.predicted=f(&r["metadata"][j]["predicted"]);}
-   let properties=std::array::from_fn(|j|{let p=&r["metadata"][j];Properties{radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
+   let properties=std::array::from_fn(|j|{let p=&r["metadata"][j];Properties{linear_bound:f(&p["linear_speed"]),radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:Vec3::from_array(std::array::from_fn(|k|f(&p["axis"][k])))}});
    if !tested_binding_error{
     let flags=bodies[0].object_flags;bodies[0].object_flags|=0x1000;
     assert!(entry.refresh_pending_psi_registered(&mut owner,id,&mut cache,clock,&mut bodies,[&convexes[0],&convexes[1]],f(&c["dt"]),std::array::from_fn(|k|f(&c["gravity"][k])),properties,|_,_,_|panic!("invalid binding delivered a callback"),0.).is_err());

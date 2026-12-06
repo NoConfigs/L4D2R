@@ -179,11 +179,11 @@ mod tests{
     use l4d2_formats::phy::CompactEdge;
     #[test]
     fn native_nonparallel_edge_pair_setup_routing_and_geometry(){
-        check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-edge-edge.json"),false);
+        check(&crate::native_fixture("native-ivp-minimizer-edge-edge.json"),false);
     }
     #[test]
     fn native_parallel_sampling_coordinates_distances_and_ordinary_queries(){
-        check(include_str!("../../../../tools/fixtures/native-ivp-minimizer-parallel-sampling.json"),true);
+        check(&crate::native_fixture("native-ivp-minimizer-parallel-sampling.json"),true);
     }
     fn check(raw:&str,parallel:bool){
         let data:serde_json::Value=serde_json::from_str(raw).unwrap();

@@ -30,7 +30,7 @@ mod tests {
     use super::*;
     use bevy::prelude::*;
     use crate::ivp_contact::{Core,Row,accumulate};
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-history.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-history.json")).unwrap()}
     fn f(v:&serde_json::Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(a:&serde_json::Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&a[i])))}
     fn history(link:&serde_json::Value)->History {History {force:f(&link["force"]),counter:link["counter"].as_i64().unwrap() as i16}}
@@ -42,7 +42,7 @@ mod tests {
         use crate::ivp_contact::{assemble,normalize,gaussian,validate_fast,NormalSystem};
         use crate::ivp_energy::{self,Core as EnergyCore};
         let data=fixture();
-        let lifetime:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-lifetime.json")).unwrap();
+        let lifetime:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-lifetime.json")).unwrap();
         let mut groups=0;let mut fallbacks=0;let mut pushes=0;let mut empty=0;
         for case in data["cases"].as_array().unwrap().iter().filter(|c|c["step"].as_i64().unwrap()>=0) {
             let before=lifetime["cases"].as_array().unwrap().iter().find(|c|c["capture"]==case["capture"]&&c["model"]==case["model"]&&c["operation"]=="sort"&&c["sequence"].as_u64()==Some(case["sequence"].as_u64().unwrap()*2)).unwrap();

@@ -157,10 +157,31 @@ pub fn accumulate(cores:&mut [Core],row:Row,impulse:f32) {
     }
 }
 
+///1011c160 ordinary pushes also run100f0c50 on each participating endpoint.
+pub fn accumulate_limited(cores:&mut [Core],row:Row,impulse:f32,limits:&[Vec2])->Result<(),&'static str>{
+    if limits.len()!=cores.len()||limits.iter().any(|v|!v.is_finite()||v.min_element()<=0.)
+        ||row.bodies.into_iter().flatten().any(|i|i>=cores.len())||row.bodies[0].is_some()&&row.bodies[0]==row.bodies[1]{return Err("invalid limited contact push");}
+    accumulate(cores,row,impulse);
+    for id in row.bodies.into_iter().flatten(){crate::ivp_public_velocity::limit_contact_core(&mut cores[id],limits[id]);}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-normal-contacts.json")).unwrap()}
+    #[test]
+    fn native_normal_pushes_cap_current_and_pending_vectors(){
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-normal-push-caps.json")).unwrap();
+        let vec=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f32::from_bits(v[i].as_u64().unwrap() as u32)));
+        for case in data["cases"].as_array().unwrap(){
+            let mut cores:Vec<_>=(0..2).map(|i|{let b=&case["before"][i];Core{inverse_mass:f32::from_bits(case["inverse_mass"][i].as_u64().unwrap() as u32),inverse_inertia:vec(&case["inverse_inertia"][i]),linear:vec(&b["linear"]),angular:vec(&b["angular"]),pending_linear:vec(&b["pending_linear"]),pending_angular:vec(&b["pending_angular"])}}).collect();
+            let row=Row{bodies:std::array::from_fn(|i|case["active"][i].as_bool().unwrap().then_some(i)),normal:vec(&case["normal"]),jacobian:std::array::from_fn(|i|vec(&case["jacobians"][i])),gap:0.};
+            let limits=Vec2::from_array(std::array::from_fn(|i|f32::from_bits(case["limits"][i].as_u64().unwrap() as u32)));
+            accumulate_limited(&mut cores,row,f32::from_bits(case["impulse"].as_u64().unwrap() as u32),&[limits;2]).unwrap();
+            for (i,c) in cores.iter().enumerate(){for (name,value) in [("linear",c.linear),("angular",c.angular),("pending_linear",c.pending_linear),("pending_angular",c.pending_angular)]{assert_eq!(serde_json::json!(value.to_array().map(f32::to_bits)),case["after"][i][name],"case{} body{i} {name}",case["id"]);}}
+        }
+    }
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-normal-contacts.json")).unwrap()}
     fn v(a:&serde_json::Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32))}
     fn parse(rows:&[serde_json::Value])->(Vec<Core>,Vec<Row>) {
         let mut cores=vec![];let mut keys=vec![];let mut out=vec![];
@@ -177,7 +198,7 @@ mod tests {
         }
         (cores,out)
     }
-    fn solver_fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-normal-solver.json")).unwrap()}
+    fn solver_fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-normal-solver.json")).unwrap()}
     fn system(value:&serde_json::Value)->NormalSystem {
         let floats=|key:&str|value[key].as_array().unwrap().iter().map(|v|v.as_f64().unwrap() as f32).collect();
         NormalSystem{matrix:floats("matrix"),rhs:floats("rhs")}

@@ -1692,6 +1692,38 @@ fn swipe_mode(mode: usize, delta: Vec2, height: f32) -> Option<usize> {
     Some((mode + if delta.x < 0. { 1 } else { MODES.len() - 1 }) % MODES.len())
 }
 
+/// When clicking back into a paused Windows game, a button press can be
+/// delivered without a fresh CursorMoved event before UI hit testing.
+#[cfg(windows)]
+pub(crate) fn refresh_activation_click(
+    frontend: Res<Frontend>,
+    mut focused: MessageReader<bevy::window::WindowFocused>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut windows: Query<(&mut Window, &bevy::window::RawHandleWrapper)>,
+) {
+    use raw_window_handle::RawWindowHandle;
+    #[repr(C)]
+    struct Point { x: i32, y: i32 }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(window: isize, point: *mut Point) -> i32;
+    }
+    for event in focused.read() {
+        if !event.focused || !frontend.in_menu() || !mouse.just_pressed(MouseButton::Left) {
+            continue;
+        }
+        let Ok((mut window, handle)) = windows.get_mut(event.window) else { continue };
+        let RawWindowHandle::Win32(handle) = handle.get_window_handle() else { continue };
+        if !window.focused { continue; }
+        let mut p = Point { x: 0, y: 0 };
+        // Use the clicked game's client coordinates, never another window's.
+        if unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(handle.hwnd.get(), &mut p) != 0 } {
+            window.set_physical_cursor_position(Some(bevy::math::DVec2::new(p.x as f64, p.y as f64)));
+        }
+    }
+}
+
 pub fn update(
     mut commands: Commands,
     mut frontend: ResMut<Frontend>,
@@ -2148,6 +2180,22 @@ pub fn update(
                 }
             }
             ButtonAction::Start | ButtonAction::LobbyStart => {
+                let mode = crate::game_modes::find(&crate::game_modes::menu_mode_name(frontend.mode))
+                    .unwrap_or_default();
+                if mode.versus_rules() && !forced_start
+                    && game_lobby.as_ref().is_none_or(|l| l.members.len() < 2)
+                {
+                    queue.play("Menu.Deny", None);
+                    if let Some(l) = game_lobby.as_mut() {
+                        l.chat.push(crate::game_chat::ChatLine {
+                            prefix: String::new(), name: String::new(),
+                            text: "Versus needs at least two players. Invite someone to the lobby.".into(),
+                            team: crate::game_chat::Team::Survivor,
+                            notice: true, at: now,
+                        });
+                    }
+                    continue;
+                }
                 // The game starts with the players in the lobby; it closes
                 // (an online session stays up for chat).
                 if let Some(l) = game_lobby.as_mut() {

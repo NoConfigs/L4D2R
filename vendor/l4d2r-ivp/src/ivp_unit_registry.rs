@@ -423,13 +423,13 @@ mod tests{
     }
     #[test]
     fn native_immediate_activation_retains_deferred_wake_ownership(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-queued-immediate-wake.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-queued-immediate-wake.json")).unwrap();
         let actual=replay(&data);assert_eq!(actual.len(),16);
         for (index,(actual,expected)) in actual.iter().zip(data["states"].as_array().unwrap()).enumerate(){assert_eq!(actual,&expected["registry"],"queued immediate action{index}");}
     }
     #[test]
     fn native_unit_lists_pending_wakes_and_constraint_regrouping_are_source_owned(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-unit-registry.json")).unwrap();let actual=replay(&data);
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-unit-registry.json")).unwrap();let actual=replay(&data);
         for (i,(a,b)) in actual.iter().zip(data["states"].as_array().unwrap()).enumerate(){assert_eq!(a,&b["registry"],"action{i}: {}",b["action"]);}
         assert_eq!(actual.len(),115);
         let mut perturbed=data.clone();for row in perturbed["states"].as_array_mut().unwrap(){row["registry"]=serde_json::json!({"wrong_expected_state":true});}
@@ -437,7 +437,7 @@ mod tests{
     }
     #[test]
     fn native_wider_unit_windows_preserve_shared_poll_ownership(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-unit-wide.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-unit-wide.json")).unwrap();
         assert_eq!(data["states"].as_array().unwrap().iter().map(|s|s["registry"]["active"].as_array().unwrap().len()).max(),Some(6));
         let actual=replay(&data);
         for (i,(a,b)) in actual.iter().zip(data["states"].as_array().unwrap()).enumerate(){assert_eq!(a,&b["registry"],"wide action{i}: {}",b["action"]);}
@@ -450,7 +450,7 @@ mod tests{
     fn native_unit_owned_resets_select_predictors_and_hulls_without_recorded_memberships(){
         use crate::{ivp_registered_reset::Bodies,ivp_motion::{Prediction,ObjectFrame},ivp_hull_budget::Budget,ivp_world_cache::Context};
         use bevy::prelude::Vec3;
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-unit-reset.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-unit-reset.json")).unwrap();
         let mut resets=0;let mut touched=0;let mut untouched=0;
         let mut check=|r:&Registry,world:&mut crate::ivp_event_world::World,index:usize|{
             let before=&data["states"][index-1]["clocks"];let after=&data["states"][index]["clocks"];
@@ -495,7 +495,7 @@ mod tests{
 
     #[test]
     fn native_controller_references_priorities_and_rebuild_ties_are_source_owned(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-controller-registry.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-controller-registry.json")).unwrap();
         let run=|data:&serde_json::Value|{
             let mut controllers=vec![];let mut visits=vec![];
             let registry=replay_observed(data,|_,w,_|{w.reset_time().unwrap();},|r,_|{controllers.push(r.controller_snapshot());visits.push(r.active_reset_visits());});
@@ -520,7 +520,7 @@ mod tests{
 
     #[test]
     fn native_live_controller_dispatch_matches_owned_units_and_movement_classification_order(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-controller-dispatch.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-controller-dispatch.json")).unwrap();
         let run=|data:&serde_json::Value|{
             let mut calls=vec![];
             let snapshots=replay_with_execution(data,|_,world,_|{world.reset_time().unwrap();},|_,_|{},|index,key,cores|{

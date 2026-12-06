@@ -236,7 +236,7 @@ pub fn solve_owned_normal(a:&[f32],b:&[f32],warm:usize)->Option<Vec<f32>> {
 
 #[test]
 fn controlled_native_recovery_states_match() {
-    let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recovery.json")).unwrap();
+    let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-recovery.json")).unwrap();
     let mut count=0;let mut failed=0;
     for case in data["cases"].as_array().unwrap() {
         let before=&case["before"];let after=&case["after"];
@@ -262,7 +262,7 @@ fn controlled_native_recovery_states_match() {
 }
 #[test]
 fn ordinary_native_constrained_fallback_solves() {
-    let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-constrained-fallback.json")).unwrap();let mut passed=0;
+    let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-constrained-fallback.json")).unwrap();let mut passed=0;
     for case in data["cases"].as_array().unwrap() {
         let floats=|key:&str|case["before"][key].as_array().unwrap().iter().map(|v|v.as_f64().unwrap() as f32).collect::<Vec<_>>();
         let a=floats("matrix");let b=floats("rhs");let n=b.len();let warm=case["warm_start"].as_u64().unwrap() as usize;
@@ -281,9 +281,9 @@ fn ordinary_native_constrained_fallback_solves() {
 fn native_normal_pipeline_reconstructs_all_physical_pushes() {
     use crate::ivp_contact::{Core,Row,NormalSystem,assemble,normalize,gaussian,validate_fast,accumulate};
     use bevy::prelude::Vec3;
-    let normal:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-normal-contacts.json")).unwrap();
-    let selected:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-normal-solver.json")).unwrap();
-    let fallback:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-constrained-fallback.json")).unwrap();
+    let normal:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-normal-contacts.json")).unwrap();
+    let selected:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-normal-solver.json")).unwrap();
+    let fallback:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-constrained-fallback.json")).unwrap();
     let same=|a:&serde_json::Value,b:&serde_json::Value|a["model"]==b["model"] && a["step"]==b["step"] && a["floor_angles_source"].as_array().unwrap().iter().zip(b["floor_angles_source"].as_array().unwrap()).all(|(a,b)|a.as_f64()==b.as_f64());
     let vector=|a:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32));
     let mut push_count=0;let mut fallback_count=0;
@@ -341,11 +341,47 @@ fn native_normal_pipeline_reconstructs_all_physical_pushes() {
 
 #[test]
 fn late_native_fallback_controls_match_owned_matrices(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-late-fallback.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-late-fallback.json")).unwrap();
     for c in d["cases"].as_array().unwrap(){
         let floats=|key:&str|c["before"][key].as_array().unwrap().iter().map(|v|v.as_f64().unwrap() as f32).collect::<Vec<_>>();
         let actual=solve_owned_normal(&floats("matrix"),&floats("rhs"),c["warm_start"].as_u64().unwrap() as usize).unwrap();
         let expected=c["after"]["solution"].as_array().unwrap().iter().map(|v|v.as_f64().unwrap() as f32).collect::<Vec<_>>();
         assert_eq!(actual,expected,"{} step{}",c["model"],c["step"]);
+    }
+}
+
+// Case 2: feed the retail capture's normalized inputs directly to the solver,
+// excluding upstream contact assembly and downstream application of impulses.
+#[test]
+fn compound_case2_active_set_with_native_inputs() {
+    let matrix = [
+        0x3f13d68e_u32, 0xbe466453_u32, 0x3e6b2eb7_u32, 0xbe90fe5e_u32,
+        0xbee33d00_u32, 0x3eda5fcb_u32, 0xbeb118c0_u32, 0x3d8830dd_u32,
+        0xbe466453_u32, 0x3f134bb1_u32, 0xbe9267c1_u32, 0x3e6a5b4f_u32,
+        0x3d967210_u32, 0xbeb0a87d_u32, 0x3eda6f36_u32, 0xbee104c4_u32,
+        0x3e6b2eb7_u32, 0xbe9267c1_u32, 0x3f29ecdf_u32, 0x3e1b47fa_u32,
+        0xbee7a964_u32, 0xbe195e73_u32, 0xbf2a3559_u32, 0x3d6615b7_u32,
+        0xbe90fe5e_u32, 0x3e6a5b52_u32, 0x3e1b47fa_u32, 0x3f2afd3c_u32,
+        0x3d7b2a9b_u32, 0xbf2af6d8_u32, 0xbe1c7697_u32, 0xbee87be9_u32,
+        0xbee33d00_u32, 0x3d967210_u32, 0xbee7a964_u32, 0x3d7b2a97_u32,
+        0x3f2ad533_u32, 0xbd816b7b_u32, 0x3ee83ace_u32, 0x3e20cd90_u32,
+        0x3eda5fcb_u32, 0xbeb0a87c_u32, 0xbe195e73_u32, 0xbf2af6d6_u32,
+        0xbd816b77_u32, 0x3f800000_u32, 0x3e655645_u32, 0x3ee86cce_u32,
+        0xbeb118be_u32, 0x3eda6f35_u32, 0xbf2a3559_u32, 0xbe1c7698_u32,
+        0x3ee83ace_u32, 0x3e655643_u32, 0x3f7ee88f_u32, 0xbd6152b8_u32,
+        0x3d8830dd_u32, 0xbee104c4_u32, 0x3d6615b7_u32, 0xbee87be9_u32,
+        0x3e20cd8f_u32, 0x3ee86cce_u32, 0xbd6152bc_u32, 0x3f2a9a6a_u32,
+    ].map(f32::from_bits);
+    let rhs = [
+        0x3a771a88_u32, 0x3be72857_u32, 0x3f7bc871_u32, 0x3f800000_u32,
+        0x3f7d99cc_u32, 0xbb8ff7ac_u32, 0x3ae6ca9b_u32, 0x3f7965ce_u32,
+    ].map(f32::from_bits);
+    let expected = [
+        0x41148e96_u32, 0x40aa4fd1_u32, 0x3e5cebd6_u32, 0x415d83eb_u32,
+        0x00000000_u32, 0x00000000_u32, 0x407e875d_u32, 0x415c9e10_u32,
+    ].map(f32::from_bits);
+    let actual = solve_owned_normal(&matrix, &rhs, 6).expect("case 2 active-set solve");
+    for (index, (&actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "impulse {index}: {actual} vs {expected}");
     }
 }

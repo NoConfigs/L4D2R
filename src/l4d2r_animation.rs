@@ -141,6 +141,33 @@ struct GoreMotion {
     pose: Vec<XMat>,
     root: Transform,
 }
+/// Animation sees simulation motion, not the small, frame-rate-dependent
+/// steps of the interpolated draw transform.
+#[derive(Default)]
+struct SurvivorMotionSample {
+    last: Option<(f64, Vec3)>,
+    velocity: Vec3,
+}
+impl SurvivorMotionSample {
+    fn sample(&mut self, tick_time: f64, position: Vec3) -> Vec3 {
+        if let Some((last, from)) = self.last {
+            if tick_time == last {
+                return self.velocity;
+            }
+            let dt = tick_time - last;
+            let displacement = position - from;
+            // A warp, chapter reset, or a stale observation is not a stride.
+            // The 1 m limit matches the companion interpolation reset.
+            self.velocity = if dt > 0. && dt <= 0.25 && displacement.length_squared() <= 1. {
+                displacement / dt as f32
+            } else {
+                Vec3::ZERO
+            };
+        }
+        self.last = Some((tick_time, position));
+        self.velocity
+    }
+}
 #[derive(Default)]
 struct Playback {
     ik: crate::studio_ik::Context,
@@ -162,6 +189,7 @@ struct Playback {
     rate: f32,
     looping: bool,
     motion_velocity: Vec3,
+    survivor_motion_sample: SurvivorMotionSample,
     locomotion_sequence: usize,
     locomotion_clock: f32,
     sequence: usize,
@@ -510,6 +538,16 @@ fn common_lean(lean: f32, transform: &Transform, velocity: Vec3, previous: Vec3,
 /// Common infected playback rate (InfectedBody update, server 103f5c30):
 /// 1, unless the actor moves faster than the sequence's ground speed at the
 /// current blend while on the ground; then speed / ground speed, at most 12.
+fn animation_phase(clock: f32, duration: f32, looping: bool) -> f32 {
+    if duration <= 0. {
+        0.
+    } else if looping {
+        (clock / duration).rem_euclid(1.)
+    } else {
+        (clock / duration).clamp(0., 1.)
+    }
+}
+
 fn common_playback_rate(speed: f32, ground_speed: f32, grounded: bool) -> f32 {
     if grounded && ground_speed > 0. && speed > ground_speed {
         (speed / ground_speed).min(12.)
@@ -678,6 +716,30 @@ fn angle_normalize(a: f32) -> f32 {
     if a > 180. { a - 360. } else { a }
 }
 /// Source yaw (degrees) of a Bevy-space direction.
+fn survivor_ladder_rate(velocity: Vec3) -> f32 {
+    velocity.y.abs() / crate::collision::UNIT * 0.01
+}
+
+fn survivor_fading_feet(
+    sk: &Skeleton,
+    sequence: usize,
+    clock: f32,
+    looping: bool,
+    weight: f32,
+    params: &[(&str, f32)],
+) -> Vec<l4d2_formats::anim::IkRule> {
+    sk.ik_rules(sequence, clock, looping, params).into_iter()
+        // SELF targets are local to the actor. Do not re-latch old world
+        // contacts, or let a fading clip release a live ground contact.
+        .filter(|r| r.kind == 1 && sk.ik_chains.get(r.chain)
+            .is_some_and(|c| c.name.eq_ignore_ascii_case("lfoot") || c.name.eq_ignore_ascii_case("rfoot")))
+        .filter_map(|mut r| {
+            r.weight *= weight;
+            (r.weight > 0.0001).then_some(r)
+        })
+        .collect()
+}
+
 fn source_yaw(v: Vec3) -> f32 {
     (-v.z).atan2(v.x).to_degrees()
 }
@@ -809,7 +871,8 @@ impl SurvivorAnimState {
         let eye = source_yaw(input.aim);
         let pitch = (-input.aim.y).atan2(input.aim.xz().length()).to_degrees();
         if !self.initialized {
-            *self = Self { initialized: true, eye_yaw: eye, goal_feet: eye, feet_yaw: eye, ..std::mem::take(self) };
+            *self = Self { initialized: true, eye_yaw: eye, eye_changed: input.now,
+                goal_feet: eye, feet_yaw: eye, ..std::mem::take(self) };
         }
         if (eye - self.eye_yaw).abs() > 1e-3 {
             self.eye_changed = input.now;
@@ -3245,6 +3308,54 @@ mod merge_tests {
         }
     }
     #[test]
+    #[ignore = "requires the installed retail models and local running trace"]
+    fn audit_retail_run_cycle_with_native_pose_parameters() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).unwrap());
+        let rows = std::fs::read_to_string(
+            "local-research/animation-parity-20261205/fixes/retail-running.log",
+        ).expect("record native running before the rate audit");
+        let mut compared = 0;
+        for name in ["mechanic", "producer", "coach"] {
+            let model = format!("models/survivors/survivor_{name}.mdl");
+            let sk = Skeleton::load_with(&model, |p| assets.borrow_mut().read(p).ok()).unwrap();
+            let mut previous: Option<(f32, usize, f32, f32, f32, f32)> = None;
+            let mut errors = [0f32; 2];
+            let mut count = 0;
+            for row in rows.lines() {
+                let c: Vec<_> = row.split_whitespace().collect();
+                if c.len() < 16 || c[0] != "PAIR" || c[4] != model { continue; }
+                let n = |i: usize| c[i].parse::<f32>().expect("bad retail trace number");
+                let (t, seq, phase, speed, x, y) =
+                    (n(2), c[5].parse::<usize>().unwrap(), n(6), n(7), n(14) * 2. - 1., n(15) * 2. - 1.);
+                if let Some((pt, ps, pp, pv, px, py)) = previous {
+                    let dt = t - pt;
+                    if seq == ps && speed >= 170. && pv >= 170. && (0.028..0.038).contains(&dt) {
+                        if let Some(s) = sk.sequences().get(seq).filter(|s| s.activity_name.starts_with("ACT_RUN")) {
+                            let dur = sk.sequence_anim(seq).map_or(0., |i| sk.anims()[i].duration());
+                            let dp = if s.looping() { (phase - pp).rem_euclid(1.) } else { phase - pp };
+                            if dp > 0. && dp < 0.1 && dur > 0. {
+                                for (i, (mx, my)) in [(px, py), (x, y)].into_iter().enumerate() {
+                                    let expected = sk.sequence_rate_scale_params(seq, &[("move_x", mx), ("move_y", my)]) / dur;
+                                    errors[i] += (expected - dp / dt).powi(2);
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                previous = Some((t, seq, phase, speed, x, y));
+            }
+            if count > 0 {
+                println!("RETAIL CPS {name}: {count} checks, RMS previous/current blend {:.5}/{:.5} cycles per second",
+                    (errors[0] / count as f32).sqrt(), (errors[1] / count as f32).sqrt());
+            }
+            compared += count;
+        }
+        assert!(compared >= 20, "not enough comparable retail samples");
+    }
+
+    #[test]
     fn survivor_translation_prefers_injured_then_calm_variants() {
         let names = |base, class, limping, calm| survivor_activity_names(base, class, "RIFLE", limping, calm);
         assert_eq!(names("RUN", "weapon_rifle", true, true)[0], "ACT_RUN_INJURED_RIFLE");
@@ -3504,6 +3615,28 @@ mod merge_tests {
         assert!(turned > 5., "helpers are driven by their control bones");
     }
     #[test]
+    fn survivor_motion_uses_full_steps_and_ignores_teleports() {
+        let mut s = SurvivorMotionSample::default();
+        let dt = 1. / 30.;
+        let position = |t: f64| Vec3::new(t as f32 * 5., 0., 0.);
+        assert_eq!(s.sample(0., position(0.)), Vec3::ZERO);
+        for tick in 1..=4 {
+            let now = dt * tick as f64;
+            for _render_frame in 0..5 {
+                assert!((s.sample(now, position(now)).x - 5.).abs() < 1e-4);
+            }
+        }
+        assert_eq!(s.sample(dt * 5., position(dt * 4.)), Vec3::ZERO);
+        assert_eq!(s.sample(dt * 6., Vec3::X * 8.), Vec3::ZERO);
+        assert_eq!(s.sample(0., Vec3::ZERO), Vec3::ZERO);
+        // Ladder playback uses vertical speed; it must not receive the
+        // horizontal-only vector used for the walk/run animation decision.
+        let climb = s.sample(dt, Vec3::Y * (dt as f32 * 2.54));
+        assert!((survivor_ladder_rate(climb) - 1.).abs() < 0.00001);
+        assert_eq!(survivor_ladder_rate(s.sample(dt * 2., Vec3::Y * (dt as f32 * 2.54))), 0.);
+    }
+
+    #[test]
     fn turned_survivor_foot_locks_keep_the_authored_knees() {
         let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
         if !root.exists() {
@@ -3520,6 +3653,12 @@ mod merge_tests {
         };
         let authored = sk.pose_sequence_params(seq, 0.4, true, &values);
         let rules = sk.ik_rules(seq, 0.4, true, &values);
+        let full = survivor_fading_feet(&sk, seq, 0.4, true, 1., &values);
+        let quarter = survivor_fading_feet(&sk, seq, 0.4, true, 0.25, &values);
+        assert!(!full.is_empty() && full.len() == quarter.len());
+        assert!(full.iter().zip(quarter).all(|(a,b)| a.chain == b.chain
+            && (b.weight - a.weight * 0.25).abs() < 0.00001));
+        assert!(survivor_fading_feet(&sk, seq, 0.4, true, 0., &values).is_empty());
         assert!(rules.iter().any(|r| r.kind == 1 && r.bone.is_none()), "foot locks are model-space IK_SELF rules");
         // The pose turned to the feet yaw, as the animation update does.
         let turn = XMat::from_rotation_z(40f32.to_radians());
@@ -3544,6 +3683,22 @@ mod merge_tests {
         let stale = solve(&rules);
         for side in ["L", "R"] {
             assert!((knee(&fixed, side) - knee(&authored, side)).abs() < 0.5, "{side}: {} vs {}", knee(&fixed, side), knee(&authored, side));
+        }
+        // Test the actual foot and toe rotations, not only knee positions:
+        // a yaw-only change in the character cannot change local ankle twist.
+        let mut neutral = authored.clone();
+        crate::studio_ik::Context::default().apply(
+            &sk, &mut neutral, &rules, &Transform::default(),
+            &crate::collision::Collision::default(), true,
+        );
+        for side in ["L", "R"] {
+            for name in ["Foot", "Toe0"] {
+                let bone = sk.bone_index(&format!("ValveBiped.Bip01_{side}_{name}")).unwrap();
+                let expected = turn * neutral[bone];
+                let (_, a, _) = expected.to_scale_rotation_translation();
+                let (_, b, _) = fixed[bone].to_scale_rotation_translation();
+                assert!(a.angle_between(b).to_degrees() < 1., "{side} {name} changed orientation under yaw");
+            }
         }
         // Unturned targets (the old behaviour) drag the feet and bend the knees.
         assert!(["L", "R"].iter().any(|s| (knee(&stale, s) - knee(&authored, s)).abs() > 2.));
@@ -4387,6 +4542,7 @@ pub fn update(
         &ViewVisibility,
         Option<&crate::game::CompanionGun>,
         Option<&GpuSkin>,
+        Has<NoFrustumCulling>,
     )>,
     mut sounds: Option<ResMut<crate::game_audio::Queue>>,
     targets: Query<&crate::game::Body>,
@@ -4571,7 +4727,12 @@ pub fn update(
         let displacement = (transform.translation - p.position) * Vec3::new(1., 0., 1.);
         // Physics advances at 30Hz; rendering can advance much faster. A
         // render frame without a physics step must not flip running to idle.
-        if p.initialized && ai.contains(entity) && dt > 0. {
+        if let Some(c) = companion.filter(|c| !crate::game_state::remote(c.0)) {
+            let member = &squad.0[c.0];
+            let tick = fixed.as_ref().map_or(state.elapsed as f64, |t| t.elapsed_secs_f64());
+            p.motion_velocity = p.survivor_motion_sample.sample(tick, member.position);
+            p.motion_speed = p.motion_velocity.xz().length();
+        } else if p.initialized && ai.contains(entity) && dt > 0. {
             // AI specials are render-interpolated (special_infected::ai::
             // SmoothPose): they move every frame, not once per tick.
             let blend = 1. - (-dt / 0.1f32).exp();
@@ -4690,10 +4851,13 @@ pub fn update(
                     aim: member.aim,
                     airborne: member.vertical.abs() > 1.,
                     crouched: member.state.remote_crouch,
-                    // Retail bots press walk to reposition (85 units/s) and run
-                    // to catch up; the rewrite bot only has its speed.
-                    walking: (p.motion_velocity * Vec3::new(1., 0., 1.)).length() / 0.0254
-                        <= SURVIVOR_WALK_SPEED + 5.,
+                    // Retail uses IN_SPEED, not current speed. A run can be
+                    // slow while accelerating, turning or brushing a wall.
+                    walking: if crate::game_state::remote(c.0) {
+                        p.motion_speed / 0.0254 <= SURVIVOR_WALK_SPEED + 5.
+                    } else {
+                        s.walk_flag
+                    },
                     limping,
                     max_run_speed: if limping { SURVIVOR_LIMP_RUN_SPEED } else { SURVIVOR_RUN_SPEED },
                     aim_yaw: survivor_aim_target(c.0, &squad, &state, player_feet)
@@ -5064,7 +5228,13 @@ pub fn update(
             if pinned {
                 if !p.activity.starts_with("hunter_victim") {
                     p.clock = 0.;
-                    p.activity = "hunter_victim_fall".into();
+                    // A standing retail victim is already in the pinned
+                    // pose on contact. The long collapse is for an incap.
+                    p.activity = if companion.is_some_and(|c| squad.0[c.0].state.incap) {
+                        "hunter_victim_fall".into()
+                    } else {
+                        "hunter_victim_idle".into()
+                    };
                 } else if p.activity == "hunter_victim_fall" && p.clock >= duration {
                     p.clock = 0.;
                     p.activity = "hunter_victim_idle".into();
@@ -5457,7 +5627,7 @@ pub fn update(
         } else if companion.is_some_and(|c| squad.0[c.0].state.ladder_pose.is_some()) {
             // Retail survivor cycle rate on a ladder (client 102822d0):
             // |vertical speed| * 0.01, so a stopped climber holds its pose.
-            p.motion_velocity.y.abs() / 0.0254 * 0.01
+            survivor_ladder_rate(p.motion_velocity)
         } else {
             1.
         };
@@ -5563,14 +5733,11 @@ pub fn update(
                             first <= at && last > at
                         };
                         if event.event == 5004 && crossed {
-                            queue.play(
-                                event.options.clone(),
-                                if enemy.is_some() {
-                                    Some(transform.translation)
-                                } else {
-                                    None
-                                },
-                            );
+                            if enemy.is_some() {
+                                queue.play_infected(entity, event.options.clone(), transform.translation);
+                            } else {
+                                queue.play(event.options.clone(), None);
+                            }
                         }
                     }
                 }
@@ -5602,7 +5769,13 @@ pub fn update(
         }
         p.position = transform.translation;
         p.initialized = true;
-        let continuous = enemy.is_some_and(|e| e.health > 0. && matches!(e.reaction, 0 | 3))
+        // Do not wrap a one-shot special launch/impact back to its
+        // first frame while the action is still holding its end pose.
+        let force_enemy_loop = enemy.is_some_and(|e| e.health > 0. && matches!(e.reaction, 0 | 3))
+            && !(ai.contains(entity) && matches!(p.activity.as_str(),
+                "ACT_JUMP" | "ACT_TERROR_HUNTER_LUNGE" | "ACT_TERROR_HUNTER_POUNCE"
+                    | "ACT_TERROR_HUNTER_LANDING_HARD" | "ACT_TERROR_SLAM_GROUND"));
+        let continuous = force_enemy_loop
             || companion.is_some()
                 && !survivor_dead
                 && !matches!(
@@ -5755,8 +5928,21 @@ pub fn update(
             } else {
                 sk.ik_rules(sequence, p.clock, looping, &parameters)
             };
-            for &(seq, time, _, _) in &gestures {
-                ik_rules.append(&mut sk.ik_rules(seq, time, false, &parameters));
+            if survivor_motion.is_some() {
+                // The old animation still contributes to the blended pose.
+                // Let its foot targets fade with that same pose instead of
+                // snapping the ankles to the new animation on the first frame.
+                for &(seq, clock, looping, weight) in &fading {
+                    ik_rules.extend(survivor_fading_feet(sk, seq, clock, looping, weight, &parameters));
+                }
+            }
+            for &(seq, time, _, weight) in &gestures {
+                let mut rules = sk.ik_rules(seq, time, false, &parameters);
+                if survivor_motion.is_some() {
+                    for rule in &mut rules { rule.weight *= weight; }
+                    rules.retain(|rule| rule.weight > 0.0001);
+                }
+                ik_rules.append(&mut rules);
             }
             // Model-space IK targets (IK_SELF rules without a reference bone,
             // e.g. the survivor foot locks) are authored in the frame retail
@@ -5826,6 +6012,39 @@ pub fn update(
         } else {
             p.ragdoll = None;
             p.death_low = None;
+        }
+        // Opt-in per-frame evidence for matching retail sequence/cycle traces.
+        // Keep the trace distinct from the older survivor foot-placement probe.
+        static ACTOR_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if (companion.is_some() || enemy.is_some()) && *ACTOR_TRACE.get_or_init(||
+            std::env::args().any(|a| a == "--audit-actor-frames"))
+        {
+            let s = &sk.sequences()[sequence];
+            let duration = sk.sequence_anim(sequence).map_or(0., |i| sk.anims()[i].duration());
+            let phase = animation_phase(p.clock, duration, looping);
+            let (yaw, _, _) = transform.rotation.to_euler(EulerRot::YXZ);
+            let pose_value = |key| parameters.iter().find(|&&(name, _)| name == key)
+                .map_or(0., |&(_, value)| value);
+            println!("ACTORFRAME {:.6} {} {} {} {} {:.7} {:.3} {:.3} {:.6} {:.6} {:.6}",
+                time.elapsed_secs(), entity.to_bits(), path, sequence, s.label, phase,
+                speed / crate::collision::UNIT, yaw.to_degrees(), p.rate,
+                pose_value("move_x"), pose_value("move_y"));
+        }
+        static FRAME_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if companion.is_some() && *FRAME_TRACE.get_or_init(||
+            std::env::args().any(|a| a == "--audit-survivor-frames"))
+        {
+            let duration = sk.sequence_anim(sequence).map_or(0., |i| sk.anims()[i].duration());
+            let phase = animation_phase(p.clock, duration, looping);
+            let foot = |side: &str| sk.bone_index(&format!("ValveBiped.Bip01_{side}_Foot"))
+                .and_then(|i| pose.get(i))
+                .map_or(Vec3::ZERO, |m| {
+                    let x = m.w_axis.truncate();
+                    transform.transform_point(Vec3::new(x.x, x.z, -x.y) * crate::collision::UNIT)
+                });
+            println!("SURVFRAME {:.5} {} {} {:.5} feet={:.3} L={:?} R={:?}",
+                time.elapsed_secs(), path, sk.sequences()[sequence].label,
+                phase, p.survivor.feet_yaw, foot("L"), foot("R"));
         }
         p.last_pose = pose.clone();
         poses.insert(
@@ -5960,7 +6179,8 @@ pub fn update(
     let freeze = *FREEZE.get_or_init(|| std::env::args().any(|a| a == "--profile-freeze-skin"));
     static CPU_SKIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let cpu_skin = *CPU_SKIN.get_or_init(|| std::env::args().any(|a| a == "--profile-cpu-skin"));
-    for (entity, draw, mesh, visible, gun, gpu) in &draws {
+    let legacy_frame_updates = crate::performance::legacy_frame_updates();
+    for (entity, draw, mesh, visible, gun, gpu, uncullable) in &draws {
         if freeze {
             continue;
         }
@@ -6043,7 +6263,9 @@ pub fn update(
                         DynamicSkinnedMeshBounds,
                     ));
                 }
-                if !roots.get(draw.root).is_ok_and(|r| r.4.is_some()) {
+                if (uncullable || legacy_frame_updates)
+                    && !roots.get(draw.root).is_ok_and(|r| r.4.is_some())
+                {
                     commands.entity(entity).remove::<NoFrustumCulling>();
                 }
                 continue;
@@ -6062,8 +6284,10 @@ pub fn update(
                 r.2.is_some_and(|c| squad.0[c.0].state.dead) || r.3.is_some_and(|e| e.health <= 0.)
             });
             if dying {
-                commands.entity(entity).insert(NoFrustumCulling);
-            } else if !view && gun.is_none() {
+                if !uncullable || legacy_frame_updates {
+                    commands.entity(entity).insert(NoFrustumCulling);
+                }
+            } else if (uncullable || legacy_frame_updates) && !view && gun.is_none() {
                 commands.entity(entity).remove::<NoFrustumCulling>();
             }
         }

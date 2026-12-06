@@ -194,7 +194,7 @@ mod tests{
     #[test]
     fn native_sphere_candidate_radius_controls_match_including_equality(){
         use bevy::prelude::*;
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-query.json")).unwrap();
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-query.json")).unwrap();
         for c in d["controls"].as_array().unwrap(){
             let point=Vec3::from_array(std::array::from_fn(|k|f32::from_bits(c["point"][k].as_u64().unwrap() as u32)));
             let radius=f32::from_bits(c["radius"].as_u64().unwrap() as u32);
@@ -206,7 +206,7 @@ mod tests{
     #[test]
     fn owned_sphere_closest_query_matches_native_cache_geometry(){
         use bevy::prelude::*;
-        let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-geometry.json")).unwrap();
+        let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-geometry.json")).unwrap();
         let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
         let vector=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|k|f(&v[k])));
         for c in d["cases"].as_array().unwrap(){
@@ -232,9 +232,9 @@ mod tests{
     fn check(include_cold_start:bool,initial:bool,continuous:bool){
         let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");if !root.exists(){return;}
         let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();
-        let mut d:serde_json::Value=serde_json::from_str(if initial{include_str!("../../../tools/fixtures/native-ivp-minimizer-startup.json")}else{include_str!("../../../tools/fixtures/native-ivp-minimizer.json")}).unwrap();
+        let mut d:serde_json::Value=serde_json::from_str(&if initial{crate::native_fixture("native-ivp-minimizer-startup.json")}else{crate::native_fixture("native-ivp-minimizer.json")}).unwrap();
         if continuous{
-            let startup:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-minimizer-startup.json")).unwrap();
+            let startup:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-minimizer-startup.json")).unwrap();
             let cases=d["cases"].as_array().unwrap().iter().filter(|c|c["mode"]=="drop").map(|c|{
                 let initial=startup["cases"].as_array().unwrap().iter().find(|i|i["model"]==c["model"]).unwrap();assert_eq!(initial["compact_bindings"],c["compact_bindings"]);
                 let mut result=c.clone();let mut events=initial["events"].as_array().unwrap().clone();events.extend(c["events"].as_array().unwrap().iter().cloned());

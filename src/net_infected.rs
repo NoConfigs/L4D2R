@@ -1034,7 +1034,13 @@ fn own_player(
         match m.get("k").and_then(Value::as_str) {
             Some("dmg") => {
                 let amount = m.get("a").and_then(Value::as_f64).unwrap_or(0.) as f32;
-                state.damage(amount);
+                if m.get("common").and_then(Value::as_bool) == Some(true)
+                    && !crate::xbox_link::joined_xbox()
+                {
+                    state.common_claw_damage(amount);
+                } else {
+                    state.damage(amount);
+                }
                 if debug() {
                     println!("Net infected: the host's infected hit us for {amount}");
                 }

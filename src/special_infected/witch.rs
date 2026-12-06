@@ -1323,7 +1323,7 @@ pub(crate) fn tick(
         let music = voice + 1;
         for effect in witch.think(&perception) {
             match effect {
-                Effect::Sound(name) => queue.play(name, Some(feet)),
+                Effect::Sound(name) => queue.play_infected(entity, name, feet),
                 Effect::Voice(name) => sound(&mut queue, name, Some(feet), voice),
                 Effect::Music(name) => {
                     // Music::Update plays the bride's own rage cue.

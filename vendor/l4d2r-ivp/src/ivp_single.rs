@@ -74,7 +74,7 @@ pub fn respond_cached(cores:&mut [Core],axes:Axes,inverse:f32,history:&mut Histo
 mod tests {
     use super::*;
     use bevy::prelude::*;
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-single.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-single.json")).unwrap()}
     fn f(v:&serde_json::Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(a:&serde_json::Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&a[i])))}
     fn core(c:&serde_json::Value)->Core {Core {inverse_mass:f(&c["inverse_mass"]),inverse_inertia:v(&c["inverse_inertia"]),linear:v(&c["linear"]),angular:v(&c["angular"]),pending_linear:v(&c["pending_linear"]),pending_angular:v(&c["pending_angular"])}}

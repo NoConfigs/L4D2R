@@ -341,6 +341,18 @@ impl Navigation {
         };
         Some(from == to || graph.route(from, to).is_some())
     }
+    /// Do not accept a pickup whose planned route drops below the starting
+    /// floor, even when the pickup itself is back on that floor.
+    pub(crate) fn survivor_path_above(&self, from: Vec3, to: Vec3, floor: f32) -> Option<bool> {
+        let graph = self.graph.as_ref()?.lock().ok()?;
+        graph.query_team.set(1);
+        let floor_z = source(Vec3::Y * floor).z;
+        Some(graph.path_points(source(from), source(to)).is_some_and(|points| {
+            points.iter().all(|p| {
+                p.pos.z >= floor_z && p.ladder_top.is_none_or(|end| end.z >= floor_z)
+            })
+        }))
+    }
     pub fn toward(&mut self, id: usize, position: Vec3, target: Vec3, dt: f32) -> Vec3 {
         self.toward_actor(Actor::Survivor(id), position, target, dt)
     }

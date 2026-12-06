@@ -96,7 +96,7 @@ mod tests {
         "order":m.order().entries().iter().map(|e|e.id).collect::<Vec<_>>(),"objects":m.objects(),"cores":m.cores()}))}
     #[test]
     fn native_shared_groups_own_core_unit_controller_vectors_across_edits_and_removal() {
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-shared-group-registry.json")).unwrap();let mut states=0;
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-shared-group-registry.json")).unwrap();let mut states=0;
         for case in data["cases"].as_array().unwrap() {
             let s=case["scenario"].as_u64().unwrap() as usize;
             let objects=(0..7).map(|id|Object{id,core:id,fixed:fixed(s,id)}).collect::<Vec<_>>();

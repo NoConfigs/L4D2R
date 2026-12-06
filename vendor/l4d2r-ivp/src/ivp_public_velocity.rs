@@ -7,6 +7,17 @@ fn length(v:[f32;3],limit:f32)->(f32,bool){let mut rounded=0f32;let mut less=0u8
 #[cfg(not(any(target_arch="x86",target_arch="x86_64")))]
 fn length(_: [f32;3],_:f32)->(f32,bool){(0.,false)}
 fn clip(v:&mut[f32;4],limit:f32){let (len,_)=length([v[0],v[1],v[2]],limit);if limit<len{let factor=limit/len;for x in &mut v[..3]{*x*=factor;}}}
+///100f0c50 after an ordinary contact endpoint push. The final angular branch
+/// intentionally tests pending LINEAR length, as the native wrapper does.
+pub fn limit_contact_core(core:&mut crate::ivp_contact::Core,limits:Vec2){
+ let mut linear=core.linear.extend(0.).to_array();let mut pending_linear=core.pending_linear.extend(0.).to_array();
+ let mut angular=core.angular.extend(0.).to_array();let mut pending_angular=core.pending_angular.extend(0.).to_array();
+ clip(&mut linear,limits.x);clip(&mut pending_linear,limits.x);clip(&mut angular,limits.y);
+ let (len,exceeded)=length([pending_linear[0],pending_linear[1],pending_linear[2]],limits.y);
+ if exceeded{let factor=limits.y/len;for x in &mut pending_angular[..3]{*x*=factor;}}
+ core.linear=Vec3::from_array(linear[..3].try_into().unwrap());core.pending_linear=Vec3::from_array(pending_linear[..3].try_into().unwrap());
+ core.angular=Vec3::from_array(angular[..3].try_into().unwrap());core.pending_angular=Vec3::from_array(pending_angular[..3].try_into().unwrap());
+}
 pub fn assign(body:&mut Body,limits:Vec2,linear:Option<Vec3>,angular:Option<Vec3>)->Result<(),&'static str>{
     if body.flags&2!=0{return Ok(());}
     if !cfg!(any(target_arch="x86",target_arch="x86_64")){return Err("native public velocity arithmetic backend unavailable");}

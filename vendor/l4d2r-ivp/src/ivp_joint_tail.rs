@@ -107,7 +107,7 @@ mod tests {
     }
     #[test]
     fn native_public_actions_counters_and_all_rescue_commands_match_across_steps() {
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-tail.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-group-tail.json")).unwrap();
         let calls=data["calls"].as_array().unwrap();let mut total=0;let mut commands=0;let mut rejected=0;
         for case in data["cases"].as_array().unwrap() {
             let scenario=case["scenario"].as_u64().unwrap();

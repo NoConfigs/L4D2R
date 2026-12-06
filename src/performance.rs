@@ -381,6 +381,11 @@ pub fn setup(mut commands: Commands, camera: Single<Entity, With<crate::game::Vi
         FpsOverlay,
     ));
 }
+/// A/B switch for the retail FPS benchmark. Read process arguments only once.
+pub(crate) fn legacy_frame_updates() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::args().any(|a| a == "--profile-legacy-frame-updates"))
+}
 pub fn display(
     time: Res<Time<Real>>,
     settings: Res<DisplaySettings>,
@@ -403,14 +408,20 @@ pub fn display(
         .iter_mut()
         .filter(|_| !cinematic.as_ref().is_some_and(|c| c.active))
     {
-        if let Projection::Perspective(p) = &mut *camera {
-            p.fov = world_fov;
+        if legacy_frame_updates()
+            || matches!(&*camera, Projection::Perspective(p) if p.fov != world_fov)
+        {
+            if let Projection::Perspective(p) = &mut *camera {
+                p.fov = world_fov;
+            }
         }
     }
     let fov = viewmodel_vertical_fov(settings.viewmodel_fov);
     for mut camera in &mut cameras {
-        if let Projection::Perspective(p) = &mut *camera {
-            if p.fov != fov {
+        if legacy_frame_updates()
+            || matches!(&*camera, Projection::Perspective(p) if p.fov != fov)
+        {
+            if let Projection::Perspective(p) = &mut *camera {
                 p.fov = fov;
             }
         }
@@ -426,14 +437,20 @@ pub fn display(
         }
     }
     for (kind, mut label) in &mut labels {
-        let (name, enabled) = if kind.0 {
-            ("VSYNC", settings.vsync)
-        } else {
-            ("SHOW FPS", settings.show_fps)
+        let next = match (kind.0, if kind.0 { settings.vsync } else { settings.show_fps }) {
+            (true, true) => "VSYNC: ON",
+            (true, false) => "VSYNC: OFF",
+            (false, true) => "SHOW FPS: ON",
+            (false, false) => "SHOW FPS: OFF",
         };
-        let next = format!("{name}: {}", if enabled { "ON" } else { "OFF" });
-        if label.0 != next {
-            label.0 = next;
+        if legacy_frame_updates() {
+            let allocated = next.to_owned();
+            if label.0 != allocated {
+                label.0 = allocated;
+            }
+        } else if label.0 != next {
+            label.0.clear();
+            label.0.push_str(next);
         }
     }
     sample.elapsed += time.delta_secs_f64();

@@ -10,6 +10,7 @@
 //!   at once, so neither cutouts nor their gibs appear (infected_gore).
 //! - No fatal-blast gibbing (10405d90): blasts ragdoll the body whole; with
 //!   no wounds that is what the rewrite does too.
+//! - Dead infected visuals are hidden immediately; death events still run.
 //! - No blood: the client blood sprays/drops (100f1940, 100f2980, 1022f380)
 //!   and the headshot burst (server 10404c10) are skipped (bullet_impacts).
 //! - No Boomer limb chunks (client 10224210 spawns exploded_boomer_* only
@@ -44,6 +45,21 @@ pub fn toggle() -> bool {
         eprintln!("Could not save game options: {error}");
     }
     next
+}
+
+/// Presentation only: let death effects, scoring and network replication run
+/// normally, but do not render the infected's corpse in Low Violence.
+pub fn hide_infected_bodies(
+    mut enemies: bevy::prelude::Query<(&crate::game::Enemy, &mut bevy::prelude::Visibility)>,
+) {
+    if !on() {
+        return;
+    }
+    for (enemy, mut visibility) in &mut enemies {
+        if enemy.health <= 0. && *visibility != bevy::prelude::Visibility::Hidden {
+            *visibility = bevy::prelude::Visibility::Hidden;
+        }
+    }
 }
 
 /// The menu label: "LOW VIOLENCE: ON/OFF".

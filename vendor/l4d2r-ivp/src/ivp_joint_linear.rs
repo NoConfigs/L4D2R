@@ -135,7 +135,7 @@ mod tests {
     use serde_json::{Value, json};
     #[test]
     fn native_cached_anchor_impulses_match_all_dynamic_static_and_disabled_packet_bits() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-linear.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-linear.json")).unwrap();
         let f = |v: &Value| f32::from_bits(v.as_u64().unwrap() as u32);
         let vector = |v: &Value| std::array::from_fn(|i| f(&v[i]));
         let mut active = 0; let mut disabled = 0; let mut static_skips = 0;
@@ -181,7 +181,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn native_anchor_geometry_and_both_solve_orders_match_displaced_mass_centre_packets() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-linear-prepare.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-joint-linear-prepare.json")).unwrap();
         let f = |v: &Value| f32::from_bits(v.as_u64().unwrap() as u32);
         let vector = |v: &Value| std::array::from_fn(|i| f(&v[i]));
         let mut prepared = 0; let mut initial = 0; let mut offset = 0;

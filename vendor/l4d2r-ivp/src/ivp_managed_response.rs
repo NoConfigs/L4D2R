@@ -75,7 +75,7 @@ struct Contact {features:[Feature;2],retained:RetainedContact,friction:f32,mode:
 #[derive(Clone)]
 pub struct ResponseWorld {
     managed:Managed,bodies:Bodies,objects:BTreeMap<u64,Object>,contacts:BTreeMap<u64,Contact>,object_materials:BTreeMap<u64,i32>,materials:Option<crate::ivp_material_backend::ContactMaterials>,
-    work:Option<PairWork>,energy:Option<(Vec<crate::ivp_batch_normal::Physical>,f32,f32)>,reports:[usize;3],settings:Settings,now:f64,effects:Vec<Effect>,released:Vec<usize>,released_features:Vec<[Endpoint;2]>,
+    public_limits:Option<Vec<Vec2>>,work:Option<PairWork>,energy:Option<(Vec<crate::ivp_batch_normal::Physical>,f32,f32)>,reports:[usize;3],settings:Settings,now:f64,effects:Vec<Effect>,released:Vec<usize>,released_features:Vec<[Endpoint;2]>,
 }
 fn rows(m:Mat3)->[Vec3;3]{let t=m.transpose();[t.x_axis,t.y_axis,t.z_axis]}
 impl ResponseWorld {
@@ -92,7 +92,7 @@ impl ResponseWorld {
             ||o.material_flags!=0||!o.friction.is_finite(){return Err("unsupported/invalid ordinary contact object");}}
         let fixed=bodies.iter().enumerate().map(|(i,b)|(i,b.flags&2!=0)).collect();
         let managed=Managed::new(registry,fixed,objects.iter().map(|(&id,o)|(id,o.core)).collect(),settings.admission)?;
-        Ok(Self{managed,bodies:Bodies::Authored(bodies),objects,contacts:BTreeMap::new(),object_materials:BTreeMap::new(),materials:None,work:None,energy:None,reports:[0;3],settings,now,effects:vec![],released:vec![],released_features:vec![]})
+        Ok(Self{managed,bodies:Bodies::Authored(bodies),objects,contacts:BTreeMap::new(),object_materials:BTreeMap::new(),materials:None,public_limits:None,work:None,energy:None,reports:[0;3],settings,now,effects:vec![],released:vec![],released_features:vec![]})
     }
     pub fn new_physical(registry:Registry,bodies:Vec<crate::ivp_joint_apply::Body>,objects:BTreeMap<u64,Object>,settings:Settings,now:f64)->Result<Self,&'static str>{
         let view=Bodies::Physical(bodies);let boundary=view.iter().collect();let mut world=Self::new(registry,boundary,objects,settings,now)?;
@@ -129,6 +129,12 @@ impl ResponseWorld {
             ||frames.iter().map(|f|f.0).collect::<std::collections::BTreeSet<_>>().len()!=frames.len()
             ||frames.iter().any(|(id,r,p)|!self.objects.contains_key(id)||r.iter().any(|v|!v.is_finite())||!p.is_finite()){return Err("invalid physical controller context");}
         for (id,r,p) in frames{let object=self.objects.get_mut(id).unwrap();object.rotation=*r;object.translation=*p;}self.now=now;Ok(())
+    }
+    /// Bind explicit environment caps before admitting full-world contacts.
+    /// Numeric authored controls can keep their deliberately uncapped boundary.
+    pub fn with_public_limits(mut self,limits:Vec<Vec2>)->Result<Self,&'static str>{
+        if !self.contacts.is_empty()||limits.len()!=self.bodies.len()||limits.iter().any(|v|!v.is_finite()||v.min_element()<=0.){return Err("invalid physical contact limits");}
+        self.public_limits=Some(limits);Ok(self)
     }
     pub fn with_energy(mut self,properties:Vec<crate::ivp_batch_normal::Physical>,factor:f32,bound:f32)->Result<Self,&'static str>{
         if !self.contacts.is_empty()||properties.len()!=self.bodies.len()||!factor.is_finite()||factor<0.||!bound.is_finite()||bound<0.
@@ -347,7 +353,7 @@ impl ResponseWorld {
         let (properties,factor,bound)=self.energy.as_ref().ok_or("coupled response lacks physical energy properties")?;
         let participating=self.managed.owner().system_cores(system)?.iter().copied().filter(|&id|self.bodies.get(id).flags&2==0).collect::<Vec<_>>();
         let mut cores=self.bodies.iter().map(|b|b.core).collect::<Vec<_>>();let mut ordered=order.iter().map(|&id|self.contacts.remove(&(id as u64)).unwrap()).collect::<Vec<_>>();
-        let report=crate::ivp_batch_normal::respond(&mut ordered.iter_mut().map(|c|&mut c.retained).collect::<Vec<_>>(),&mut cores,properties,&participating,self.settings.dt,*factor,*bound)?;
+        let report=crate::ivp_batch_normal::respond_with_limits(&mut ordered.iter_mut().map(|c|&mut c.retained).collect::<Vec<_>>(),&mut cores,properties,&participating,self.settings.dt,*factor,*bound,self.public_limits.as_deref())?;
         self.bodies.set_cores(cores);for (&id,mut c) in order.iter().zip(ordered){c.phase=Phase::Refresh;self.contacts.insert(id as u64,c);}self.managed.repair_system(system)?;if report.solved{let index=usize::from(!report.fast);self.reports[index]=self.reports[index].saturating_add(1);if !report.committed{self.reports[2]=self.reports[2].saturating_add(1);}}Ok(false)
     }
     /// Low-level normal-controller control at prepared/frozen geometry. This
@@ -381,12 +387,13 @@ impl ResponseWorld {
         self.managed.apply_registered_impulses(bodies,commands)
     }
     /// Containing physical owner supplies the transaction and constructor output.
-    pub fn append_physical_body_in_candidate(&mut self,b:crate::ivp_joint_apply::Body,id:u64,o:Object,inertia:Vec3,blocked:bool)->Result<(),&'static str>{
+    pub fn append_physical_body_in_candidate(&mut self,b:crate::ivp_joint_apply::Body,id:u64,o:Object,inertia:Vec3,limits:Vec2,blocked:bool)->Result<(),&'static str>{
+        if !limits.is_finite()||limits.min_element()<=0.{return Err("invalid appended contact limits");}
         if self.contacts.values().any(|c|c.phase!=Phase::Refresh)||self.objects.contains_key(&id)||id==0||o.core!=b.id||b.id!=self.bodies.len()||!b.clock.is_finite()||!b.mass.is_finite()||b.mass<=0.||!b.current.position.is_finite()||!b.current.rotation.is_finite()||b.flags>>8!=8||b.object_flags&0xff!=if b.flags&2!=0{16}else{8}||!o.radius.is_finite()||o.radius<0.||!o.friction.is_finite()||o.material_flags!=0||!o.translation.is_finite()||o.rotation.iter().any(|v|!v.is_finite())||!inertia.is_finite()||inertia.min_element()<=0.||b.inverse.iter().any(|v|!v.is_finite()||*v<0.){return Err("invalid physical body append boundary");}
         let Bodies::Physical(bodies)=&mut self.bodies else{return Err("body append requires a physical bank");};
         let Some((energy,_,_))=&mut self.energy else{return Err("missing appended body energy owner");};let Some(work)=&mut self.work else{return Err("missing appended body pair-work owner");};
         if energy.len()!=bodies.len()||work.blocked.len()!=bodies.len(){return Err("incoherent body append property banks");}
-        self.managed.register_ordinary_object(id,b.id,b.flags&2!=0)?;energy.push(crate::ivp_batch_normal::Physical{flags:b.flags,mass:b.mass,inertia});work.blocked.push(blocked);bodies.push(b);self.objects.insert(id,o);Ok(())
+        self.managed.register_ordinary_object(id,b.id,b.flags&2!=0)?;energy.push(crate::ivp_batch_normal::Physical{flags:b.flags,mass:b.mass,inertia});if let Some(bank)=&mut self.public_limits{bank.push(limits);}work.blocked.push(blocked);bodies.push(b);self.objects.insert(id,o);Ok(())
     }
     pub fn register_physical_group_in_candidate(&mut self,id:usize,cores:&[usize])->Result<(),&'static str>{
         if !matches!(self.bodies,Bodies::Physical(_))||self.contacts.values().any(|c|c.phase!=Phase::Refresh){return Err("group creation requires physical contact step boundary");}

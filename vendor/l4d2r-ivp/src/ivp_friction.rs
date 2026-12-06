@@ -97,7 +97,7 @@ pub fn ordinary(bodies: &mut [Body; 2], p: &Parameters, work: &mut f32) -> Resul
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn fixture()->Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-friction.json")).unwrap()}
+    fn fixture()->Value {serde_json::from_str(&crate::native_fixture("native-ivp-friction.json")).unwrap()}
     fn f(v:&Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(v:&Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&v[i])))}
     fn parse(c:&Value)->([Body;2],Parameters) {
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn native_caller_slip_to_ordinary_response_composes_without_solved_inputs() {
         use crate::ivp_slip::{self as slip,Coefficients,State};
-        let friction=fixture();let caller:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-slip.json")).unwrap();
+        let friction=fixture();let caller:Value=serde_json::from_str(&crate::native_fixture("native-ivp-slip.json")).unwrap();
         let rows=friction["cases"].as_array().unwrap();let mut count=0;
         for c in caller["cases"].as_array().unwrap().iter().filter(|c|c["step"].as_i64().unwrap()>=0) {
             // Independent observations have the same native call chronology.
@@ -186,8 +186,8 @@ mod tests {
     fn caller_and_friction_returns_derive_native_group_work_updates() {
         use crate::ivp_slip::{self as slip,Coefficients,State};
         use crate::ivp_redistribute::{add_delta,accumulate_work};
-        let friction=fixture();let caller:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-slip.json")).unwrap();
-        let groups:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-redistribute.json")).unwrap();
+        let friction=fixture();let caller:Value=serde_json::from_str(&crate::native_fixture("native-ivp-slip.json")).unwrap();
+        let groups:Value=serde_json::from_str(&crate::native_fixture("native-ivp-redistribute.json")).unwrap();
         let rows=friction["cases"].as_array().unwrap();let calls=caller["cases"].as_array().unwrap();let mut count=0;let mut responses=0;
         for g in groups["work"].as_array().unwrap() {
             let mut total=0.;

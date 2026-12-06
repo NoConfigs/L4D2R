@@ -40,7 +40,7 @@ fn check_checkpoint(owner:&ownership::Ownership,parent:&Entry<'_>,bindings:&[Bin
   let n=nodes.iter().find(|(p,_)|*p==binding.path).unwrap().1;ids.insert(binding.id,w(&n["id"]) as usize);
   let entry=parent.recursive.as_ref().unwrap().descendants.entry_at_path(&binding.path[1..]).unwrap();
   assert_eq!(entry.contact.flags&0x3fffffff,w(&n["flags"]),"case{case} checkpoint flags");assert_eq!(entry.contact.query.frame,w(&n["query_frame"]));assert_eq!(json!(entry.contact.query.kinds),n["kinds"]);
-  if !n["geometry"].is_null(){let g=entry.contact.query.geometry.unwrap();let delta=owner.far(binding.id).map_or(0.,|r|r.linear_delta);assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),n["geometry"],"case{case} checkpoint geometry");}
+  if !n["geometry"].is_null(){let g=entry.contact.query.geometry.unwrap();let delta=entry.contact.linear_delta;assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),n["geometry"],"case{case} checkpoint geometry");}
   if let Some(r)=&entry.recursive{assert_eq!(r.count.load(Ordering::Relaxed),n["descendant_count"].as_i64().unwrap() as i32);assert_eq!(r.split.map_or(-1,|s|s as i32),n["split"].as_i64().unwrap() as i32);}
  }
  let g=&expected["graph"];
@@ -51,15 +51,15 @@ fn check_checkpoint(owner:&ownership::Ownership,parent:&Entry<'_>,bindings:&[Bin
 }
 #[test]
 fn recursive_children_construct_real_query_graph_and_hull_state_like_native(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-tree.json")).unwrap(),false,2822);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-tree.json")).unwrap(),false,2822);
 }
 #[test]
 fn recursive_initial_query_selects_real_native_expansion_or_parent_schedule(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-initial.json")).unwrap(),true,1902);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-initial.json")).unwrap(),true,1902);
 }
 #[test]
 fn recursive_psi_refresh_and_reschedule_match_native_manager_passes(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-psi.json")).unwrap(),true,6528);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-psi.json")).unwrap(),true,6528);
 }
 #[test]
 fn recursive_inactive_object_notifications_match_native_zero_budget_queries(){
@@ -94,19 +94,19 @@ fn timed_controls(physical:bool)->Value{
 }
 #[test]
 fn recursive_existing_trees_reconcile_without_losing_native_children_or_resources(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-reconcile.json")).unwrap(),true,7392);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-reconcile.json")).unwrap(),true,7392);
 }
 #[test]
 fn recursive_parent_callbacks_match_native_queries_collapse_and_hull_rearm(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-callback.json")).unwrap(),true,5676);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-callback.json")).unwrap(),true,5676);
 }
 #[test]
 fn recursive_return_callbacks_recreate_native_children_through_live_dispatch(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-return.json")).unwrap(),true,1902);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-return.json")).unwrap(),true,1902);
 }
 #[test]
 fn recursive_phase5_far_contacts_rearm_and_reactivate_like_native(){
- check(serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-far.json")).unwrap(),true,9012);
+ check(serde_json::from_str(&crate::native_fixture("native-ivp-recursive-far.json")).unwrap(),true,9012);
 }
 fn check(data:Value,initial:bool,expected_children:usize){
  let phy=std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../local-research/parity/ivp-bounds-1025-bound-cores/4.phy")).expect("restore hash-verified native pallet geometry");let pallet=l4d2_formats::phy::parse_phy(&phy).unwrap();let hex=data["box"].as_str().unwrap();let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();let mut packet=(bytes.len() as u32).to_le_bytes().to_vec();packet.extend(bytes);let boxes=l4d2_formats::phy::parse_collision(&packet,1).unwrap();
@@ -119,7 +119,7 @@ fn check(data:Value,initial:bool,expected_children:usize){
   let mut owner=ownership::Ownership::new(2,8,8,0.).unwrap();let parent_id=owner.graph.register([0,1]).unwrap();if !initial{owner.graph.activate(parent_id,[false;2]).unwrap();parent.contact.flags=owner.graph.flags(parent_id).unwrap();}owner.counter=w(&c["counter_before"]);
   for i in 0..2{let budget=&c["budgets"][i];owner.hulls[i].budget.time=f64::from_bits(budget["time"].as_u64().unwrap());owner.hulls[i].budget.rates=std::array::from_fn(|j|f(&budget["rates"][j]));owner.hulls[i].budget.accumulated=std::array::from_fn(|j|f(&budget["accumulated"][j]));owner.hulls[i].budget.predicted=f(&c["hull_inputs"][i]["predicted"]);assert!(c["hull_inputs"][i]["entries"].as_array().unwrap().is_empty());}
   let mut queued=c["queue_inputs"].as_array().unwrap().clone();queued.sort_by_key(|r|w(&r["id"]));for r in queued{assert_eq!(owner.queue.insert(1000+w(&r["id"]) as usize,f(&r["key"])).unwrap() as u32,w(&r["id"]));}if c["queued"].as_bool().unwrap(){owner.queue.insert(parent_id,f(&c["queue_offset"])).unwrap();}
-  let timing=Schedule{deadline:f64::from_bits(c["deadline"].as_u64().unwrap()),dt:f(&c["dt"]),delay:0,config:crate::ivp_distance_schedule::Config{slow_gate:f(&c["config"]["slow_gate"]),time_scale:f(&c["config"]["time_scale"]),gap:f(&c["config"]["gap"]),targets:std::array::from_fn(|i|f(&c["config"]["targets"][i]))},face_epsilon:f32::from_bits(975594773),properties:std::array::from_fn(|i|{let p=&c["properties"][i];crate::ivp_minimizer::owner::Properties{radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:vec(&p["axis"])}}),budgets:[crate::ivp_distance_schedule::Budget{time:0.,flags:0,rates:[0.;2],accumulated:[0.;2]};2],allow_far:false};
+  let timing=Schedule{deadline:f64::from_bits(c["deadline"].as_u64().unwrap()),dt:f(&c["dt"]),delay:0,config:crate::ivp_distance_schedule::Config{slow_gate:f(&c["config"]["slow_gate"]),time_scale:f(&c["config"]["time_scale"]),gap:f(&c["config"]["gap"]),targets:std::array::from_fn(|i|f(&c["config"]["targets"][i]))},face_epsilon:f32::from_bits(975594773),properties:std::array::from_fn(|i|{let p=&c["properties"][i];crate::ivp_minimizer::owner::Properties{linear_bound:f(&c["hull_inputs"][i]["linear"]),radius:f(&p["radius"]),inverse_diameter:f(&p["inverse_diameter"]),angular_speed:f(&p["angular_speed"]),angular_bound:f(&p["angular_bound"]),sweep_axis:vec(&p["axis"])}}),budgets:[crate::ivp_distance_schedule::Budget{time:0.,flags:0,rates:[0.;2],accumulated:[0.;2]};2],allow_far:false};
   let clock=Clock{time:f64::from_bits(c["now"].as_u64().unwrap()),frame:w(&c["frame"])};for object in 0..2{cache.access(object,clock).unwrap();}let cache_before=format!("{:?}",cache.metadata());
   let mut production=None;
   let mut bindings={let mut context=Context{cache:&mut cache,bodies:&mut bodies,clock:Clock{time:f64::from_bits(c["now"].as_u64().unwrap()),frame:w(&c["frame"])},timing,gravity:vec(&c["gravity"]).to_array(),margins:std::array::from_fn(|i|f(&c["object_margins"][i])),motion:std::array::from_fn(|i|[f(&c["hull_inputs"][i]["linear"]),f(&c["hull_inputs"][i]["angular"])]),root:root.clone(),limit:c["limit"].as_i64().unwrap() as i32,fallback:f(&data["fallback_bits"])};if initial&&c.get("before_update").is_none()&&c.get("callback_before").is_none()&&c.get("far_before").is_none()&&c.get("psi_before").is_none()&&c.get("inactive_before").is_none()&&c.get("timed_before").is_none()&&c["initial_count"]==0{production=Some(crate::ivp_surface_admission::contacts::discovery::owner::construct_for_native_check(&owner,parent_id,&parent,std::array::from_fn(|i|solids[i].compact_ledge(key.ledges[i]).unwrap()),&context));}(if initial{initialize_new_tree(&mut owner,parent_id,&mut parent,std::array::from_fn(|i|solids[i].compact_ledge(key.ledges[i]).unwrap()),&mut context)}else{expand_new_tree(&mut owner,parent_id,&mut parent,&mut context)}).unwrap_or_else(|e|panic!("case{} construct: {e}",c["id"]))};
@@ -197,14 +197,14 @@ fn check(data:Value,initial:bool,expected_children:usize){
   assert_eq!(parent.recursive.as_ref().unwrap().count.load(Ordering::Relaxed),c["delta"].as_i64().unwrap() as i32);
   if initial{
    let n=&c["root_node"];assert_eq!(parent.contact.flags&0x3fffffff,w(&n["flags"]),"case{} root flags",c["id"]);assert_eq!(parent.contact.query.frame,w(&n["query_frame"]));assert_eq!(json!(parent.contact.query.kinds),n["kinds"]);assert_eq!(parent.recursive.as_ref().unwrap().split.map_or(-1,|s|s as i32),c["split"].as_i64().unwrap() as i32);
-   if !n["geometry"].is_null(){let g=parent.contact.query.geometry.unwrap();let delta=owner.far(parent_id).map_or(0.,|r|r.linear_delta);assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),n["geometry"],"case{} root geometry",c["id"]);}
+   if !n["geometry"].is_null(){let g=parent.contact.query.geometry.unwrap();let delta=parent.contact.linear_delta;assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),n["geometry"],"case{} root geometry",c["id"]);}
   }
   let mut expected=vec![];native_paths(&c["tree"],&mut vec![key],&mut expected);assert_eq!(bindings.len(),expected.len(),"case{} node count",c["id"]);
   let mut identities=std::collections::BTreeMap::from([(parent_id,0usize)]);for binding in &bindings{let n=expected.iter().find(|(path,_)|*path==binding.path).unwrap().1;identities.insert(binding.id,w(&n["id"]) as usize);}
   let mut forest=Contacts::new([0,1],[&solids[0],&solids[1]]).unwrap();forest.entries.push(parent.snapshot_with_counters(&mut CounterSnapshot::default()));
   for binding in &bindings{let expected=expected.iter().find(|(path,_)|*path==binding.path).unwrap().1;let actual=forest.entry_at_path(&binding.path).unwrap();assert_eq!(owner.graph.flags(binding.id).unwrap()&0x3fffffff,w(&expected["flags"]),"case{} node{} flags",c["id"],expected["id"]);assert_eq!(actual.contact.query.frame,w(&expected["query_frame"]));assert_eq!(json!(actual.contact.query.kinds),expected["kinds"]);
    if expected["recursive"].as_bool().unwrap(){let r=actual.recursive.as_ref().unwrap();assert_eq!(r.split.map_or(-1,|s|s as i32),expected["split"].as_i64().unwrap() as i32);assert_eq!(r.count.load(Ordering::Relaxed),expected["descendant_count"].as_i64().unwrap() as i32);}else{assert!(actual.recursive.is_none());}
-   if !expected["geometry"].is_null(){let g=actual.contact.query.geometry.unwrap();let delta=owner.far(binding.id).map_or(0.,|r|r.linear_delta);assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),expected["geometry"],"case{} node{} geometry",c["id"],expected["id"]);}
+   if !expected["geometry"].is_null(){let g=actual.contact.query.geometry.unwrap();let delta=actual.contact.linear_delta;assert_eq!(json!([g.projection.to_bits(),delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()]),expected["geometry"],"case{} node{} geometry",c["id"],expected["id"]);}
    let event=owner.queue.scheduled(binding.id).map(|(_,key)|key.to_bits());assert_eq!(json!(event),expected["event_key"],"case{} node{} event key",c["id"],expected["id"]);
    let queue=owner.queue.snapshot();let handle=queue["entries"].as_array().unwrap().iter().find(|r|r["owner"].as_u64()==Some(binding.id as u64)).map_or(u16::MAX,|r|w(&r["handle"]) as u16);assert_eq!(handle as u32,w(&expected["handle"]),"case{} node{} event handle",c["id"],expected["id"]);
    for side in 0..2{let expected=&expected["far"][side];if expected.is_null(){assert!(owner.far(binding.id).is_none());}else{let r=owner.far(binding.id).unwrap();let h=r.handles[side];assert_eq!(h as u32,w(&expected["handle"]),"case{} node hull handle",c["id"]);assert_eq!(owner.hulls[side].entry(h).unwrap().1.to_bits(),w(&expected["key"]),"case{} node hull key",c["id"]);}}

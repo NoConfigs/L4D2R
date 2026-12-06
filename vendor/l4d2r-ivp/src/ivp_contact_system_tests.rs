@@ -30,13 +30,13 @@ fn replay(c:&Value)->Vec<Value>{
     assert_eq!(released.len(),c["boundary"]["contact_bindings"].as_array().unwrap().len());snapshots
 }
 pub fn verify(){
-    let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-pairs.json")).unwrap();let mut checkpoints=0;
+    let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-pairs.json")).unwrap();let mut checkpoints=0;
     for c in data["cases"].as_array().unwrap(){let actual=replay(c);for(i,(a,s))in actual.iter().zip(c["states"].as_array().unwrap()).enumerate(){compare(a,&expected(s),&format!("world{} step{i} {}",c["scenario"],s["action"]));checkpoints+=1;}
         let mut corrupt=c.clone();for s in corrupt["states"].as_array_mut().unwrap(){for key in ["systems","core_links","contact_bindings","controller_keys"]{s[key]=Value::Null;}}assert_eq!(actual,replay(&corrupt));
     }assert_eq!(checkpoints,104);println!("real contact ownership: 8 native worlds /104 checkpoints; retained pair state, registered controllers and corruption controls pass");
 }
 pub fn invalid(){
-    let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-pairs.json")).unwrap();let mut world=initial(&data["cases"][0]);let before=format!("{world:?}");
+    let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-pairs.json")).unwrap();let mut world=initial(&data["cases"][0]);let before=format!("{world:?}");
     for op in 0..5{let r=match op{0=>world.merge(0,0),1=>world.merge(0,99),2=>world.merge(99,0),3=>world.remove(999),_=>world.destroy_empty(0)};assert!(r.is_err());assert_eq!(format!("{world:?}"),before);}
     world.remove(0).unwrap();let before=format!("{world:?}");assert!(world.remove(0).is_err());assert_eq!(format!("{world:?}"),before);
     // Boundary validation must reject orphan/multiply-owned identities and

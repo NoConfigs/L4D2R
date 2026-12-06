@@ -3,7 +3,7 @@ use crate::ivp_joint_apply::tests::{body,snapshot};
 use controllers::{Controller,Notice};
 #[test]
 fn native_controller_callbacks_observe_canonical_body_flags_before_delivery(){
- let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-body-callback-notify.json")).unwrap();let mut bodies=d["initial_bank"].as_array().unwrap().iter().map(body).collect::<Vec<_>>();
+ let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-body-callback-notify.json")).unwrap();let mut bodies=d["initial_bank"].as_array().unwrap().iter().map(body).collect::<Vec<_>>();
  let mut owner=Ownership::new(14,8,8,0.).unwrap();for core in 1..4{owner.bind_objects([10,10+core],[0,core]).unwrap();}
  let mut c=Controller::new(10,0.1,true).unwrap();c.track_cores([(11,1),(12,2),(13,3)]).unwrap();for channel in 0..4{for id in 0..3{c.listen(channel,id).unwrap();}}owner.controllers.insert(c).unwrap();
  let objects=|id:usize|if id%2==0{[10,11+id%3]}else{[11+id%3,10]};let selected=[10,11,12,13];

@@ -885,7 +885,7 @@ fn tick(
         } else {
             if logic
                 .as_mut()
-                .is_some_and(|l| l.pound_obstacle(body.feet, aim, &collision))
+                .is_some_and(|l| l.pound_obstacle(body.feet, aim, &collision, true))
             {
                 sounds.play("Claw.Hit", None);
             }

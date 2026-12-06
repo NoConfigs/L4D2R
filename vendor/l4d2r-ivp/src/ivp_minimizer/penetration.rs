@@ -25,7 +25,7 @@ mod tests{
     use l4d2_formats::phy::CompactEdge;
     #[test]
     fn native_penetration_seed_walk_keeps_hint_and_visited_order(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-penetration-seed.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-penetration-seed.json")).unwrap();
         assert_eq!(data["cases"].as_array().unwrap().len(),48);
         for (n,c) in data["cases"].as_array().unwrap().iter().enumerate(){
             let h=&c["hull"];let word=|v:&serde_json::Value|v.as_u64().unwrap() as u32;

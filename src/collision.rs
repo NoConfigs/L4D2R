@@ -2,9 +2,30 @@
 use crate::binary::*;
 use bevy::prelude::*;
 use std::io;
+// PC retail Hotel omits these authored prop_physics cans from the live
+// collision scene. Retain the visual and shot/physics trace in the rewrite,
+// but do not put a hard survivor hull around them. Large public bins and
+// street furniture with authored collision are not in this list.
+fn retail_nonblocking_clutter(entity: &l4d2r_game_core::mapents::MapEnt) -> bool {
+    if !entity.classname.starts_with("prop_physics") || entity.kv_i32("solid").is_some() {
+        return false;
+    }
+    let Some(model) = entity.mdl.as_deref() else { return false };
+    match model {
+        "models/props_junk/garbage_sodacan01a_fullsheet.mdl"
+        | "models/props_junk/garbage_sodacan01a_crushed_fullsheet.mdl"
+        | "models/props_junk/garbage_beercan01a_fullsheet.mdl"
+        | "models/props_junk/garbage_spraypaintcan01a_fullsheet.mdl"
+        | "models/props_junk/garbage_cleanercan01a_fullsheet.mdl" => true,
+        "models/props/cs_office/trash_can.mdl" => entity.spawnflags() == 769,
+        _ => false,
+    }
+}
 pub const UNIT: f32 = 0.0254;
 pub const RADIUS: f32 = 16. * UNIT;
 pub const HEIGHT: f32 = 71. * UNIT;
+pub const COMMON_RADIUS: f32 = 13. * UNIT;
+pub const COMMON_HEIGHT: f32 = 68. * UNIT;
 pub const DUCK_HEIGHT: f32 = 55. * UNIT;
 pub const EYE: f32 = 62. * UNIT;
 #[derive(Clone)]
@@ -121,6 +142,9 @@ impl Collision {
             .checkpoints
             .iter()
             .any(|area| area.contains_xy(p.x, p.y) && (p.z - area.z_at(p.x, p.y)).abs() <= 72.)
+    }
+    pub(crate) fn hull_radius(&self) -> f32 {
+        if self.movement_team == 3 { COMMON_RADIUS } else { RADIUS }
     }
     pub(crate) fn for_common(&self) -> Self {
         let mut view = self.for_actor(true, false);
@@ -382,7 +406,7 @@ impl Collision {
         let center = l4d2r_math::Vec3::new(feet.x, -feet.z, feet.y + height * 0.5) / UNIT;
         let inverse = matrix.inverse();
         let local = inverse.transform_point3(center);
-        let extent = l4d2r_math::Vec3::new(RADIUS, RADIUS, height * 0.5) / UNIT;
+        let extent = l4d2r_math::Vec3::new(self.hull_radius(), self.hull_radius(), height * 0.5) / UNIT;
         let rotation = l4d2r_math::Mat3::from_mat4(inverse);
         let extent = rotation.x_axis.abs() * extent.x
             + rotation.y_axis.abs() * extent.y
@@ -396,7 +420,7 @@ impl Collision {
         feet: Vec3, end: Vec3, height: f32) -> Option<Trace> {
         let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y + height * 0.5) / UNIT;
         let inverse = matrix.inverse();
-        let half = l4d2r_math::Vec3::new(RADIUS, RADIUS, height * 0.5) / UNIT;
+        let half = l4d2r_math::Vec3::new(self.hull_radius(), self.hull_radius(), height * 0.5) / UNIT;
         let rotation = l4d2r_math::Mat3::from_mat4(inverse);
         let extent = rotation.x_axis.abs() * half.x + rotation.y_axis.abs() * half.y
             + rotation.z_axis.abs() * half.z;
@@ -524,6 +548,13 @@ impl Collision {
                 "func_playerghostinfected_clip" => Some([false, false, true, false]),
                 _ => None,
             };
+            if matches!(e.kind, Kind::Door(_))
+                && matches!(e.me.classname.as_str(), "prop_door_rotating" | "func_door_rotating")
+            {
+                // Only the unspawned infected movement view ignores doors;
+                // normal actors and hit/visibility rays use the real hull.
+                filters[2].insert(id);
+            }
             if let Some(blocked) = blocked {
                 for (i, blocks) in blocked.into_iter().enumerate() {
                     if !blocks {
@@ -574,10 +605,13 @@ impl Collision {
                 } else {
                     if e.me.classname.starts_with("prop_physics")
                         || logic.prop_collision_pose.contains_key(&id)
+                        || matches!(e.kind, Kind::CarAlarm { .. })
+                        || (e.me.classname == "prop_car_glass" && logic.prop_shapes.contains_key(&id))
                         || (e.parent.is_some() && e.me.classname.starts_with("prop_dynamic")) {
                         let (mins, maxs) = *logic.prop_bounds.get(&id)?;
-                        let debris = e.me.classname.starts_with("prop_physics") && (e.me.spawnflags() & 4 != 0
-                            || matches!(e.me.kv_i32("physicsmode"), Some(2 | 3)));
+                        let debris = retail_nonblocking_clutter(&e.me)
+                            || e.me.classname.starts_with("prop_physics") && (e.me.spawnflags() & 4 != 0
+                                || matches!(e.me.kv_i32("physicsmode"), Some(2 | 3)));
                         return Some((
                             id,
                             Collider {
@@ -925,6 +959,13 @@ impl Collision {
         self.trace(start, end, Vec3::ZERO)
     }
     pub fn trace(&self, start: Vec3, end: Vec3, extents: Vec3) -> Trace {
+        self.trace_with_surface(start, end, extents).0
+    }
+
+    /// Use the hit's own texinfo, not a second ray restarted in another BSP leaf.
+    pub(crate) fn trace_with_surface(
+        &self, start: Vec3, end: Vec3, extents: Vec3,
+    ) -> (Trace, Option<(usize, i32)>) {
         if let Some(native) = &self.native {
             let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y) / UNIT;
             let size = l4d2r_math::Vec3::new(extents.x, extents.z, extents.y) / UNIT;
@@ -938,7 +979,8 @@ impl Collision {
                 l4d2r_game_core::trace::MASK_SHOT
             };
             let filters = self.clip_filters.lock().unwrap();
-            let t = native.lock().unwrap().box_trace_without_owners(
+            let tracer = native.lock().unwrap();
+            let t = tracer.box_trace_without_owners(
                 source(start),
                 source(end),
                 -size,
@@ -950,13 +992,14 @@ impl Collision {
                     4
                 }],
             );
-            return Trace {
+            let surface = t.texinfo.and_then(|id| tracer.surface_flags(id).map(|flags| (id, flags)));
+            return (Trace {
                 fraction: t.fraction,
                 normal: Vec3::from_array(source_normal(t.normal.to_array())),
                 start_solid: t.start_solid,
                 plane_distance: (t.fraction < 1. && t.normal.length_squared() > 0.)
                     .then_some((t.plane_dist + t.normal.dot(t.hit_origin)) * UNIT),
-            };
+            }, surface);
         }
         let mut result = Trace {
             fraction: 1.,
@@ -1014,7 +1057,7 @@ impl Collision {
                 }
             }
         }
-        result
+        (result, None)
     }
     pub fn grounded(&self, feet: Vec3, height: f32) -> bool {
         // Centre/half-height conversion at large map coordinates can put the
@@ -1024,7 +1067,7 @@ impl Collision {
         let trace = self.trace(
             center,
             center - Vec3::Y * (2. * UNIT + margin),
-            Vec3::new(RADIUS, height * 0.5, RADIUS),
+            Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius()),
         );
         if trace.fraction < 1. && !trace.start_solid && trace.normal.y >= 0.7 {
             return true;
@@ -1033,11 +1076,11 @@ impl Collision {
         // still rests on a walkable floor. Do not move to a quadrant's endpoint.
         [-1., 1.].into_iter().any(|x| {
             [-1., 1.].into_iter().any(|z| {
-                let part = center + Vec3::new(x * RADIUS * 0.5, 0., z * RADIUS * 0.5);
+                let part = center + Vec3::new(x * self.hull_radius() * 0.5, 0., z * self.hull_radius() * 0.5);
                 let hit = self.trace(
                     part,
                     part - Vec3::Y * (2. * UNIT + margin),
-                    Vec3::new(RADIUS * 0.5, height * 0.5, RADIUS * 0.5),
+                    Vec3::new(self.hull_radius() * 0.5, height * 0.5, self.hull_radius() * 0.5),
                 );
                 !hit.start_solid && hit.fraction < 1. && hit.normal.y >= 0.7
             })
@@ -1049,7 +1092,7 @@ impl Collision {
         let hit = self.trace(
             feet + offset,
             feet + offset + drop,
-            Vec3::new(RADIUS, height * 0.5, RADIUS),
+            Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius()),
         );
         if !hit.start_solid && hit.fraction < 1. && hit.normal.y >= 0.7 {
             feet + drop * hit.fraction + hit.normal * (0.03125 * UNIT)
@@ -1062,12 +1105,12 @@ impl Collision {
             .trace(
                 feet + Vec3::Y * height * 0.5,
                 feet + Vec3::Y * height * 0.5,
-                Vec3::new(RADIUS - 0.002, height * 0.5 - 0.002, RADIUS - 0.002),
+                Vec3::new(self.hull_radius() - 0.002, height * 0.5 - 0.002, self.hull_radius() - 0.002),
             )
             .start_solid
     }
     pub fn slide(&self, feet: Vec3, delta: Vec3, height: f32) -> Vec3 {
-        let extents = Vec3::new(RADIUS, height * 0.5, RADIUS);
+        let extents = Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius());
         let offset = Vec3::Y * height * 0.5;
         let mut position = feet + offset;
         let mut remaining = delta;
@@ -1121,7 +1164,7 @@ impl Collision {
         let movement_clear = |feet: Vec3| {
             let center = feet + Vec3::Y * height * 0.5;
             !self
-                .trace(center, center, Vec3::new(RADIUS, height * 0.5, RADIUS))
+                .trace(center, center, Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius()))
                 .start_solid
         };
         if velocity.y <= 0.01 && !movement_clear(feet) {
@@ -1160,7 +1203,7 @@ impl Collision {
         if !on_ground || (flat - feet).xz().length_squared() >= delta.xz().length_squared() * 0.99 {
             return (flat, flat_velocity);
         }
-        let extents = Vec3::new(RADIUS, height * 0.5, RADIUS);
+        let extents = Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius());
         let offset = Vec3::Y * height * 0.5;
         let step = (18. + 0.03125) * UNIT;
         let up = self.trace(feet + offset, feet + offset + Vec3::Y * step, extents);
@@ -1188,7 +1231,7 @@ impl Collision {
         mut velocity: Vec3,
         height: f32,
     ) -> (Vec3, Vec3) {
-        let extents = Vec3::new(RADIUS, height * 0.5, RADIUS);
+        let extents = Vec3::new(self.hull_radius(), height * 0.5, self.hull_radius());
         let offset = Vec3::Y * height * 0.5;
         let mut position = feet + offset;
         let mut remaining = delta;
@@ -1492,6 +1535,35 @@ mod tests {
         // c1m1 ending safe room: checkpoint_entrance spawns open (spawnpos 2).
         let open = blocked_lanes("c1m1_hotel", [1760., 4591., 1280.], [1., 0., 0.], [0., 1., 0.], 120.);
         assert_eq!(open, 0, "open checkpoint door still blocks {open}/7 lanes");
+    }
+    #[test]
+    fn ghost_door_filter_on_authored_map_keeps_checkpoint_and_ray_solidity() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        if !root.exists() { return; }
+        let path = root.join("left4dead2/maps/c1m1_hotel.bsp");
+        let logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let mut c = Collision::load(&path).unwrap();
+        c.enable_l4d2r(root, &logic).unwrap();
+        let ordinary = logic.world.ents.iter().position(|e| e.me.classname == "prop_door_rotating"
+            && matches!(e.kind, l4d2r_game_core::entities::Kind::Door(_))).unwrap();
+        let checkpoint = logic.world.ents.iter().position(|e| e.me.classname == "prop_door_rotating_checkpoint").unwrap();
+        let filters = c.clip_filters.lock().unwrap();
+        assert!(filters[2].contains(&ordinary));
+        assert!(!filters[0].contains(&ordinary));
+        assert!(!filters[1].contains(&ordinary));
+        assert!(!filters[4].contains(&ordinary));
+        assert!(!filters[2].contains(&checkpoint));
+    }
+    #[test]
+    fn retail_common_hull_fits_a_gap_that_blocks_survivors() {
+        let mut c = Collision::test_solid_floor();
+        for (x0, x1) in [(-20., -14.), (14., 20.)] {
+            c.test_add_box(Vec3::new(x0, 0., -32.) * UNIT,
+                           Vec3::new(x1, 100., 32.) * UNIT);
+        }
+        let feet = Vec3::Y * 0.01;
+        assert!(c.for_common().clear_hull(feet, COMMON_HEIGHT));
+        assert!(!c.clear_hull(feet, HEIGHT));
     }
     #[test]
     fn actor_clip_masks_keep_team_barriers_and_weapon_rays_separate() {

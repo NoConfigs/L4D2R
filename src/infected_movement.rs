@@ -3,6 +3,67 @@ use bevy::prelude::*;
 use std::collections::{HashMap, HashSet};
 const SPACING: f32 = 0.8;
 pub const RUN_SPEED: f32 = 250. * crate::collision::UNIT;
+
+/// Clip survivor feet against the expanded live common hull. Retail Streets
+/// stopped a standing survivor 29 units from a stationary common (16 + 13).
+/// Already interpenetrating actors may move out; corpses are not passed in.
+pub(crate) fn survivor_contact(
+    start: Vec3, end: Vec3, height: f32,
+    common: impl Iterator<Item = Vec3>,
+) -> Option<(f32, Vec3)> {
+    use crate::collision::{COMMON_HEIGHT, COMMON_RADIUS, RADIUS, UNIT};
+    let delta = end - start;
+    let horizontal = delta.xz().length_squared();
+    if horizontal < 1e-10 { return None; }
+    let radius = RADIUS + COMMON_RADIUS + 0.03125 * UNIT;
+    let mut best = None;
+    let mut fraction = 1_f32;
+    for feet in common {
+        if end.y.min(start.y) >= feet.y + COMMON_HEIGHT
+            || end.y.max(start.y) + height <= feet.y { continue; }
+        let lo = feet - Vec3::new(radius, height, radius);
+        let hi = feet + Vec3::new(radius, COMMON_HEIGHT, radius);
+        if start.cmpgt(lo).all() && start.cmplt(hi).all() { continue; }
+        let mut enter = 0_f32;
+        let mut exit = fraction;
+        let mut normal = Vec3::ZERO;
+        for axis in 0..3 {
+            if delta[axis].abs() < 1e-7 {
+                if start[axis] <= lo[axis] || start[axis] >= hi[axis] {
+                    enter = 2.; break;
+                }
+                continue;
+            }
+            let a = (lo[axis] - start[axis]) / delta[axis];
+            let b = (hi[axis] - start[axis]) / delta[axis];
+            if a.min(b) >= enter {
+                enter = a.min(b);
+                normal = Vec3::ZERO;
+                normal[axis] = -delta[axis].signum();
+            }
+            exit = exit.min(a.max(b));
+        }
+        // Ground/ceiling contact (rather than walking into the living
+        // common's side) is left to the map movement step for now.
+        if enter <= exit && enter < fraction && normal.xz().length_squared() > 0. {
+            fraction = enter;
+            best = Some((enter, normal));
+        }
+    }
+    best
+}
+
+#[test]
+fn survivor_stops_29_units_from_a_live_common() {
+    use crate::collision::{HEIGHT, UNIT};
+    let start = Vec3::NEG_X * 88. * UNIT;
+    let end = Vec3::X * 30. * UNIT;
+    let (f, n) = survivor_contact(start, end, HEIGHT, [Vec3::ZERO].into_iter()).unwrap();
+    assert!((start.lerp(end, f).x / UNIT + 29.03125).abs() < 0.001);
+    assert_eq!(n, Vec3::NEG_X);
+    assert!(survivor_contact(start, end, HEIGHT, [Vec3::Y * -3.].into_iter()).is_none());
+}
+
 /// A common's own run speed: ZombieBotLocomotion's constructor (server
 /// 103f8bd0) stores z_speed x RandomFloat(0.9, 1.1) for the common's life.
 /// Drawn deterministically from the actor id here.
@@ -22,7 +83,7 @@ pub fn walk(
     vertical: f32,
     dt: f32,
 ) -> (Vec3, f32) {
-    let grounded = c.grounded(start, crate::collision::HEIGHT);
+    let grounded = c.grounded(start, crate::collision::COMMON_HEIGHT);
     let vertical = if grounded {
         0.
     } else {
@@ -32,7 +93,7 @@ pub fn walk(
         start,
         wish + Vec3::Y * vertical,
         dt,
-        crate::collision::HEIGHT,
+        crate::collision::COMMON_HEIGHT,
         grounded,
     );
     (point, velocity.y)
@@ -88,9 +149,9 @@ fn chase_at(
     dt: f32,
     pound: &mut impl FnMut(Vec3, Vec3) -> bool,
 ) -> (Vec3, f32, Chase) {
-    use crate::collision::HEIGHT;
+    use crate::collision::COMMON_HEIGHT;
     let wish = (toward * speed + push).clamp_length_max(speed);
-    let grounded = c.grounded(before, HEIGHT);
+    let grounded = c.grounded(before, COMMON_HEIGHT);
     let (mut point, mut vertical) = walk(c, before, wish, vertical, dt);
     // Blocked means little progress along the route, not just little motion:
     // a common pressed against a wall or door at an angle slides along it
@@ -133,13 +194,13 @@ fn chase_at(
             // Fully held for a moment (a rail end cutting the line to the
             // next waypoint): a brief sidestep up to 90 degrees is allowed.
             let pinned = crowd.pinned(id);
-            let direction = crowd.obstruction_direction(id, c, before, toward, HEIGHT, pinned);
+            let direction = crowd.obstruction_direction(id, c, before, toward, COMMON_HEIGHT, pinned);
             if direction != Vec3::ZERO {
                 let candidate = c.walk_velocity(
                     before,
                     direction * speed + Vec3::Y * vertical,
                     dt,
-                    HEIGHT,
+                    COMMON_HEIGHT,
                     grounded,
                 );
                 // Keep the steered move only if it really heads along the route:
@@ -202,7 +263,7 @@ pub fn climb_activity(reaction: u8) -> String {
     )
 }
 fn ledge(c: &crate::collision::Collision, start: Vec3, toward: Vec3) -> Option<Vec3> {
-    use crate::collision::{HEIGHT, RADIUS, UNIT};
+    use crate::collision::{COMMON_HEIGHT, COMMON_RADIUS, UNIT};
     let direction = toward.normalize_or_zero();
     let front = c.trace(
         start + Vec3::Y * 0.4,
@@ -218,7 +279,7 @@ fn ledge(c: &crate::collision::Collision, start: Vec3, toward: Vec3) -> Option<V
     // step with a drop behind it).
     let face = front.fraction * 0.9 + 0.1;
     let ceiling = ceiling(c, start);
-    let mut distances = vec![face + RADIUS + 0.03, face + RADIUS + 0.2];
+    let mut distances = vec![face + COMMON_RADIUS + 0.03, face + COMMON_RADIUS + 0.2];
     distances.extend([0.9, 1.4, 2.]);
     distances.retain(|d| *d > face);
     for distance in distances {
@@ -230,7 +291,7 @@ fn ledge(c: &crate::collision::Collision, start: Vec3, toward: Vec3) -> Option<V
             continue;
         }
         let end = high.lerp(low, hit.fraction) + Vec3::Y * 0.004;
-        if end.y - start.y > 168. * UNIT || !c.clear_hull(end, HEIGHT) {
+        if end.y - start.y > 168. * UNIT || !c.clear_hull(end, COMMON_HEIGHT) {
             continue;
         }
         if climbable(c, start, end) {
@@ -256,12 +317,12 @@ fn ceiling(c: &crate::collision::Collision, start: Vec3) -> f32 {
 }
 /// Clear straight-up-then-across hull path from `start` to `end`.
 fn climbable(c: &crate::collision::Collision, start: Vec3, end: Vec3) -> bool {
-    use crate::collision::{HEIGHT, RADIUS};
-    let center = start + Vec3::Y * HEIGHT * 0.5;
-    let raised = Vec3::new(start.x, end.y, start.z) + Vec3::Y * HEIGHT * 0.5;
-    let half = Vec3::new(RADIUS, HEIGHT * 0.5, RADIUS);
+    use crate::collision::{COMMON_HEIGHT, COMMON_RADIUS};
+    let center = start + Vec3::Y * COMMON_HEIGHT * 0.5;
+    let raised = Vec3::new(start.x, end.y, start.z) + Vec3::Y * COMMON_HEIGHT * 0.5;
+    let half = Vec3::new(COMMON_RADIUS, COMMON_HEIGHT * 0.5, COMMON_RADIUS);
     let up = c.trace(center, raised, half);
-    let across = c.trace(raised, end + Vec3::Y * HEIGHT * 0.5, half);
+    let across = c.trace(raised, end + Vec3::Y * COMMON_HEIGHT * 0.5, half);
     !up.start_solid && up.fraction >= 1. && !across.start_solid && across.fraction >= 1.
 }
 /// Climb over a thin obstacle with nothing to stand on beyond it, ending in
@@ -270,7 +331,7 @@ fn climbable(c: &crate::collision::Collision, start: Vec3, end: Vec3) -> bool {
 /// 128-unit drop). The top is found with a hull-mask trace, which also sees
 /// clip brushes that ray traces ignore.
 fn vault(c: &crate::collision::Collision, start: Vec3, direction: Vec3, face: f32, ceiling: f32) -> Option<Vec3> {
-    use crate::collision::{HEIGHT, UNIT};
+    use crate::collision::{COMMON_HEIGHT, UNIT};
     let probe = Vec3::splat(0.005);
     let inside = start + direction * (face + 0.02);
     let low = Vec3::new(inside.x, start.y + 18. * UNIT, inside.z);
@@ -292,7 +353,7 @@ fn vault(c: &crate::collision::Collision, start: Vec3, direction: Vec3, face: f3
         }
         for beyond in [0.45, 0.7, 1.0] {
             let end = Vec3::new(start.x, height + lift, start.z) + direction * (face + beyond);
-            if !c.clear_hull(end, HEIGHT) {
+            if !c.clear_hull(end, COMMON_HEIGHT) {
                 continue;
             }
             // Reached only when no standable top was found: go over and let
@@ -423,7 +484,7 @@ impl Crowd {
         } else {
             raised.lerp(climb.end, (t - 0.65) / 0.35)
         };
-        let position = c.slide(current, desired - current, crate::collision::HEIGHT);
+        let position = c.slide(current, desired - current, crate::collision::COMMON_HEIGHT);
         if position.distance_squared(desired) > 0.01 {
             self.climbs.remove(&id);
             return Some((position, 0, 0.));
@@ -543,13 +604,13 @@ mod tests {
     }
     #[test]
     fn common_hulls_escape_shallow_rail_corners_without_crossing_the_rail() {
-        use crate::collision::{Collision, RADIUS, UNIT};
+        use crate::collision::{Collision, COMMON_RADIUS, UNIT};
         for overlap in [0.005, 3. * UNIT] {
             let mut collision = Collision::test_solid_floor();
             collision.test_add_box(Vec3::new(0.6, 0., -2.), Vec3::new(0.7, 3., 2.));
             collision.test_add_box(Vec3::new(-2., 0., 0.6), Vec3::new(2., 3., 0.7));
             let collision = collision.for_common();
-            let start = Vec3::new(0.6 - RADIUS + overlap, 0.004, 0.6 - RADIUS + overlap);
+            let start = Vec3::new(0.6 - COMMON_RADIUS + overlap, 0.004, 0.6 - COMMON_RADIUS + overlap);
             let mut point = start;
             let mut vertical = 0.;
             for _ in 0..30 {
@@ -643,7 +704,7 @@ mod tests {
             finished && current.y > 1.19 && current.x > 0.8,
             "{current:?}"
         );
-        assert!(collision.grounded(current, crate::collision::HEIGHT));
+        assert!(collision.grounded(current, crate::collision::COMMON_HEIGHT));
         collision.test_add_box(Vec3::new(-1., 2., -2.), Vec3::new(3., 2.2, 2.));
         assert!(ledge(&collision, start, Vec3::X).is_none());
     }
@@ -733,7 +794,7 @@ mod navigation_harness {
             let d = centers[a].distance(centers[b]);
             if !(15. ..=45.).contains(&d) { continue; }
             let start = centers[a] + Vec3::Y * 0.02;
-            if !common.clear_hull(start, crate::collision::HEIGHT) { continue; }
+            if !common.clear_hull(start, crate::collision::COMMON_HEIGHT) { continue; }
             chosen.push((a, b));
         }
         let mut ok = 0;
@@ -799,7 +860,7 @@ mod navigation_harness {
                 }
                 let mut pounded = false;
                 let (p, v, outcome) = chase(&common, &mut crowd, id, position, toward, vertical, dt, |from, dir| {
-                    pounded = logic.pound_obstacle(from, dir, &common);
+                    pounded = logic.pound_obstacle(from, dir, &common, false);
                     pounded
                 });
                 let flat = ((p - position) * Vec3::new(1., 0., 1.), (toward * Vec3::new(1., 0., 1.)).normalize_or_zero());

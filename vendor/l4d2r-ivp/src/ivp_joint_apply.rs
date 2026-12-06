@@ -98,7 +98,7 @@ pub mod tests {
     use super::*;
     use bevy::prelude::{Vec3, Mat3};
     use serde_json::{Value,json};
-    fn data() -> Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-apply.json")).unwrap() }
+    fn data() -> Value { serde_json::from_str(&crate::native_fixture("native-ivp-group-apply.json")).unwrap() }
     fn f(v:&Value)->f32 { f32::from_bits(v.as_u64().unwrap() as u32) }
     fn d(v:&Value)->f64 { f64::from_bits(v.as_u64().unwrap()) }
     pub fn body(p:&Value)->Body {

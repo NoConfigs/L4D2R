@@ -13,6 +13,10 @@ pub struct Physical {pub flags:u16,pub mass:f32,pub inertia:Vec3}
 #[derive(Clone,Copy,Debug)]
 pub struct Report {pub solved:bool,pub fast:bool,pub committed:bool}
 pub fn respond(contacts:&mut [&mut RetainedContact],cores:&mut [Core],physical:&[Physical],participating:&[usize],dt:f32,allowance_factor:f32,bound:f32)->Result<Report,&'static str>{
+    respond_with_limits(contacts,cores,physical,participating,dt,allowance_factor,bound,None)
+}
+pub fn respond_with_limits(contacts:&mut [&mut RetainedContact],cores:&mut [Core],physical:&[Physical],participating:&[usize],dt:f32,allowance_factor:f32,bound:f32,limits:Option<&[Vec2]>)->Result<Report,&'static str>{
+    if limits.is_some_and(|l|l.len()!=cores.len()||l.iter().any(|v|!v.is_finite()||v.min_element()<=0.)){return Err("invalid public normal-response limits");}
     if physical.len()!=cores.len()||contacts.is_empty()||contacts.len()>150||!dt.is_finite()||dt<=0.||!dt.recip().is_finite()
         ||!allowance_factor.is_finite()||allowance_factor<0.||!bound.is_finite()||bound<0.
         ||participating.iter().any(|&i|i>=cores.len()||physical[i].flags&2!=0)
@@ -37,7 +41,7 @@ pub fn respond(contacts:&mut [&mut RetainedContact],cores:&mut [Core],physical:&
     let mut next_cores=cores.to_vec();let mut next_contacts=contacts.iter().map(|c|(**c).clone()).collect::<Vec<_>>();
     let energy_cores=|values:&[Core]|participating.iter().map(|&i|{let c=values[i];let p=physical[i];energy::Core{flags:p.flags,mass:p.mass,inertia:p.inertia,linear:c.linear,angular:c.angular,pending_linear:c.pending_linear,pending_angular:c.pending_angular}}).collect::<Vec<_>>();
     let before=energy_cores(&next_cores);
-    for (c,x) in next_contacts.iter_mut().zip(impulses){c.apply_batch_normal(&mut next_cores,x*scale,false,dt,dt.recip())?;}
+    for (c,x) in next_contacts.iter_mut().zip(impulses){c.apply_batch_normal_with_limits(&mut next_cores,x*scale,false,dt,dt.recip(),limits)?;}
     let mut after=energy_cores(&next_cores);let committed=energy::accepts(&before,&after,allowance_factor,bound);energy::finish(&mut after,committed);
     for (&i,a) in participating.iter().zip(after){let c=&mut next_cores[i];c.linear=a.linear;c.angular=a.angular;c.pending_linear=a.pending_linear;c.pending_angular=a.pending_angular;}
     #[cfg(test)] BATCH_AUDIT.with(|audit|{if let Some(a)=audit.borrow_mut().as_mut(){let row=a.last_mut().unwrap();row["committed"]=serde_json::json!(committed);row["cores_after"]=audit_cores(&next_cores);}});

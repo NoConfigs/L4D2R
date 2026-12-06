@@ -79,7 +79,7 @@ mod tests {
     fn actual_bsp_compact_topology_and_feature_identities_match_native(){
         use l4d2_formats::phy::{CompactEdge,CompactEdgeId};
         let root=std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");if !root.exists(){return;}
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-bsp-topology.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-bsp-topology.json")).unwrap();
         let mut edge_count=0;let mut identity_count=0;
         for case in data["maps"].as_array().unwrap(){
             let name=case["map"].as_str().unwrap();let bytes=std::fs::read(root.join("left4dead2/maps").join(format!("{name}.bsp"))).unwrap();
@@ -135,7 +135,7 @@ mod tests {
     }
     use super::*;
     use serde_json::Value;
-    fn fixture()->Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-create.json")).unwrap()}
+    fn fixture()->Value {serde_json::from_str(&crate::native_fixture("native-ivp-create.json")).unwrap()}
     fn f(v:&Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(v:&Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&v[i])))}
     fn feature(c:&Value)->Feature {Feature {kind:c["kind"].as_i64().unwrap() as i16,edge:c["edge"].as_u64().unwrap(),opposite:c["opposite"].as_u64().unwrap(),triangle:c["triangle"].as_u64().unwrap(),ledge:c["ledge"].as_u64().unwrap(),vertex:c["vertex"].as_u64().unwrap() as u16,vertices:std::array::from_fn(|i|v(&c["vertices"][i]))}}

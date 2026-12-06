@@ -1,5 +1,6 @@
 //! Bot visual acquisition and aim reconstructed from the owned retail binary.
-//! Hearing, shared knowledge and full target priorities remain separate gaps.
+//! Nearby movement and attack cues can orient the bot; full sound events,
+//! shared knowledge and retail threat priorities remain separate gaps.
 use crate::{collision::UNIT, game_state::Weapon};
 use bevy::prelude::*;
 pub const VISION_RANGE: f32 = 1500. * UNIT;
@@ -9,6 +10,26 @@ pub const VISION_RANGE: f32 = 1500. * UNIT;
 /// close is always known: it is heard inside sb_near_hearing_range (500,
 /// OnSound 103a2270).
 pub const CLOSE_THREAT_RANGE: f32 = 200. * UNIT;
+const NEAR_HEARING_RANGE: f32 = 500. * UNIT;
+pub const FAR_HEARING_RANGE: f32 = 1500. * UNIT;
+fn hearing_chance(distance: f32) -> f32 {
+    ((FAR_HEARING_RANGE - distance) / (FAR_HEARING_RANGE - NEAR_HEARING_RANGE)).clamp(0., 1.)
+}
+
+#[derive(Clone, Copy)]
+struct Noise {
+    source: u64,
+    position: Vec3,
+    aware_at: f32,
+    expires_at: f32,
+}
+
+fn sound_roll(index: usize, source: u64, sample: u32, salt: u64) -> f32 {
+    let mut n = source ^ (index as u64).wrapping_mul(0x9e37_79b9) ^ (sample as u64).rotate_left(32) ^ salt;
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((n ^ (n >> 31)) >> 40) as f32 / 16_777_216.
+}
 const VISION_COS_HALF_FOV: f32 = std::f32::consts::FRAC_1_SQRT_2;
 // Survivor vision reset (103a73e0): RandomFloat(0.2, 0.3), retained
 // per bot. Use an independent deterministic draw for reproducible local play;
@@ -53,6 +74,9 @@ struct Track {
     acquired: f32,
     bloom: f32,
     recognition_delay: f32,
+    listening: bool,
+    noises: Vec<Noise>,
+    sound_serial: u32,
 }
 #[derive(Default)]
 pub struct Aim(Vec<Track>);
@@ -73,6 +97,57 @@ impl Aim {
     pub fn tracking(&self, index: usize) -> bool {
         self.0.get(index).is_some_and(|t| t.target.is_some())
     }
+    pub fn listening(&self, index: usize) -> bool {
+        self.0.get(index).is_some_and(|t| t.listening)
+    }
+    pub fn update_sounds(&mut self, index: usize, enabled: bool) {
+        let Some(t) = self.0.get_mut(index) else { return };
+        if enabled {
+            t.noises.retain(|noise| t.clock < noise.expires_at);
+        } else {
+            t.noises.clear();
+        }
+    }
+
+    pub fn receive_sound(&mut self, index: usize, source: u64, position: Vec3, distance: f32) {
+        let Some(t) = self.0.get_mut(index) else { return };
+        let existing = t.noises.iter().position(|noise| noise.source == source);
+        if existing.is_some_and(|i| t.clock < t.noises[i].aware_at) { return; }
+        let serial = t.sound_serial;
+        t.sound_serial = serial.wrapping_add(1);
+        if sound_roll(index, source, serial, 1) >= hearing_chance(distance) { return; }
+        if let Some(i) = existing {
+            t.noises[i].position = position;
+            t.noises[i].expires_at = t.clock + 1.;
+            return;
+        }
+        if t.noises.len() >= 64 {
+            let oldest = t.noises.iter().enumerate()
+                .min_by(|(_, a), (_, b)| a.expires_at.total_cmp(&b.expires_at))
+                .map(|(i, _)| i).unwrap();
+            t.noises.swap_remove(oldest);
+        }
+        let aware_at = t.clock + 0.3 + 0.7 * sound_roll(index, source, serial, 2);
+        t.noises.push(Noise { source, position, aware_at, expires_at: aware_at + 1. });
+    }
+
+    pub fn heard(&self, index: usize) -> impl Iterator<Item = (u64, Vec3)> + '_ {
+        self.0.get(index).into_iter().flat_map(|t| {
+            t.noises.iter().filter_map(move |n| {
+                (t.clock >= n.aware_at && t.clock < n.expires_at).then_some((n.source, n.position))
+            })
+        })
+    }
+
+    /// Redirect attention without starting a visual acquisition or allowing a shot.
+    pub fn orient_to_noise(&mut self, index: usize, offset: Vec3, aim: &mut Vec3, dt: f32) {
+        let Some(t) = self.0.get_mut(index) else { return };
+        let planar = offset.with_y(0.).normalize_or_zero();
+        if planar == Vec3::ZERO { return; }
+        t.target = None;
+        t.listening = true;
+        *aim = turn_towards(aim.normalize_or_zero(), planar, dt);
+    }
     pub fn advance(&mut self, index: usize, dt: f32, weapon: &Weapon) {
         while self.0.len() <= index {
             self.0.push(Track {
@@ -82,15 +157,17 @@ impl Aim {
         }
         let t = &mut self.0[index];
         t.clock += dt;
+        t.listening = false;
         t.bloom = weapon.accuracy.ease(t.bloom, weapon.accuracy.target(true, false, 0., Default::default()), dt);
     }
     pub fn forget(&mut self, index: usize) {
         if let Some(t) = self.0.get_mut(index) {
             t.target = None;
+            t.listening = false;
         }
     }
-    /// Called only for a visible, spawned target. Hidden coordinates never
-    /// enter the aim state; losing sight requires a new acquisition.
+    /// Called only for a visible, spawned target. Hearing never counts as
+    /// a sighting; losing sight requires a new acquisition.
     pub fn observe(
         &mut self,
         index: usize,
@@ -100,6 +177,7 @@ impl Aim {
         dt: f32,
     ) -> bool {
         let t = &mut self.0[index];
+        t.listening = false;
         if t.target != Some(target) {
             t.target = Some(target);
             t.acquired = t.clock;
@@ -135,6 +213,44 @@ impl Aim {
         t.bloom = weapon.accuracy.after_shot(t.bloom, false);
     }
 }
+#[cfg(test)]
+#[test]
+fn hearing_obeys_near_range_and_does_not_acquire_a_target() {
+    assert_eq!(hearing_chance(500. * UNIT), 1.);
+    assert!((hearing_chance(1000. * UNIT) - 0.5).abs() < 0.0001);
+    assert_eq!(hearing_chance(1500. * UNIT), 0.);
+
+    let weapon = crate::game_state::tests_weapon();
+    let mut state = Aim::default();
+    state.advance(0, 0.01, &weapon);
+    state.receive_sound(0, 17, Vec3::X, 1.);
+    state.receive_sound(0, 18, Vec3::Y, 1.);
+    state.advance(0, 0.29, &weapon);
+    assert!(state.heard(0).next().is_none(), "no instant awareness");
+    state.advance(0, 0.72, &weapon);
+    assert_eq!(state.heard(0).collect::<Vec<_>>(), [(17, Vec3::X), (18, Vec3::Y)]);
+    state.advance(0, 1.01, &weapon);
+    assert!(state.heard(0).next().is_none(), "old locations expire");
+    state.update_sounds(0, false);
+    state.advance(0, 1., &weapon);
+    assert!(state.heard(0).next().is_none(), "competitive modes do not use hearing");
+    state.receive_sound(0, 17, Vec3::X, 1.);
+    state.update_sounds(0, false);
+    state.advance(0, 1., &weapon);
+    assert!(state.heard(0).next().is_none(), "changing mode clears pending cues");
+    let mut forward = Vec3::NEG_Z;
+    for _ in 0..45 {
+        state.advance(0, 1. / 60., &weapon);
+        state.orient_to_noise(0, Vec3::X, &mut forward, 1. / 60.);
+        assert!(state.listening(0));
+        assert!(!state.tracking(0));
+    }
+    assert!(forward.dot(Vec3::X) > 0.9);
+    assert!(!state.observe(0, 1, Vec3::X, &mut forward, 1. / 60.));
+    assert!(state.tracking(0));
+    assert!(!state.listening(0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

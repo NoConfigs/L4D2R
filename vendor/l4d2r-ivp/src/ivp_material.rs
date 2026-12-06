@@ -41,7 +41,7 @@ mod tests {
     use super::*;
     #[test]
     fn owned_material_products_clamps_and_controller_direction_match_native(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-material.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-material.json")).unwrap();
         let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;
         let k=Settings{minimum_normal_square:f(&data["constants"]["minimum_normal_square"]),axis_threshold:f(&data["constants"]["axis_threshold"])};
         let mut count=0;let mut overrides=0;let mut negative_underflows=0;

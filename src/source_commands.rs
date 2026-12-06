@@ -146,6 +146,8 @@ const CVARS: &[(&str, &str)] = &[
     ("sv_cheats", "0"), ("sv_allow_votes", "1"), ("sv_player_stuck_tolerance", "10"),
     ("sv_regeneration_force_on", "0"), ("director_afk_timeout", "45"),
     ("director_no_survivor_bots", "0"), ("mp_gamemode", "coop"),
+    ("z_survivor_respawn_health", "50"),
+    ("rescue_min_dead_time", "60"), ("rescue_yell_delay", "1"), ("rescue_yell_interval", "6"),
     ("mp_allowspectators", "1"), ("z_finale_spawn_safety_range", "600"), ("fps_max", "300"),
     ("cl_interp", "0.1"), ("fog_override", "0"), ("fog_start", "-1"), ("fog_end", "-1"),
     ("fog_color", "-1 -1 -1"), ("fog_startskybox", "-1"), ("fog_endskybox", "-1"),
@@ -156,6 +158,28 @@ pub fn cvar(name: &str) -> Option<String> {
     let name = name.to_ascii_lowercase();
     with(|b| b.cvars.get(&name).cloned())
         .or_else(|| CVARS.iter().find(|(n, _)| *n == name).map(|(_, d)| d.to_string()))
+}
+
+/// Health restored by checkpoint and rescue-closet spawns, not defibrillators.
+pub fn survivor_respawn_health() -> f32 {
+    respawn_health_value(cvar("z_survivor_respawn_health").as_deref())
+}
+
+fn respawn_health_value(text: Option<&str>) -> f32 {
+    text.and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= 1. && *value < i32::MAX as f32)
+        .map(f32::trunc)
+        .unwrap_or(50.)
+}
+
+#[cfg(test)]
+#[test]
+fn survivor_respawn_health_matches_retail_integer_setting() {
+    assert_eq!(respawn_health_value(None), 50.);
+    assert_eq!(respawn_health_value(Some("72.9")), 72.);
+    for bad in ["0", "-5", "bad", "NaN", "inf", "1e20"] {
+        assert_eq!(respawn_health_value(Some(bad)), 50.);
+    }
 }
 
 /// Set or print a table cvar; None when `command` is not one.

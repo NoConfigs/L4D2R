@@ -3,7 +3,7 @@
 use crate::{ivp_contact::Core,ivp_history::History,ivp_refresh as refresh,ivp_single as single};
 use crate::{ivp_friction as friction,ivp_slip as slip};
 use bevy::prelude::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-diagnostics"))]
 thread_local!{pub static TANGENT_AUDIT:std::cell::RefCell<Option<Vec<serde_json::Value>>>=const{std::cell::RefCell::new(None)};}
 
 
@@ -133,10 +133,15 @@ impl RetainedContact {
     /// Batch response queues impulses; the caller still owns the coupled
     /// solve and its energy acceptance/commit decision.
     pub fn apply_batch_normal(&mut self,cores:&mut [Core],impulse:f32,skip:bool,dt:f32,inverse_dt:f32)->Result<(),&'static str>{
+        self.apply_batch_normal_with_limits(cores,impulse,skip,dt,inverse_dt,None)
+    }
+    pub fn apply_batch_normal_with_limits(&mut self,cores:&mut [Core],impulse:f32,skip:bool,dt:f32,inverse_dt:f32,limits:Option<&[Vec2]>)->Result<(),&'static str>{
         let row=self.normal_row()?;
         if ![impulse,dt,inverse_dt].iter().all(|v|v.is_finite())||dt<=0.||inverse_dt<=0.
             ||row.bodies.iter().flatten().any(|&i|i>=cores.len()){return Err("invalid queued normal contact response");}
-        if let Some(value)=crate::ivp_history::apply(&mut self.state.normal,impulse,skip,dt,inverse_dt){crate::ivp_contact::accumulate(cores,row,value);}
+        if let Some(value)=crate::ivp_history::apply(&mut self.state.normal,impulse,skip,dt,inverse_dt){
+            if let Some(limits)=limits{crate::ivp_contact::accumulate_limited(cores,row,value,limits)?;}else{crate::ivp_contact::accumulate(cores,row,value);}
+        }
         Ok(())
     }
     pub fn refresh(
@@ -185,9 +190,9 @@ impl RetainedContact {
         //100fe9b0 traverses the stored group in reverse. Every following
         // response must observe the preceding response's changed raw cores.
         for i in (0..contacts.len()).rev(){let c=&contacts[i];
-            #[cfg(test)] let before=next_cores.clone();
+            #[cfg(any(test, feature = "test-diagnostics"))] let before=TANGENT_AUDIT.with(|audit| audit.borrow().is_some()).then(|| next_cores.clone());
             outcomes[i]=Some(c.prepared.as_ref().unwrap().respond_friction_limit(&mut next_cores,frames,c.state.normal.force,&mut next[i],&settings[i],Some(limit))?);
-            #[cfg(test)] TANGENT_AUDIT.with(|audit|{if let Some(a)=audit.borrow_mut().as_mut(){let g=c.geometry().unwrap();let o=outcomes[i].as_ref().unwrap();a.push(serde_json::json!({"time":c.state.refresh.time.to_bits(),"owners":c.owners,"index":i,"point":g.point.to_array(),"basis":[g.basis[0].to_array(),g.basis[1].to_array()],"force":c.state.normal.force,"mix_before":c.state.refresh.mix,"mix_after":next[i].slip.mix,"matrix":o.matrix,"speed":o.speed,"impulse":o.impulse,"initialized":o.initialized,"applied":o.applied,"linear_before":before[0].linear.to_array(),"angular_before":before[0].angular.to_array(),"linear_after":next_cores[0].linear.to_array(),"angular_after":next_cores[0].angular.to_array()}));}});
+            #[cfg(any(test, feature = "test-diagnostics"))] if let Some(before)=before { TANGENT_AUDIT.with(|audit|{if let Some(a)=audit.borrow_mut().as_mut(){let g=c.geometry().unwrap();let o=outcomes[i].as_ref().unwrap();a.push(serde_json::json!({"time":c.state.refresh.time.to_bits(),"owners":c.owners,"index":i,"point":g.point.to_array(),"basis":[g.basis[0].to_array(),g.basis[1].to_array()],"force":c.state.normal.force,"mix_before":c.state.refresh.mix,"mix_after":next[i].slip.mix,"matrix":o.matrix,"speed":o.speed,"impulse":o.impulse,"initialized":o.initialized,"applied":o.applied,"linear_before":before[0].linear.to_array(),"angular_before":before[0].angular.to_array(),"linear_after":next_cores[0].linear.to_array(),"angular_after":next_cores[0].angular.to_array()}));}}); }
 
         }
         cores.copy_from_slice(&next_cores);
@@ -258,7 +263,7 @@ mod tests {
     fn core(b:&Value)->Core{Core{inverse_mass:f(&b["inverse_mass"]),inverse_inertia:v(&b["inverse_inertia"]),linear:v(&b["linear"]),angular:v(&b["angular"]),pending_linear:v(&b["pending_linear"]),pending_angular:v(&b["pending_angular"])}}
     #[test]
     fn native_group_constructor_clear_and_refresh_flag_policy_match(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-phase.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-group-phase.json")).unwrap();
         for row in data["constructors"].as_array().unwrap(){let group=FrictionGroup::default();assert_eq!(group.timer,row["timer"].as_i64().unwrap() as i32);assert_eq!(group.energy.to_bits(),f(&row["energy"]).to_bits());assert!(row["other_bytes_unchanged"].as_bool().unwrap());}
         for row in data["clears"].as_array().unwrap(){let kind=row["kind"].as_i64().unwrap() as i32;let n=row["size"].as_u64().unwrap() as usize;
             let mut groups=(0..n).map(|i|FrictionGroup{timer:kind-i as i32,energy:0.031*(kind+i as i32-17) as f32}).collect::<Vec<_>>();
@@ -278,9 +283,9 @@ mod tests {
     }
     #[test]
     fn retained_batch_friction_preserves_native_reverse_order_and_shared_core_evolution(){
-        let friction:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-friction.json")).unwrap();
-        let slip:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-slip.json")).unwrap();
-        let groups:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-redistribute.json")).unwrap();
+        let friction:Value=serde_json::from_str(&crate::native_fixture("native-ivp-friction.json")).unwrap();
+        let slip:Value=serde_json::from_str(&crate::native_fixture("native-ivp-slip.json")).unwrap();
+        let groups:Value=serde_json::from_str(&crate::native_fixture("native-ivp-redistribute.json")).unwrap();
         let rows=friction["cases"].as_array().unwrap();let calls=slip["cases"].as_array().unwrap();
         let (mut group_count,mut response_count)=(0,0);
         for group in groups["work"].as_array().unwrap(){

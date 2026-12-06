@@ -48,7 +48,7 @@ fn reference_state(value:&serde_json::Value)->State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture()->serde_json::Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-lifetime.json")).unwrap()}
+    fn fixture()->serde_json::Value {serde_json::from_str(&crate::native_fixture("native-ivp-lifetime.json")).unwrap()}
     #[test]
     fn native_managed_ordering_and_pruned_list_states_match() {
         let data=fixture();let mut sorts=0;let mut prunes=0;let mut removed=0;
@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn pre_prune_dispatch_and_normal_mode_assignment_compose() {
         let data=fixture();let cases=data["cases"].as_array().unwrap();
-        let normal:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-history.json")).unwrap();
+        let normal:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-history.json")).unwrap();
         let mut groups=0;let mut one=0;let mut zero=0;
         for case in cases.iter().filter(|c|c["step"].as_i64().unwrap()>=0 && c["operation"]=="sort") {
             let sequence=case["sequence"].as_u64().unwrap();let same=|other:&serde_json::Value|other["capture"]==case["capture"]&&other["model"]==case["model"];

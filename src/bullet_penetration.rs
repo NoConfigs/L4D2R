@@ -58,6 +58,8 @@ pub fn modifier(material: u8) -> f32 {
 /// A world surface on the bullet's path.
 #[derive(Clone, Copy, Debug)]
 pub struct Wall {
+    pub mark_entry: bool,
+    pub mark_exit: bool,
     /// Distance from the muzzle to the entry face.
     pub entry: f32,
     pub normal: Vec3,
@@ -133,7 +135,9 @@ pub fn walk<T>(
         let Some(w) = next else {
             return path;
         };
-        path.marks.push((w.entry, w.normal, w.material));
+        if w.mark_entry {
+            path.marks.push((w.entry, w.normal, w.material));
+        }
         path.end = w.entry;
         if layers <= 1 || (pen.max_distance > 0. && w.entry > pen.max_distance) {
             return path;
@@ -149,7 +153,9 @@ pub fn walk<T>(
             return path;
         }
         layers -= 1;
-        path.marks.push((exit, -w.normal, w.exit_material));
+        if w.mark_exit {
+            path.marks.push((exit, -w.normal, w.exit_material));
+        }
         // Skip any characters inside the wall.
         while targets.next_if(|t| t.distance < exit).is_some() {}
         from = exit + 0.01 * UNIT;
@@ -167,38 +173,41 @@ pub fn world_wall(
 ) -> impl FnMut(f32) -> Option<Wall> + '_ {
     move |from| {
         let start = origin + ray * from;
-        let t = collision.trace(start, origin + ray * range, Vec3::ZERO);
+        let (t, surface) = collision.trace_with_surface(start, origin + ray * range, Vec3::ZERO);
         if t.fraction >= 1. {
             return None;
         }
         let entry = from + t.fraction * (range - from);
         let hit = origin + ray * entry;
-        let material = material_between(collision, hit - ray * UNIT, hit + ray * UNIT);
+        let (material, mark_entry) = impact_surface(surface);
+        if surface.is_some_and(|(_, flags)| flags & 0x6 != 0) {
+            return Some(Wall { entry, normal: t.normal, exit: None, material, exit_material: 0, mark_entry: false, mark_exit: false });
+        }
         let mut exit = None;
-        let mut exit_material = 0;
+        let (mut exit_material, mut mark_exit) = (0, true);
         let mut step = STEP;
         while step <= PROBE {
             let probe = hit + ray * step * UNIT;
-            let back = collision.trace(probe, hit, Vec3::ZERO);
-            if !back.start_solid {
-                let at = entry + step * UNIT * (1. - back.fraction);
-                exit = Some(at);
-                let face = origin + ray * at;
-                exit_material = material_between(collision, face + ray * UNIT, face - ray * UNIT);
+            let (back, back_surface) = collision.trace_with_surface(probe, hit, Vec3::ZERO);
+            if !back.start_solid && back.fraction < 1. {
+                exit = Some(entry + step * UNIT * (1. - back.fraction));
+                (exit_material, mark_exit) = impact_surface(back_surface);
                 break;
             }
             step += STEP;
         }
-        Some(Wall { entry, normal: t.normal, exit, material, exit_material })
+        Some(Wall { entry, normal: t.normal, exit, material, exit_material, mark_entry, mark_exit })
     }
 }
 
-fn material_between(collision: &crate::collision::Collision, a: Vec3, b: Vec3) -> u8 {
-    let source = |p: Vec3| [p.x / UNIT, -p.z / UNIT, p.y / UNIT];
-    collision
-        .source_ray(source(a), source(b), l4d2r_game_core::trace::MASK_SHOT, true)
-        .and_then(|(_, _, texinfo, _)| texinfo)
-        .map_or(0, world_material)
+// Sky ceilings, NODRAW and NODECALS still stop the trace; they do not
+// receive the floating concrete fallback from the visible impact system.
+fn receives_decal(flags: i32) -> bool {
+    flags & (0x2 | 0x4 | 0x80 | 0x2000) == 0
+}
+
+fn impact_surface(surface: Option<(usize, i32)>) -> (u8, bool) {
+    surface.map_or((0, true), |(id, flags)| (world_material(id), receives_decal(flags)))
 }
 
 /// Game material (surfaceproperties "gamematerial") of each surface name.
@@ -275,10 +284,26 @@ mod tests {
     }
 
     #[test]
+    fn sky_keeps_blocking_shots_without_leaving_an_impact_mark() {
+        assert!(!receives_decal(0x2));
+        assert!(!receives_decal(0x4));
+        assert!(!receives_decal(0x80));
+        assert!(!receives_decal(0x2000));
+        assert!(receives_decal(0x800));
+        let path = walk(rifle(), 500. * UNIT, vec![target(200., 1)], |_| Some(Wall {
+            entry: 100. * UNIT, normal: Vec3::NEG_Y, material: b'C', exit: None,
+            exit_material: 0, mark_entry: receives_decal(0x4), mark_exit: false,
+        }));
+        assert!(path.hits.is_empty() && path.marks.is_empty());
+        assert_eq!(path.end, 100. * UNIT);
+    }
+
+    #[test]
     fn walls_pass_by_thickness_and_material() {
         let wall = |thick: f32, material: u8| {
             move |from: f32| {
                 (from < 100. * UNIT).then_some(Wall {
+                    mark_entry: true, mark_exit: true,
                     entry: 100. * UNIT,
                     normal: Vec3::X,
                     exit: Some((100. + thick) * UNIT),
@@ -298,7 +323,7 @@ mod tests {
         assert!(walk(pistol, 2500. * UNIT, behind(), wall(16., b'C')).hits.is_empty());
         // No far side within 24 units: blocked.
         let thick = |from: f32| {
-            (from < 100. * UNIT).then_some(Wall { entry: 100. * UNIT, normal: Vec3::X, exit: None, material: b'W', exit_material: 0 })
+            (from < 100. * UNIT).then_some(Wall { mark_entry: true, mark_exit: true, entry: 100. * UNIT, normal: Vec3::X, exit: None, material: b'W', exit_material: 0 })
         };
         assert!(walk(rifle(), 3000. * UNIT, behind(), thick).hits.is_empty());
     }
@@ -306,7 +331,7 @@ mod tests {
     #[test]
     fn a_common_then_a_wall_uses_both_layers() {
         let wall = |from: f32| {
-            (from < 150. * UNIT).then_some(Wall { entry: 150. * UNIT, normal: Vec3::X, exit: Some(152. * UNIT), material: b'W', exit_material: b'W' })
+            (from < 150. * UNIT).then_some(Wall { mark_entry: true, mark_exit: true, entry: 150. * UNIT, normal: Vec3::X, exit: Some(152. * UNIT), material: b'W', exit_material: b'W' })
         };
         let p = walk(rifle(), 3000. * UNIT, vec![target(100., 1), target(200., 2)], wall);
         assert_eq!(ids(&p), vec![1]);

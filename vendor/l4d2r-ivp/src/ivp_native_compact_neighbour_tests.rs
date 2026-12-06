@@ -76,10 +76,10 @@ fn transactional_compact_owner_matches_native_triangle_material_stacks(){check(t
 #[test]
 fn transactional_compact_owner_matches_native_live_world_material_remaps(){check(true,Cases::OwnedLiveMaterial);}
 fn check(discover:bool,cases:Cases){
- let material_systems:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-compact-material-systems.json")).unwrap();
+ let material_systems:Value=serde_json::from_str(&crate::native_fixture("native-ivp-compact-material-systems.json")).unwrap();
  let system_bank=|w:&crate::ivp_registered_contacts::ContactWorld|json!((1..=3).map(|object|w.contacts().material_system_snapshot(object)).collect::<Vec<_>>());
  let rest=matches!(cases,Cases::OwnedRest|Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign);let materials=matches!(cases,Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign);let dispatch=cases==Cases::Dispatch;let impact=matches!(cases,Cases::Impact|Cases::Dispatch);let warm=cases!=Cases::Startup;let motion=matches!(cases,Cases::Velocity|Cases::Impact|Cases::Dispatch|Cases::Prediction|Cases::Far|Cases::Collision|Cases::OwnedCollision|Cases::OwnedImpactWake|Cases::OwnedSleep|Cases::OwnedRewake|Cases::OwnedRest|Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign);
- let data:Value=serde_json::from_str(match cases{Cases::OwnedLiveMaterial=>include_str!("../../../tools/fixtures/native-ivp-compact-live-material.json"),Cases::OwnedMaterialAssign=>include_str!("../../../tools/fixtures/native-ivp-compact-material-assign.json"),Cases::OwnedObjectMaterial=>include_str!("../../../tools/fixtures/native-ivp-compact-object-material.json"),Cases::OwnedLiveRegistry=>include_str!("../../../tools/fixtures/native-ivp-compact-live-registry.json"),Cases::OwnedMaterial=>include_str!("../../../tools/fixtures/native-ivp-compact-material-stack.json"),Cases::OwnedRest=>include_str!("../../../tools/fixtures/native-ivp-compact-rest.json"),Cases::OwnedRewake=>include_str!("../../../tools/fixtures/native-ivp-compact-rewake.json"),Cases::OwnedSleep=>include_str!("../../../tools/fixtures/native-ivp-compact-sleep.json"),Cases::OwnedImpactWake=>include_str!("../../../tools/fixtures/native-ivp-compact-impact-wake.json"),Cases::OwnedCollision=>include_str!("../../../tools/fixtures/native-ivp-compact-collision.json"),Cases::Collision=>include_str!("../../../tools/fixtures/native-ivp-compact-collision.json"),Cases::Far=>include_str!("../../../tools/fixtures/native-ivp-compact-far-world.json"),Cases::Prediction=>include_str!("../../../tools/fixtures/native-ivp-compact-prediction.json"),Cases::Dispatch=>include_str!("../../../tools/fixtures/native-ivp-compact-postimpact.json"),Cases::Impact=>include_str!("../../../tools/fixtures/native-ivp-compact-impact.json"),Cases::Velocity=>include_str!("../../../tools/fixtures/native-ivp-compact-wake-motion.json"),Cases::Epochs=>include_str!("../../../tools/fixtures/native-ivp-compact-wake-epochs.json"),Cases::Startup=>include_str!("../../../tools/fixtures/native-ivp-compact-wake-neighbour.json")}).unwrap();
+ let data:Value=serde_json::from_str(&match cases{Cases::OwnedLiveMaterial=>crate::native_fixture("native-ivp-compact-live-material.json"),Cases::OwnedMaterialAssign=>crate::native_fixture("native-ivp-compact-material-assign.json"),Cases::OwnedObjectMaterial=>crate::native_fixture("native-ivp-compact-object-material.json"),Cases::OwnedLiveRegistry=>crate::native_fixture("native-ivp-compact-live-registry.json"),Cases::OwnedMaterial=>crate::native_fixture("native-ivp-compact-material-stack.json"),Cases::OwnedRest=>crate::native_fixture("native-ivp-compact-rest.json"),Cases::OwnedRewake=>crate::native_fixture("native-ivp-compact-rewake.json"),Cases::OwnedSleep=>crate::native_fixture("native-ivp-compact-sleep.json"),Cases::OwnedImpactWake=>crate::native_fixture("native-ivp-compact-impact-wake.json"),Cases::OwnedCollision=>crate::native_fixture("native-ivp-compact-collision.json"),Cases::Collision=>crate::native_fixture("native-ivp-compact-collision.json"),Cases::Far=>crate::native_fixture("native-ivp-compact-far-world.json"),Cases::Prediction=>crate::native_fixture("native-ivp-compact-prediction.json"),Cases::Dispatch=>crate::native_fixture("native-ivp-compact-postimpact.json"),Cases::Impact=>crate::native_fixture("native-ivp-compact-impact.json"),Cases::Velocity=>crate::native_fixture("native-ivp-compact-wake-motion.json"),Cases::Epochs=>crate::native_fixture("native-ivp-compact-wake-epochs.json"),Cases::Startup=>crate::native_fixture("native-ivp-compact-wake-neighbour.json")}).unwrap();
  // Explicit diagnostic override exercises the pending public compound target;
  // ordinary committed fixtures and their assertions remain the default suite.
  let compound_input=(cases==Cases::OwnedMaterialAssign).then(||std::env::var_os("L4D2R_COMPOUND_WORLD_INPUT")).flatten();
@@ -89,6 +89,7 @@ fn check(discover:bool,cases:Cases){
  let mut serialized=(bytes.len() as u32).to_le_bytes().to_vec();serialized.extend(bytes);
  let solids=l4d2_formats::phy::parse_collision(&serialized,1).unwrap();if compound{assert!(solids[0].convexes.len()>1);}else{assert_eq!(solids[0].convexes.len(),1);}let mut merged=0;let mut branches=[0usize;3];let mut original_delta_distinctions=0usize;let mut collisions=0usize;let mut target_wakes=0usize;
  let shared_material_table=crate::ivp_material_backend::WorldMaterialTable::default();
+ let mut stale_ragdoll_constructors=0;
  for case in data["cases"].as_array().unwrap(){
   let mut material_solid=solids[0].clone();
   if materials{let codes=case["triangle_codes"].as_array().unwrap();assert_eq!(codes.len(),material_solid.convexes[0].triangle_headers.len());for (header,code) in material_solid.convexes[0].triangle_headers.iter_mut().zip(codes){header.set_material_index(code.as_u64().unwrap() as i32);}}
@@ -128,7 +129,7 @@ fn check(discover:bool,cases:Cases){
    let mut created=false;
    if discover{
     if compound{
-     let properties=crate::ivp_minimizer::owner::Properties{radius:f(&data["surface"]["radius"]),inverse_diameter:1.,angular_speed:0.,angular_bound:0.,sweep_axis:Vec3::X};
+     let properties=crate::ivp_minimizer::owner::Properties{linear_bound:0.,radius:f(&data["surface"]["radius"]),inverse_diameter:1.,angular_speed:0.,angular_bound:0.,sweep_axis:Vec3::X};
      let timing=crate::ivp_minimizer::owner::Schedule{deadline,dt,delay:0,config:profile,face_epsilon:f32::from_bits(975594773),properties:[properties;2],budgets:[crate::ivp_distance_schedule::Budget{time:0.,flags:0,rates:[0.;2],accumulated:[0.;2]};2],allow_far:false};
      let mut lifecycle=crate::ivp_surface_admission::contacts::discovery::owner::native_lifecycle(owner,actual_queue,clock,timing,rescue_gravity);
      discovery.notify_wake(waking+1,clock,[0.;2],physical.bodies_mut()?,&mut cache,&mut lifecycle)?;
@@ -236,7 +237,7 @@ fn check(discover:bool,cases:Cases){
   if matches!(cases,Cases::OwnedCollision|Cases::OwnedImpactWake|Cases::OwnedSleep|Cases::OwnedRewake|Cases::OwnedRest|Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign){
    use crate::ivp_surface_admission::contacts::discovery::owner::{Owner,Phase};
    let dormant_target=world.bodies()[1].object_flags&255==8;
-   let mut coupled=if compound{Owner::from_recursive_parts_for_test(discovery,compact,cache,&world,rescue_gravity,profile,f32::from_bits(975594773))}else{Owner::from_parts(discovery,compact,cache,&world,rescue_gravity,profile,f32::from_bits(975594773))}.unwrap();
+   let mut coupled=Owner::from_parts(discovery,compact,cache,&world,rescue_gravity,profile,f32::from_bits(975594773)).unwrap();
    // The dormant-target control reaches impact with actor1 still sleeping.
    let fail_case=if cases==Cases::OwnedImpactWake{8}else{4};
    if !rest&&case["id"].as_u64()==Some(fail_case){assert!(case["events"].as_array().unwrap().iter().any(|e|e["kind"]==2));for fail in [Phase::Predicted,Phase::Timed,Phase::Impact,Phase::Woken,Phase::Rebuilt]{
@@ -246,20 +247,20 @@ fn check(discover:bool,cases:Cases){
    }}
    let mut trace=vec![];let mut observed_banks=vec![];
    let diagnostic_case=std::env::var("L4D2R_TRACE_REST_CASE").ok().and_then(|s|s.parse::<u64>().ok());
-   if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_contact_pipeline::TANGENT_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_registered_contacts::PRIMARY_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_movement::AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_batch_normal::BATCH_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_surface_admission::contacts::discovery::owner::OWNER_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));}
+   if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_contact_pipeline::TANGENT_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_registered_contacts::PRIMARY_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_movement::AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));crate::ivp_batch_normal::BATCH_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));if std::env::var_os("L4D2R_TRACE_REST_HULL_BUDGET").is_some(){crate::ivp_hull_budget::BUDGET_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));}if std::env::var_os("L4D2R_TRACE_REST_FAR").is_some(){crate::ivp_far_distance::FAR_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));}if std::env::var_os("L4D2R_TRACE_REST_REFRESH").is_some(){crate::ivp_refresh::REFRESH_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));}crate::ivp_surface_admission::contacts::discovery::owner::OWNER_AUDIT.with(|a|*a.borrow_mut()=Some(vec![]));}
    let steps=case["prediction_steps"].as_u64().unwrap_or(1);
    let mut stack_rollback_gates=0;
    for iteration in 0..steps{
     if cases==Cases::OwnedMaterialAssign{for update in case["material_assignments"].as_array().unwrap(){if update["iteration"].as_u64()==Some(iteration){
      assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&update["before"]),"case{} before material assignment",case["id"]);
-     let expected_systems=material_systems["cases"][case["id"].as_u64().unwrap() as usize]["updates"].as_array().unwrap().iter().find(|u|u["iteration"].as_u64()==Some(iteration)).unwrap();
-     if !compound{assert_eq!(system_bank(&world),expected_systems["before_systems"],"case{} iteration{iteration} before material systems",case["id"]);}
-     let cache_before=(case["id"]==5&&iteration==20&&std::env::var_os("L4D2R_TRACE_MATERIAL_CACHE").is_some()).then(||coupled.snapshot());
+     let expected_systems=(!compound).then(||material_systems["cases"][case["id"].as_u64().unwrap() as usize]["updates"].as_array().unwrap().iter().find(|u|u["iteration"].as_u64()==Some(iteration)).unwrap());
+     if let Some(expected_systems)=expected_systems{assert_eq!(system_bank(&world),expected_systems["before_systems"],"case{} iteration{iteration} before material systems",case["id"]);}
+     let cache_before=(case["id"].as_u64()==Some(diagnostic_case.unwrap_or(5))&&iteration==20&&std::env::var_os("L4D2R_TRACE_MATERIAL_CACHE").is_some()).then(||(coupled.snapshot(),world.contacts().contact_state_snapshot()));
      let noop=(iteration==16).then(||(crate::ivp_registered_contacts::snapshot(&world),coupled.snapshot()));
      coupled.assign_material(&mut world,update["actor"].as_u64().unwrap()+1,update["index"].as_i64().unwrap() as i32).unwrap();
-     if !compound{assert_eq!(system_bank(&world),expected_systems["after_systems"],"case{} iteration{iteration} after material systems",case["id"]);}
+     if let Some(expected_systems)=expected_systems{assert_eq!(system_bank(&world),expected_systems["after_systems"],"case{} iteration{iteration} after material systems",case["id"]);}
      if let Some((physical,owner))=noop{assert_eq!(crate::ivp_registered_contacts::snapshot(&world),physical);assert_eq!(coupled.snapshot(),owner);}
-     if let Some(before)=cache_before{std::fs::write(std::env::var_os("L4D2R_TRACE_MATERIAL_CACHE").unwrap(),serde_json::to_vec(&json!({"before":before,"after":coupled.snapshot(),"clock":format!("{:?}",world.clock())})).unwrap()).unwrap();}
+     if let Some((before,contacts_before))=cache_before{std::fs::write(std::env::var_os("L4D2R_TRACE_MATERIAL_CACHE").unwrap(),serde_json::to_vec(&json!({"before":before,"after":coupled.snapshot(),"contacts_before":contacts_before,"contacts_after":world.contacts().contact_state_snapshot(),"clock":format!("{:?}",world.clock())})).unwrap()).unwrap();}
 
      assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&update["after"]),"case{} after material assignment",case["id"]);
      if case["id"]==68&&iteration==20{let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
@@ -291,7 +292,7 @@ fn check(discover:bool,cases:Cases){
     }}}
 
     if cases==Cases::OwnedMaterial&&case["id"].as_u64()==Some(15){
-     let native:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-compact-material-case15-banks.json")).unwrap();let gate=&native["rollback"];
+     let native:Value=serde_json::from_str(&crate::native_fixture("native-ivp-compact-material-case15-banks.json")).unwrap();let gate=&native["rollback"];
      if iteration==gate["iteration"].as_u64().unwrap(){let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
       assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Inactive&&e.clock.time.to_bits()==gate["time"].as_u64().unwrap(){reached=true;Err("injected inactive-query completion failure")}else{Ok(())}),Err("injected inactive-query completion failure"));
       assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
@@ -310,6 +311,103 @@ fn check(discover:bool,cases:Cases){
       stack_rollback_gates+=1;
      }}
     }
+    if compound{for action in case["public_velocity_changes"].as_array().into_iter().flatten(){if action["iteration"].as_u64()==Some(iteration){
+     let actor=action["actor"].as_u64().unwrap() as usize;
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} iteration{iteration} before compound public velocity",case["id"]);
+     world.set_velocity(actor,(!action["linear"].is_null()).then(||v(&action["linear"])),(!action["angular"].is_null()).then(||v(&action["angular"]))).unwrap();
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["after"]),"case{} iteration{iteration} after compound public velocity",case["id"]);
+     if case["id"]==0&&iteration==120{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
+      assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Predicted{reached=true;Err("injected compound public-velocity wake failure")}else{Ok(())}),Err("injected compound public-velocity wake failure"));
+      assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+    }}}
+    if compound{for action in case["joint_changes"].as_array().into_iter().flatten(){if action["iteration"].as_u64()==Some(iteration){
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} iteration{iteration} before public hinge",case["id"]);
+     let objects=std::array::from_fn(|i|action["objects"][i].as_u64().unwrap() as usize);let p=&action["public_hinge"];let offsets=world.object_offsets().clone();
+     let parameters=crate::ivp_hinge_constructor::Parameters{position:std::array::from_fn(|i|f(&p[i])),direction:std::array::from_fn(|i|f(&p[i+3])),limits:[f(&p[6]),f(&p[7])],velocity:f(&p[8]),torque:f(&p[9]),strength:f(&p[10]),force_limit:f(&p[11]),torque_limit:f(&p[12]),mass_scale:[f(&p[13]),f(&p[14])]};
+     let definition=coupled.hinge_definition(&world,0,objects,parameters).unwrap();
+     if action["constructed"].is_object(){let crate::ivp_joint_mixed::Joint::Hinge(joint)=definition.joint else{panic!("public hinge selected another kernel")};assert_eq!(json!(joint.anchors.map(|v|v.map(f32::to_bits))),action["constructed"]["anchors"],"case{} constructed compound hinge anchors",case["id"]);assert_eq!(json!(joint.directions.map(|v|v.map(f32::to_bits))),action["constructed"]["directions"],"case{} constructed hinge directions",case["id"]);assert_eq!(json!(joint.perpendiculars.map(|v|v.map(f32::to_bits))),action["constructed"]["perpendiculars"],"case{} constructed hinge perpendiculars",case["id"]);}
+     world.register_joint_group(0,crate::ivp_registered_physical::GroupDefinition{constraints:vec![definition],offsets,additional:action["additional"].as_u64().unwrap() as u32,minimum:action["minimum"].as_i64().unwrap() as i32,tolerance:f(&action["tolerance"]),rescue_gravity:Vec3::from_array(rescue_gravity)}).unwrap();
+     if case["joint_wake_first_endpoint"].as_bool()==Some(true){world.wake(objects[0]).unwrap();}
+     if !case["joint_force"].is_null(){world.apply_public_force(objects[0],crate::ivp_public_force::Force::Center(v(&case["joint_force"])),false).unwrap();world.apply_public_force(objects[0],crate::ivp_public_force::Force::Torque(v(&case["joint_torque"])),false).unwrap();}
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["after"]),"case{} iteration{iteration} after public hinge",case["id"]);
+     if case["id"]==0{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
+      assert!(world.hinge_definition(1,[objects[0];2],parameters,world.object_offsets()).is_err());assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);
+      assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Prediction{reached=true;Err("injected public hinge wake failure")}else{Ok(())}),Err("injected public hinge wake failure"));
+      assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+    }}}
+    if compound{for action in case["ragdoll_changes"].as_array().into_iter().flatten(){if action["iteration"].as_u64()==Some(iteration){
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} before public ragdoll",case["id"]);
+     let objects=std::array::from_fn(|i|action["objects"][i].as_u64().unwrap() as usize);let p=&action["public_ragdoll"];let offsets=world.object_offsets().clone();
+     let flags=p[44].as_u64().unwrap();
+     let parameters=crate::ivp_ragdoll_constructor::Parameters{frames:std::array::from_fn(|s|std::array::from_fn(|r|std::array::from_fn(|c|f(&p[6+s*12+r*4+c])))),axes:std::array::from_fn(|i|crate::ivp_ragdoll_constructor::Limit{min:f(&p[32+i*4]),max:f(&p[33+i*4]),velocity:f(&p[34+i*4]),torque:f(&p[35+i*4])}),force_limit:f(&p[1]),torque_limit:f(&p[2]),mass_scale:[f(&p[3]),f(&p[4])],angular_only:flags&255!=0,clockwise:(flags>>16)&255!=0};
+     if case["id"]==0{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut invalid=parameters;invalid.force_limit=f32::NAN;
+      assert!(coupled.ragdoll_definition(&world,0,objects,invalid).is_err());assert!(coupled.ragdoll_definition(&world,0,[objects[0];2],parameters).is_err());
+      assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+     let definition=coupled.ragdoll_definition(&world,0,objects,parameters).unwrap();
+     match &definition.joint{
+      crate::ivp_joint_mixed::Joint::Ragdoll(joint)=>{
+       assert_eq!(json!(joint.frames.map(|m|m.map(|v|v.map(f32::to_bits)))),action["constructed"]["frames"],"case{} constructed ragdoll frames",case["id"]);
+       assert_eq!(json!(joint.anchors.map(|v|v.map(f32::to_bits))),action["constructed"]["anchors"],"case{} constructed ragdoll anchors",case["id"]);
+      }
+      crate::ivp_joint_mixed::Joint::Hinge(joint)=>{
+       let legacy=world.ragdoll_definition(0,objects,parameters,&offsets).unwrap();let crate::ivp_joint_mixed::Joint::Hinge(legacy)=legacy.joint else{panic!("one-axis legacy constructor selected another kernel")};
+       if json!(legacy.anchors.map(|v|v.map(f32::to_bits)))!=action["constructed"]["anchors"]||json!(legacy.directions.map(|v|v.map(f32::to_bits)))!=action["constructed"]["directions"]||json!(legacy.perpendiculars.map(|v|v.map(f32::to_bits)))!=action["constructed"]["perpendiculars"]{stale_ragdoll_constructors+=1;}
+       assert_eq!(json!(joint.anchors.map(|v|v.map(f32::to_bits))),action["constructed"]["anchors"],"case{} selected-hinge anchors",case["id"]);
+       assert_eq!(json!(joint.directions.map(|v|v.map(f32::to_bits))),action["constructed"]["directions"],"case{} selected-hinge directions",case["id"]);
+       assert_eq!(json!(joint.perpendiculars.map(|v|v.map(f32::to_bits))),action["constructed"]["perpendiculars"],"case{} selected-hinge perpendiculars",case["id"]);
+      }
+      _=>panic!("public ragdoll selected an unexpected kernel"),
+     }
+     world.register_joint_group(0,crate::ivp_registered_physical::GroupDefinition{constraints:vec![definition],offsets,additional:action["additional"].as_u64().unwrap() as u32,minimum:action["minimum"].as_i64().unwrap() as i32,tolerance:f(&action["tolerance"]),rescue_gravity:Vec3::from_array(rescue_gravity)}).unwrap();
+     world.wake(objects[0]).unwrap();
+     world.apply_public_force(objects[0],crate::ivp_public_force::Force::Center(v(&case["joint_force"])),false).unwrap();world.apply_public_force(objects[0],crate::ivp_public_force::Force::Torque(v(&case["joint_torque"])),false).unwrap();
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["after"]),"case{} after public ragdoll",case["id"]);
+     if case["id"]==0{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
+      assert!(world.ragdoll_definition(1,[objects[0];2],parameters,world.object_offsets()).is_err());assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);
+      assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Prediction{reached=true;Err("injected public ragdoll wake failure")}else{Ok(())}),Err("injected public ragdoll wake failure"));
+      assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+    }}}
+    if compound{for action in case["public_force_changes"].as_array().into_iter().flatten(){if action["iteration"].as_u64()==Some(iteration){
+     let actor=action["actor"].as_u64().unwrap() as usize;
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} iteration{iteration} before public force",case["id"]);
+     for op in action["operations"].as_array().unwrap(){
+      use crate::ivp_public_force::Force;
+      let force=match op["kind"].as_u64().unwrap(){0=>Force::Center(v(&op["vector"])),1=>Force::Offset{force:v(&op["vector"]),point:v(&op["point"])},2=>Force::Torque(v(&op["vector"])),_=>panic!("unknown public force")};
+      world.apply_public_force(actor,force,false).unwrap();
+     }
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["after"]),"case{} iteration{iteration} after public force",case["id"]);
+     if case["id"]==0&&iteration==120{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
+      assert!(world.apply_public_force(actor,crate::ivp_public_force::Force::Center(Vec3::splat(f32::NAN)),false).is_err());
+      assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);
+      assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Predicted{reached=true;Err("injected public-force wake failure")}else{Ok(())}),Err("injected public-force wake failure"));
+      assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+    }}}
+    if compound{for action in case["impulse_changes"].as_array().into_iter().flatten(){if action["iteration"].as_u64()==Some(iteration){
+     let actor=action["actor"].as_u64().unwrap() as usize;
+     let commands=action["operations"].as_array().unwrap().iter().map(|op|match op["kind"].as_u64().unwrap(){
+      0=>crate::ivp_joint_tail::Command::PointImpulse{body:actor,point:v(&op["point"]).to_array(),impulse:v(&op["vector"]).to_array()},
+      1=>crate::ivp_joint_tail::Command::AngularPush{body:actor,delta:v(&op["vector"]).to_array()},
+      _=>panic!("unsupported native compound impulse command"),
+     }).collect::<Vec<_>>();
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} iteration{iteration} before compound impulses",case["id"]);
+     world.apply_impulses(&commands).unwrap();
+     assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["after"]),"case{} iteration{iteration} after compound impulses",case["id"]);
+     if case["id"]==0&&iteration==120{
+      let before=crate::ivp_registered_contacts::snapshot(&world);let metadata=coupled.snapshot();let mut reached=false;
+      assert_eq!(coupled.advance_observed(&mut world,f(&case["step"]),|e|if e.phase==Phase::Predicted{reached=true;Err("injected compound impulse wake failure")}else{Ok(())}),Err("injected compound impulse wake failure"));
+      assert!(reached);assert_eq!(crate::ivp_registered_contacts::snapshot(&world),before);assert_eq!(coupled.snapshot(),metadata);
+     }
+    }}}
     if cases==Cases::OwnedRewake&&case["rewake"]["iteration"].as_u64()==Some(iteration){
      let action=&case["rewake"];let actor=action["actor"].as_u64().unwrap() as usize;
      assert_eq!(json!(world.bodies().iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>()),bank(&action["before"]),"case{} before public rewake",case["id"]);
@@ -341,17 +439,23 @@ fn check(discover:bool,cases:Cases){
    if rest&&case["id"].as_u64()==Some(fail_case){assert_eq!(stack_rollback_gates,5,"stack rollback gates must all be reached");}
    if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_contact_pipeline::TANGENT_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_FRICTION"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
    if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_registered_contacts::PRIMARY_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_PRIMARY"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
+   if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_refresh::REFRESH_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_REFRESH"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
+   if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_hull_budget::BUDGET_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_HULL_BUDGET"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
+   if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_far_distance::FAR_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_FAR"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
    if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_batch_normal::BATCH_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_NORMAL"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
    if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_surface_admission::contacts::discovery::owner::OWNER_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_OWNER"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
    if rest&&case["id"].as_u64()==Some(diagnostic_case.unwrap_or(0)){crate::ivp_movement::AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().take(){if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_MOVEMENT"){std::fs::write(path,serde_json::to_vec(&rows).unwrap()).unwrap();}}});}
    if rest&&case["id"].as_u64()==diagnostic_case{if let Some(path)=std::env::var_os("L4D2R_TRACE_REST_BANKS"){std::fs::write(path,serde_json::to_vec(&observed_banks).unwrap()).unwrap();}}
-   if !observed_banks.is_empty()&&(!rest||(cases==Cases::OwnedRest&&matches!(case["id"].as_u64(),Some(0|1)))||((cases==Cases::OwnedMaterial&&case["id"].as_u64()==Some(15))||((cases==Cases::OwnedLiveMaterial&&case["id"].as_u64()==Some(55))||(cases==Cases::OwnedMaterialAssign&&case["id"].as_u64()==Some(5))))){let native:Value=serde_json::from_str(if cases==Cases::OwnedMaterialAssign{include_str!("../../../tools/fixtures/native-ivp-compact-material-assign-case5-banks.json")}else if cases==Cases::OwnedLiveMaterial{include_str!("../../../tools/fixtures/native-ivp-compact-live-material-case55-banks.json")}else if cases==Cases::OwnedMaterial{include_str!("../../../tools/fixtures/native-ivp-compact-material-case15-banks.json")}else if rest{if case["id"].as_u64()==Some(1){include_str!("../../../tools/fixtures/native-ivp-compact-rest-case1-banks.json")}else{include_str!("../../../tools/fixtures/native-ivp-compact-rest-banks.json")}}else{include_str!("../../../tools/fixtures/native-ivp-compact-rewake-banks.json")}).unwrap();assert_eq!(case["id"],native["case"]);
+   // Supplemental case5 bank fixtures describe boxes. Compound replay uses its own
+   // native assignments, callback trace and final body/listener banks below.
+   if !compound&&!observed_banks.is_empty()&&(!rest||(cases==Cases::OwnedRest&&matches!(case["id"].as_u64(),Some(0|1)))||((cases==Cases::OwnedMaterial&&case["id"].as_u64()==Some(15))||((cases==Cases::OwnedLiveMaterial&&case["id"].as_u64()==Some(55))||(cases==Cases::OwnedMaterialAssign&&case["id"].as_u64()==Some(5))))){let native:Value=serde_json::from_str(&if cases==Cases::OwnedMaterialAssign{crate::native_fixture("native-ivp-compact-material-assign-case5-banks.json")}else if cases==Cases::OwnedLiveMaterial{crate::native_fixture("native-ivp-compact-live-material-case55-banks.json")}else if cases==Cases::OwnedMaterial{crate::native_fixture("native-ivp-compact-material-case15-banks.json")}else if rest{if case["id"].as_u64()==Some(1){crate::native_fixture("native-ivp-compact-rest-case1-banks.json")}else{crate::native_fixture("native-ivp-compact-rest-banks.json")}}else{crate::native_fixture("native-ivp-compact-rewake-banks.json")}).unwrap();assert_eq!(case["id"],native["case"]);
     for (index,(actual,expected)) in observed_banks.iter().zip(native["rows"].as_array().unwrap()).enumerate(){
      assert_eq!(actual["kind"],expected["kind"],"case{} canonical entry{index} kind",case["id"]);assert_eq!(actual["time"],expected["time"],"case{} canonical entry{index} time",case["id"]);
      if rest{assert_eq!(actual["contacts"],expected["contacts"],"case{} canonical entry{index} persistent contacts",case["id"]);}
      for actor in 0..3{for (key,value) in actual["bodies"][actor].as_object().unwrap(){assert_eq!(value,&expected["bodies"][actor][key],"case{} canonical entry{index} actor{actor} field{key}",case["id"]);}}
     }assert_eq!(observed_banks.len(),native["rows"].as_array().unwrap().len());
    }
+   if compound{for action in case["joint_changes"].as_array().into_iter().flatten().chain(case["ragdoll_changes"].as_array().into_iter().flatten()){if action["final_group"].is_object(){let g=world.joint_group(0).unwrap();let m=world.group(0).unwrap();assert_eq!(json!({"members":g.solver.tail.members,"order":m.order().entries().iter().map(|e|e.id).collect::<Vec<_>>(),"dirty":u8::from(m.order().dirty()),"active":u8::from(m.active()),"ticks":g.solver.tail.ticks,"minimum":g.solver.tail.minimum,"tolerance":g.solver.tail.tolerance.to_bits(),"maximum":g.maximum.map(f32::to_bits)}),action["final_group"],"case{} final compound joint group",case["id"]);}}}
    let mut expected=case["events"].clone();for e in expected.as_array_mut().unwrap(){e["flags"]=json!(e["flags"].as_u64().unwrap()&0x3fffffff);}for (index,(actual,native)) in trace.iter().zip(expected.as_array().unwrap()).enumerate(){assert_eq!(actual,native,"case{} native callback{index}",case["id"]);}assert_eq!(trace.len(),expected.as_array().unwrap().len(),"case{} native callback count",case["id"]);
    if cases==Cases::OwnedImpactWake&&dormant_target&&world.bodies()[1].object_flags&255!=8{target_wakes+=1;}
    (discovery,compact,cache)=coupled.into_parts();
@@ -412,7 +516,8 @@ fn check(discover:bool,cases:Cases){
   let (slots,_,_)=cache.metadata();assert!(slots.iter().all(|s|s.references==0),"wake leaked cache references");
  }
  if dispatch{assert_eq!(branches,[64,320,128]);}
- if matches!(cases,Cases::Collision|Cases::OwnedCollision|Cases::OwnedImpactWake|Cases::OwnedSleep|Cases::OwnedRewake|Cases::OwnedRest|Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign){assert_eq!(collisions,if cases==Cases::OwnedMaterialAssign{1810}else if cases==Cases::OwnedObjectMaterial{1627}else if cases==Cases::OwnedLiveRegistry{1680}else if cases==Cases::OwnedLiveMaterial{1635}else if cases==Cases::OwnedMaterial{1936}else if rest{1236}else if cases==Cases::OwnedRewake{204}else if cases==Cases::OwnedSleep{160}else{60});println!("naturally dispatched compact impacts: {collisions}");}
+ if matches!(cases,Cases::Collision|Cases::OwnedCollision|Cases::OwnedImpactWake|Cases::OwnedSleep|Cases::OwnedRewake|Cases::OwnedRest|Cases::OwnedMaterial|Cases::OwnedLiveMaterial|Cases::OwnedLiveRegistry|Cases::OwnedObjectMaterial|Cases::OwnedMaterialAssign){assert_eq!(collisions,if cases==Cases::OwnedMaterialAssign{if compound{data["cases"].as_array().unwrap().iter().flat_map(|c|c["events"].as_array().unwrap()).filter(|e|e["kind"]==2).count()}else{1810}}else if cases==Cases::OwnedObjectMaterial{1627}else if cases==Cases::OwnedLiveRegistry{1680}else if cases==Cases::OwnedLiveMaterial{1635}else if cases==Cases::OwnedMaterial{1936}else if rest{1236}else if cases==Cases::OwnedRewake{204}else if cases==Cases::OwnedSleep{160}else{60});println!("naturally dispatched compact impacts: {collisions}");}
+ if compound&&data["cases"].as_array().unwrap().iter().any(|c|c["ragdoll_changes"].as_array().into_iter().flatten().any(|a|a["constructed"]["directions"].is_array())){println!("fresh ragdoll reconstruction differs in {stale_ragdoll_constructors} worlds");}
  if cases==Cases::OwnedImpactWake{assert_eq!(target_wakes,18);println!("dormant compact targets activated: {target_wakes}");}
  if cases==Cases::Prediction{assert!(original_delta_distinctions>0,"prediction controls did not distinguish original gyro deltas");println!("original gyro delta differs from post-gyro reconstruction in {original_delta_distinctions} predictions");}
  assert_eq!(data["cases"].as_array().unwrap().len(),match cases{Cases::OwnedMaterialAssign=>96,Cases::OwnedObjectMaterial=>96,Cases::OwnedLiveRegistry=>96,Cases::OwnedLiveMaterial=>96,Cases::OwnedMaterial=>96,Cases::OwnedRest=>96,Cases::OwnedRewake=>96,Cases::OwnedSleep=>96,Cases::OwnedImpactWake=>96,Cases::OwnedCollision=>96,Cases::Collision=>96,Cases::Far=>96,Cases::Prediction=>384,Cases::Dispatch=>512,Cases::Impact=>128,Cases::Velocity=>384,Cases::Epochs=>96,Cases::Startup=>24});assert_eq!(merged,match cases{Cases::OwnedMaterialAssign=>0,Cases::OwnedObjectMaterial=>0,Cases::OwnedLiveRegistry=>0,Cases::OwnedLiveMaterial=>0,Cases::OwnedMaterial=>0,Cases::OwnedRest=>0,Cases::OwnedRewake=>0,Cases::OwnedSleep=>0,Cases::OwnedImpactWake=>0,Cases::OwnedCollision=>0,Cases::Collision=>0,Cases::Far=>0,Cases::Prediction=>0,Cases::Dispatch=>512,Cases::Impact=>128,Cases::Velocity=>192,Cases::Epochs=>48,Cases::Startup=>12});

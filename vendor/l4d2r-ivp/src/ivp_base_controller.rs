@@ -31,7 +31,7 @@ mod tests{
     use super::*;
     #[test]
     fn native_default_controller_batches_match_skip_alternate_gravity_and_damping_bits(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-base-controller.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-base-controller.json")).unwrap();
         let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
         let v=|p:&serde_json::Value|Vec3::new(f(&p[0]),f(&p[1]),f(&p[2]));
         let mut cases=0;let mut skipped=0;let mut alternate=0;let mut executed=0;

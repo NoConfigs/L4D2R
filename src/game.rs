@@ -1552,7 +1552,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             sync_camera,
             sync_weapon,
             sync_companion_items,
-            (smooth_companions, crate::l4d2r_animation::update, crate::survivor_flashlight::update).chain(),
+            (smooth_companions, crate::low_violence::hide_infected_bodies, crate::l4d2r_animation::update, crate::survivor_flashlight::update).chain(),
             (
                 game_ui::update,
                 game_ui::update_frames,
@@ -1568,7 +1568,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             (game_menu::detail_labels, game_menu::addons_tabs),
             game_menu::campaign_presentation,
             crate::menu_video::update,
-            crate::l4d2r_cinematic::presentation,
+            (crate::l4d2r_cinematic::presentation, crate::l4d2r_cinematic::elevator_panel_skin).chain(),
             crate::source_breakables::presentation,
             crate::source_break_debris::presentation,
             crate::source_break_surfaces::presentation,
@@ -1664,6 +1664,13 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     crate::versus::install(&mut app);
     crate::survival::install(&mut app);
     crate::scavenge_rules::install(&mut app);
+    #[cfg(windows)]
+    app.add_systems(
+        PreUpdate,
+        game_menu::refresh_activation_click
+            .after(bevy::input::InputSystems)
+            .before(bevy::ui::UiSystems::Focus),
+    );
     crate::survivor_music::install(&mut app);
     app.add_systems(Update, crate::low_violence::update_labels);
     crate::net_infected::install(&mut app);
@@ -1760,7 +1767,7 @@ fn clear_outgoing(world: &mut World, keep_menu: bool) {
     } else {
         Default::default()
     };
-    world.insert_resource(game_audio::Queue(menu_music, vec![]));
+    world.insert_resource(game_audio::Queue(menu_music, vec![], vec![]));
     world.insert_resource(crate::projectiles::Projectiles::default());
     world.insert_resource(crate::l4d2r_animation::PlaybackState::default());
     println!("Map release: cleared {count} outgoing map objects{}", if keep_menu { " (exit to menu)" } else { "" });
@@ -2086,7 +2093,9 @@ fn initialize(
         if let Some(draws) = models.0.get(&(member.model.clone(), 0, 0)) {
             let actor = commands
                 .spawn((
-                    Transform::from_translation(member.position),
+                    Transform::from_translation(member.position).with_rotation(
+                        Quat::from_rotation_y((-member.aim.z).atan2(member.aim.x))
+                    ),
                     Visibility::default(),
                     CompanionActor(index),
                 ))
@@ -2321,7 +2330,7 @@ pub(crate) fn controls(
         *input = Input::default();
         *refocus = window.focused;
     }
-    if frontend.in_menu() || console.as_ref().is_some_and(|c| c.open) {
+    if frontend.in_menu() || console.as_ref().is_some_and(|c| c.open) || crate::scoreboard::team_menu_open() {
         *wheel_remainder = 0.;
         // Online the world keeps running under the menu; only our input stops.
         s.paused = !crate::game_menu::keep_running();
@@ -2352,6 +2361,8 @@ pub(crate) fn controls(
     if start {
         s.paused = false;
         *refocus = false;
+        // A refocus click is not gameplay input, including while held.
+        resume.swallow = mouse.pressed(MouseButton::Left);
     }
     let away = !window.focused || *refocus;
     let visible = s.paused || s.dead || away || edit_cursor == Some(false);
@@ -2451,12 +2462,18 @@ pub(crate) fn move_player(
     mut audio: Option<ResMut<game_audio::Queue>>,
     ladders: Option<Res<crate::ladders::Ladders>>,
     mut ladder: Local<crate::ladders::State>,
-    skate: Option<Res<crate::skate_mod::Skate>>,
+    contacts: (
+        Option<Res<crate::skate_mod::Skate>>,
+        Query<(&Transform, &Enemy), (
+            Without<crate::special_infected::ai::AiSpecial>,
+            Without<crate::special_infected::witch::Witch>,
+        )>,
+    ),
     mut ledge: (Option<ResMut<crate::ledge_hang::Tracker>>, Option<Res<crate::game_state::Squad>>),
 ) {
     let _timing = crate::performance::scope("game::move_player");
     // The skate mod moves the survivor while they ride (skate_mod::ride).
-    if skate.is_some_and(|s| s.riding) {
+    if contacts.0.is_some_and(|s| s.riding) {
         return;
     }
     if let Some(tracker) = ledge.0.as_deref_mut() {
@@ -2472,6 +2489,7 @@ pub(crate) fn move_player(
             return;
         }
     }
+    if crate::scoreboard::team_menu_open() { return; }
     let c = c.for_actor(s.infected, s.special_phase == 5);
     if s.paused || s.dead || s.incap || s.pinned || cinematic.as_ref().is_some_and(|c| c.active) {
         return;
@@ -2608,10 +2626,11 @@ pub(crate) fn move_player(
     if walk_key {
         speed = speed.min(85. * UNIT);
     }
-    // Slowed by a hit, as the Xbox has it: on the ground only (server 10238e20).
-    if let Some((_, slowdown)) = xbox.filter(|_| body.grounded) {
-        speed *= slowdown;
-    }
+    // Use the Xbox host's modifier when connected, never both modifiers.
+    speed *= xbox.filter(|_| body.grounded).map_or_else(
+        || s.common_ground_modifier(body.grounded),
+        |(_, slowdown)| slowdown,
+    );
     if walk_key || duck || body.crouched {
         s.walk_flag = true;
     } else if body.velocity.xz().length() > 85. * UNIT {
@@ -2699,6 +2718,24 @@ pub(crate) fn move_player(
     let (mut next, contact_velocity) =
         c.walk_velocity(body.feet, body.velocity, dt, height, body.grounded);
     body.velocity = contact_velocity;
+    if !s.infected {
+        let live = || contacts.1.iter().filter(|(_, e)| e.health > 0. && e.model.starts_with("models/infected/common_"))
+            .map(|(t, _)| t.translation);
+        let start = body.feet;
+        if let Some((fraction, normal)) =
+            crate::infected_movement::survivor_contact(start, next, height, live())
+        {
+            let at = start.lerp(next, fraction);
+            let remaining = next - at;
+            let along = remaining - normal * remaining.dot(normal);
+            let slide = c.slide(at, along, height);
+            let allowed = crate::infected_movement::survivor_contact(at, slide, height, live())
+                .map_or(1., |(f, _)| f);
+            next = at.lerp(slide, allowed);
+            let inward = body.velocity.dot(normal);
+            if inward < 0. { body.velocity -= normal * inward; }
+        }
+    }
     if body.grounded {
         next = c.snap_ground(next, height);
     }
@@ -2713,6 +2750,7 @@ pub(crate) fn move_player(
         body.velocity.y=0.;
     }
     body.feet = next;
+    s.recover_common_ground_speed(body.grounded, dt);
     let damage=fall_settings.land(&mut s,impact_speed);
     if damage>0. {
         if let Some(audio)=audio.as_mut() { audio.play("Player.FallDamage",Some(next)); }
@@ -3661,7 +3699,7 @@ pub(crate) fn combat(
     let range = if shove { 75. * UNIT } else { weapon.range };
     if shove {
         if let Some(logic) = cinematic.as_mut() {
-            logic.shoot_prop(origin, direction, range, 150., &c);
+            logic.shoot_prop(origin, direction, range, crate::prop_physics::SURVIVOR_SHOVE_IMPULSE, &c);
         }
         for (entity, mut transform, mut enemy) in &mut enemies {
             let delta = transform.translation + Vec3::Y - origin;
@@ -3761,7 +3799,7 @@ pub(crate) fn combat(
     {
         let trace = c.trace(origin, origin + direction * range, Vec3::ZERO);
         if let Some(logic) = cinematic.as_mut() {
-            logic.shoot_prop(origin, direction, range, weapon.damage * 2., &c);
+            logic.shoot_prop(origin, direction, range, crate::prop_physics::survivor_shot_impulse(weapon.damage), &c);
             logic.shoot_car_alarm(origin, direction, range, &c);
             logic.shoot_breakable(
                 origin,
@@ -4389,7 +4427,7 @@ fn director(
                 })
             };
             let fits = |p: Vec3| {
-                c.supported_spawn_near(p, HEIGHT).is_ok_and(|g| c.for_common().clear_hull(g, HEIGHT))
+                c.supported_spawn_near(p, HEIGHT).is_ok_and(|g| c.for_common().clear_hull(g, crate::collision::COMMON_HEIGHT))
             };
             // Retail falls back to a random valid spawn area (FUN_1035eae0).
             let position = native
@@ -4471,7 +4509,7 @@ fn boss_spot(
                 return None;
             }
             let p = p + Vec3::Y * 0.4 - Vec3::Y * 1.9 * ground.fraction + Vec3::Y * 0.004;
-            c.for_common().clear_hull(p, HEIGHT).then_some(p)
+            c.for_common().clear_hull(p, crate::collision::COMMON_HEIGHT).then_some(p)
         })
     })
 }
@@ -4558,7 +4596,7 @@ fn hidden_point(c: &Collision, player: Vec3, squad: &Squad, p: Vec3) -> Option<V
         return None;
     }
     let p = p + Vec3::Y * 0.4 - Vec3::Y * 1.9 * ground.fraction + Vec3::Y * 0.004;
-    (c.infected_spawn_allowed(p) && c.for_common().clear_hull(p, HEIGHT)).then_some(p)
+    (c.infected_spawn_allowed(p) && c.for_common().clear_hull(p, crate::collision::COMMON_HEIGHT)).then_some(p)
 }
 fn hidden_spawn(
     native: &mut crate::source_director::Director,
@@ -4611,7 +4649,7 @@ fn hidden_spawn(
             continue;
         }
         let p = p + Vec3::Y * 0.4 - Vec3::Y * 1.9 * ground.fraction + Vec3::Y * 0.004;
-        if !c.infected_spawn_allowed(p) || !c.for_common().clear_hull(p, HEIGHT) {
+        if !c.infected_spawn_allowed(p) || !c.for_common().clear_hull(p, crate::collision::COMMON_HEIGHT) {
             continue;
         }
         return Some(p);
@@ -4844,6 +4882,19 @@ fn backing_walk(wish: Vec3, aim: Vec3, velocity: Vec3) -> Vec3 {
 }
 /// sb_separation_range / sb_separation_danger_min_range (both 200).
 const BOT_WALK_RANGE: f32 = 200. * UNIT;
+
+fn revive_contact(collision: &Collision, helper: Vec3, victim: Vec3) -> bool {
+    helper.distance_squared(victim) < 4.
+        && collision.trace(helper + Vec3::Y * EYE, victim + Vec3::Y * (HEIGHT * 0.35), Vec3::ZERO).fraction >= 1.
+}
+
+fn bot_can_revive(member: &crate::game_state::Companion, index: usize, stopped: bool) -> bool {
+    !stopped && !crate::game_state::remote(index) && !crate::game_state::kicked(index)
+        && !crate::rescue_closet::trapped(index)
+        && !member.state.dead && !member.state.incap && !member.state.infected
+        && !member.state.pinned && member.state.ladder_pose.is_none() && member.state.action <= 0.
+}
+
 fn squad_ai(
     time: Res<Time<Fixed>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -4893,6 +4944,7 @@ fn squad_ai(
     let (mut navigation, checkpoint, mut recovery, calm_witches, mut bot_ladders, mut bot_look, mut bot_velocity, mut held_time, mut retreats, mut scavenge, mut clearing, mut assist, (mut stations, mut human_held, mut regroups, riders_on, mut intent)) = navigation_state;
     bot_velocity.resize(squad.0.len(), (Vec3::ZERO, Vec3::NAN));
     let checkpoint_goal = checkpoint.as_ref().and_then(|c| c.goal);
+    let sound_events = sounds.as_mut().map_or_else(Vec::new, |queue| std::mem::take(&mut queue.2));
     if s.infected
         || s.paused
         || glow_fixture.is_some()
@@ -5065,15 +5117,15 @@ fn squad_ai(
     // One reviver per downed player (retail m_reviveOwner): the bot already
     // reviving keeps it, otherwise the nearest bot in reach.
     // Nobody can revive a survivor a special infected is still holding.
-    let player_reviver = (s.incap && !s.pinned).then(|| {
-        let eligible = |m: &crate::game_state::Companion| {
-            !m.state.dead && !m.state.incap && !m.state.pinned && m.position.distance(player_spot) < 2.
-        };
+    let stopped = crate::game_state::bots_stopped();
+    let revive_helpers: Vec<bool> = squad.0.iter().enumerate()
+        .map(|(i, member)| bot_can_revive(member, i, stopped)).collect();
+    let player_reviver = (s.incap && !s.dead && !s.pinned).then(|| {
         squad
             .0
             .iter()
             .enumerate()
-            .filter(|(_, m)| eligible(m))
+            .filter(|(i, m)| revive_helpers[*i] && revive_contact(&c, m.position, player_spot))
             .min_by(|a, b| {
                 (a.1.revive_time <= 0.)
                     .cmp(&(b.1.revive_time <= 0.))
@@ -5111,9 +5163,10 @@ fn squad_ai(
         }
     }
     held_spots.retain(|(v, _, _)| held_time.iter().any(|(h, t)| h == v && *t >= reaction));
-    let holders = if held_spots.is_empty() { vec![] } else { crate::special_infected::ai::holders() };
     // Threats bots back away from (retail SurvivorLegsRetreat).
     let pinning = crate::special_infected::ai::holders();
+    // Retail does not let survivor bots hear player-controlled infected modes.
+    let bot_hearing = !crate::game_modes::current().player_zombies;
     let threats: Vec<crate::bot_retreat::Threat> = enemies
         .iter()
         .filter(|(_, _, e)| e.health > 0.)
@@ -5137,13 +5190,13 @@ fn squad_ai(
             positions[index].0 = member.position;
             // A downed remote player is revived here like a bot (bleeding
             // out stays with its owner); net_play sends the revive to them.
-            let player_help = !s.incap
+            let player_help = !s.dead && !s.incap && !s.pinned
                 && keys.pressed(KeyCode::KeyE)
-                && body.feet.distance(member.position) < 2.;
-            let help = positions
-                .iter()
-                .enumerate()
-                .any(|(i, (p, alive))| i != index && *alive && p.distance(member.position) < 2.);
+                && revive_contact(&c, body.feet, member.position);
+            let help = positions.iter().enumerate().any(|(i, (p, _))| {
+                i != index && revive_helpers[i] && Some(i) != player_reviver
+                    && revive_contact(&c, *p, member.position)
+            });
             if member.state.incap && !member.state.dead && !member.state.pinned && (help || player_help) {
                 if player_help {
                     s.reviving = Some(index);
@@ -5210,21 +5263,20 @@ fn squad_ai(
             recovery.reset(index);
             member.state.incap_health = (member.state.incap_health - dt * 3.).max(0.);
             member.state.dead = member.state.incap_health <= 0.;
-            let help = positions
-                .iter()
-                .enumerate()
-                .any(|(i, (p, alive))| i != index && *alive && p.distance(member.position) < 2.);
+            let help = positions.iter().enumerate().any(|(i, (p, _))| {
+                i != index && revive_helpers[i] && Some(i) != player_reviver
+                    && revive_contact(&c, *p, member.position)
+            });
             // `--capture-hold-use`: captures hold use (revive views).
             static HOLD_USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let hold = *HOLD_USE.get_or_init(|| std::env::args().any(|a| a == "--capture-hold-use"));
-            let player_help = !s.incap
-                && !member.state.pinned
+            let player_help = !s.dead && !s.incap && !s.pinned && !member.state.pinned
                 && (keys.pressed(KeyCode::KeyE) || hold)
-                && body.feet.distance(member.position) < 2.;
+                && revive_contact(&c, body.feet, member.position);
             if player_help {
                 s.reviving = Some(index);
             }
-            if (help || player_help) && !member.state.pinned {
+            if (help || player_help) && !member.state.dead && !member.state.pinned {
                 member.revive_time += dt;
                 if member.revive_time >= if s.adrenaline_time > 0. { 2.5 } else { 5. } {
                     member.state.revive();
@@ -5234,6 +5286,20 @@ fn squad_ai(
                 member.revive_time = 0.;
             }
             continue;
+        }
+        // Perception receives the tick's sounds even while a weapon is cooling down.
+        animation_state.5.update_sounds(index, bot_hearing);
+        if bot_hearing {
+            for event in &sound_events {
+                if enemies.get(event.source).is_ok_and(|(_, _, e)| e.health > 0.)
+                    && !calm_witches.as_ref().is_some_and(|w| w.0.contains(&event.source))
+                {
+                    animation_state.5.receive_sound(
+                        index, event.source.to_bits(), event.position,
+                        event.position.distance(member.position),
+                    );
+                }
+            }
         }
         {
             // bot_setpos: survivor name -> model character.
@@ -5298,7 +5364,9 @@ fn squad_ai(
         member.state.advance_reload(held, dt);
         let goal = goals[index];
         let distance = member.position.distance(goal);
-        if s.incap && distance < 2. && player_reviver == Some(index) {
+        if s.incap && player_reviver == Some(index)
+            && revive_contact(&c, member.position, player_spot)
+        {
             member.revive_time += dt;
             if member.revive_time >= 5. {
                 s.revive();
@@ -5467,12 +5535,18 @@ fn squad_ai(
             bot_velocity[index].0 = Vec3::ZERO;
         }
         let capped = backing_walk(wish, member.aim, bot_velocity[index].0);
+        // Capture the gait the bot asked for, before acceleration or collision
+        // changes its speed. Keep the preceding gait while slowing to a stop.
+        if wish.length_squared() > 1e-8 {
+            member.state.walk_flag = (s.walk_flag && member.position.distance(body.feet) < BOT_WALK_RANGE)
+                || capped.length_squared() + 1e-4 < wish.length_squared();
+        }
         // L4D2R_BOT_SPEED_LOG: debug, each bot's speed and the walk cap about once a second.
         if std::env::var_os("L4D2R_BOT_SPEED_LOG").is_some() && (time.elapsed_secs() * 60.) as u32 % 60 == index as u32 {
             println!("Bot {index}: speed {:.0} wish {:.0} backpedal {}", bot_velocity[index].0.length() / UNIT,
                 wish.length() / UNIT, capped.length() + 1e-4 < wish.length());
         }
-        let wish = capped;
+        let wish = capped * member.state.common_ground_modifier(grounded);
         let mut velocity = crate::player_movement::horizontal(
             bot_velocity[index].0,
             wish,
@@ -5488,6 +5562,9 @@ fn squad_ai(
         }
         let before = member.position;
         let damage=crate::fall_damage::move_bot(member,&c,velocity,dt,native.as_ref().map_or_else(Default::default,|d|d.fall_damage));
+        if member.state.common_hit_speed < 1. {
+            member.state.recover_common_ground_speed(c.grounded(member.position, HEIGHT), dt);
+        }
         // Never end a step inside a teammate's hull.
         if let Some(push) = survivor_overlap(index, member.position, &others) {
             if !(grounded && bot_lethal_drop_ahead(&c, member.position, push, 1.)) {
@@ -5532,27 +5609,28 @@ fn squad_ai(
             }
             // Test near candidates first: selecting the nearest visible enemy
             // does not require tracing every enemy after a visible one is found.
+            let heard: Vec<_> = animation_state.5.heard(index).collect();
             let mut candidates = enemies
                 .iter()
                 .filter(|(id, t, e)| {
-                    e.health > 0.
-                        // A special holding a teammate is a known threat
-                        // wherever the bot happens to be looking.
-                        && (crate::bot_combat::in_view(t.translation + Vec3::Y - origin, member.aim, member.state.vomited > 0.)
-                            || holders.contains(id)
-                            // A close infected the bot can hear (running or
-                            // attacking) is a threat even behind it.
-                            || ((e.attack > 0. || e.movement_speed > 1.)
-                                && t.translation.distance(member.position) <= crate::bot_combat::CLOSE_THREAT_RANGE))
-                        // Bots hold fire on a witch that has not been startled.
-                        && !calm_witches.as_ref().is_some_and(|w| w.0.contains(id))
+                    // Ignore dead infected and calm Witches for both senses.
+                    if e.health <= 0. || calm_witches.as_ref().is_some_and(|w| w.0.contains(id)) {
+                        return false;
+                    }
+                    let heard_close = heard.iter().any(|(key, _)| *key == id.to_bits())
+                        && t.translation.distance_squared(member.position) <= crate::bot_combat::CLOSE_THREAT_RANGE.powi(2);
+                    crate::bot_combat::in_view(t.translation + Vec3::Y - origin, member.aim, member.state.vomited > 0.)
+                        // The team knows about a special controlling a teammate;
+                        // only the separate rescue response uses the reaction timer.
+                        || pinning.contains(id)
+                        || heard_close
                 })
                 .map(|(entity, t, _)| (entity, t.translation))
                 .collect::<Vec<_>>();
             // Specials holding a teammate first, then nearest.
             candidates.sort_by(|a, b| {
-                (!holders.contains(&a.0))
-                    .cmp(&!holders.contains(&b.0))
+                (!pinning.contains(&a.0))
+                    .cmp(&!pinning.contains(&b.0))
                     .then(a.1.distance_squared(origin).total_cmp(&b.1.distance_squared(origin)))
             });
             let target = candidates.into_iter().find(|(_, position)| {
@@ -5831,6 +5909,12 @@ fn squad_ai(
                 }
             } else {
                 animation_state.5.forget(index);
+                let nearest = heard.into_iter()
+                    .filter(|(source, _)| enemies.get(Entity::from_bits(*source)).is_ok_and(|(_, _, e)| e.health > 0.))
+                    .min_by(|a, b| a.1.distance_squared(member.position).total_cmp(&b.1.distance_squared(member.position)));
+                if let Some((_, at)) = nearest {
+                    animation_state.5.orient_to_noise(index, at - member.position, &mut member.aim, dt);
+                }
             }
         }
     }
@@ -5894,7 +5978,9 @@ fn squad_ai(
             member.aim = pose.facing;
             continue;
         }
-        let toward = if member.cooldown > 0. || member.state.reload > 0. || animation_state.5.tracking(actor.0) {
+        let toward = if member.cooldown > 0. || member.state.reload > 0.
+            || animation_state.5.tracking(actor.0) || animation_state.5.listening(actor.0)
+        {
             member.aim
         } else {
             // Retail idle looking (bot_look): ahead while moving, otherwise
@@ -6269,7 +6355,7 @@ fn enemy_ai(
             let mut voice = None;
             let intent = mind.think(&senses, dt, &mut voice);
             if let (Some(voice), Some(audio)) = (voice, audio.as_mut()) {
-                audio.play(voice, Some(transform.translation));
+                audio.play_infected(entity, voice, transform.translation);
             }
             let wish = match intent {
                 mind::Intent::Attack => None,
@@ -6394,7 +6480,7 @@ fn enemy_ai(
                 can_pound
                     && cinematic
                         .as_mut()
-                        .is_some_and(|logic| logic.pound_obstacle(from, direction, &c))
+                        .is_some_and(|logic| logic.pound_obstacle(from, direction, &c, false))
             },
         );
         transform.translation = point;
@@ -6451,9 +6537,9 @@ fn enemy_ai(
                 if let Some((index, _)) = bot {
                     squad.0[index]
                         .state
-                        .damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
+                        .common_claw_damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
                 } else if !s.infected && !s.dead {
-                    s.damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
+                    s.common_claw_damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
                     if kind == crate::infected_population::Kind::Mud {
                         s.mud_serial = s.mud_serial.wrapping_add(1);
                     }
@@ -9432,6 +9518,157 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "manual spawn observation using owned retail Hotel assets"]
+    fn hotel_idle_spawn_bot_probe() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c1m1_hotel.bsp");
+        use crate::campaign_settings::Survivor;
+        let survivor = std::env::var("L4D2R_HOTEL_SURVIVOR").ok()
+            .and_then(|name| Survivor::parse(&name)).unwrap_or(Survivor::Coach);
+        let session = crate::campaign_settings::SessionSettings {
+            map: path.clone(), survivor,
+            difficulty: crate::campaign_settings::Difficulty::Normal, original: false,
+        };
+        let Prepared { mut initial, rules, squad, collision, campaign, session,
+            map_logic, native_audio, native_director, animations, .. } =
+            prepare(root, &path, None, false, Some(session)).unwrap().unwrap();
+        // No environment setting preserves the original no-input baseline.
+        let input = std::env::var("L4D2R_HOTEL_PROBE").unwrap_or_else(|_| "idle".into());
+        let spawn = campaign.spawn;
+        let stair_top = Vec3::from_array(binary::source_position([248., 5660., 2848.]));
+        let stair_stop = spawn.lerp(stair_top, 0.75);
+        let starts: Vec<_> = squad.0.iter().map(|m| m.position).collect();
+        assert_eq!(starts.len(), 3);
+        let assert_spawn = |actual: Vec3, expected: [f32; 3]| {
+            let expected = Vec3::from_array(binary::source_position(expected));
+            assert!((actual - expected).xz().length() < 2. * UNIT
+                && (actual.y - expected.y).abs() < 4. * UNIT,
+                "authored character spawn mismatch: {actual:?} vs {expected:?}");
+        };
+        let authored = |s: Survivor| match s {
+            Survivor::Coach => [556.143, 5504.9, 2848.],
+            Survivor::Ellis => [515.588, 5552.39, 2848.],
+            Survivor::Rochelle => [585.857, 5597.71, 2848.],
+            Survivor::Nick => [518., 5631.93, 2848.],
+            _ => panic!("not a Hotel survivor"),
+        };
+        assert_spawn(spawn, authored(survivor));
+        for (actual, character) in starts.iter().zip(
+            Survivor::roster(false).into_iter().filter(|s| *s != survivor)
+        ) {
+            assert_spawn(*actual, authored(character));
+        }
+        let (mut app, enemy) = game_app();
+        app.world_mut().despawn(enemy);
+        let mut bodies = app.world_mut().query::<&mut Body>();
+        {
+            let mut body = bodies.single_mut(app.world_mut()).unwrap();
+            body.feet = spawn;
+            body.previous_feet = spawn;
+            body.yaw = campaign.angles[1].to_radians() - std::f32::consts::FRAC_PI_2;
+            body.pitch = -campaign.angles[0].to_radians();
+        }
+        for (map_id, class, origin) in &campaign.pickups {
+            let placed = crate::loot::spawn_position(&collision, class, *origin, Vec3::ZERO, Vec3::ZERO);
+            let stock = map_logic.world.ents.get(*map_id).and_then(|e| e.me.kv_i32("count")).unwrap_or(1);
+            app.world_mut().spawn((Pickup { class: class.clone(), origin: placed },
+                crate::loot::PickupMapEntity(*map_id), crate::loot::stock(stock)));
+        }
+        initial.paused = false;
+        install_map_logic(app.world_mut(), map_logic);
+        app.insert_resource(initial).insert_resource(collision).insert_resource(native_audio)
+            .insert_resource(native_director).insert_resource(campaign).insert_resource(session)
+            .insert_resource(rules).insert_resource(squad).insert_resource(animations)
+            .insert_resource(Time::<Fixed>::from_hz(30.))
+            .insert_resource(crate::l4d2r_navigation::Navigation::load(&path))
+            .insert_resource(game_menu::Frontend {
+                page: game_menu::Page::Game, mode: 0, restart: false, started: true,
+            })
+            .init_resource::<crate::loot::scavenge::Scavenge>()
+            .init_resource::<crate::l4d2r_cinematic::PlatformRiders>();
+        #[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        struct HotelIdle;
+        app.add_systems(HotelIdle, (
+            begin_player_tick, crate::l4d2r_cinematic::tick, move_player, timers, director,
+            crate::loot::scavenge::update, crate::loot::bot_pickups,
+            crate::survivor_items::bot_care, squad_ai, enemy_ai,
+        ).chain());
+        let dt = std::time::Duration::from_secs_f64(1. / 30.);
+        let mut handoff = None;
+        let mut max_away = [0f32; 3];
+        let mut max_walk = max_away;
+        let mut min_drop = max_away;
+        let mut max_player = 0f32;
+        for step in 0..(70 * 30) {
+            let world = app.world_mut();
+            world.resource_mut::<Time<Fixed>>().advance_by(dt);
+            if let Some(first) = handoff {
+                let after = step - first;
+                let key = match input.as_str() {
+                    "idle" => None,
+                    "forward" | "stairs" => Some(KeyCode::KeyW),
+                    "right" => Some(KeyCode::KeyD),
+                    other => panic!("unknown Hotel probe movement: {other}"),
+                };
+                if let Some(key) = key {
+                    let mut move_now = (31..49).contains(&after);
+                    if input == "stairs" {
+                        let body = bodies.single(world).unwrap();
+                        let delta = stair_stop - body.feet;
+                        move_now = (31..85).contains(&after) && delta.xz().length() > 0.40
+                            && body.feet.y >= spawn.y - 8. * UNIT;
+                        if move_now {
+                            bodies.single_mut(world).unwrap().yaw = (-delta.x).atan2(-delta.z);
+                        }
+                    }
+                    let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+                    if move_now { keys.press(key); } else { keys.release(key); }
+                }
+            }
+            world.run_schedule(HotelIdle);
+            let active = world.resource::<crate::l4d2r_cinematic::MapLogic>().active;
+            if active {
+                handoff = None;
+                continue;
+            }
+            let first = *handoff.get_or_insert(step);
+            let after = step - first;
+            let player = bodies.single(world).unwrap().feet;
+            max_player = max_player.max((player - spawn).xz().length() / UNIT);
+            let squad = world.resource::<Squad>();
+            for (i, member) in squad.0.iter().enumerate() {
+                let away = (member.position - player).xz().length() / UNIT;
+                let walk = (member.position - starts[i]).xz().length() / UNIT;
+                let drop = (member.position.y - player.y) / UNIT;
+                max_away[i] = max_away[i].max(away);
+                max_walk[i] = max_walk[i].max(walk);
+                min_drop[i] = min_drop[i].min(drop);
+                if after % 150 == 0 {
+                    let item = world.resource::<crate::loot::scavenge::Scavenge>().goal(i, member.position);
+                    println!("HOTEL_IDLE t={:.1} {} away={away:.1} walked={walk:.1} elevation={drop:.1} item={item:?} shots={} hp={:.0}",
+                        after as f32 / 30., member.model, member.state.shot_serial, member.state.health);
+                }
+            }
+            if after >= 30 * 30 { break; }
+        }
+        let first = handoff.expect("Hotel intro must release control");
+        assert!(first > 30 && first < 40 * 30, "unexpected handoff step: {first}");
+        if input == "idle" {
+            assert!(max_player < 2., "player moved {max_player:.1} units without input");
+        } else {
+            assert!(max_player >= 25., "{input} did not move the player: {max_player:.1} units");
+            let player = bodies.single(app.world()).unwrap().feet;
+            assert!((player.y - spawn.y).abs() < 20. * UNIT, "player must stop on roof: {player:?}");
+            println!("HOTEL_IDLE INPUT {input} {} moved={max_player:.1} units player_end={player:?} stair_distance={:.1}",
+                survivor.name(), (player - stair_top).xz().length() / UNIT);
+        }
+        println!("HOTEL_IDLE SUMMARY intro={:.1}s max_away={max_away:?} max_from_start={max_walk:?} lowest_relative={min_drop:?} player_drift={max_player:.2}",
+            first as f32 / 30.);
+        assert!(min_drop.iter().all(|z| *z > -48.),
+            "bots went downstairs while the player stayed on the roof: {min_drop:?}");
+    }
+
+    #[test]
     fn hotel_stair_rail_corner_routes() {
         let root = std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
         let path = root.join("left4dead2/maps/c1m1_hotel.bsp");
@@ -9842,6 +10079,128 @@ mod tests {
         });
         let _ = crate::special_infected::ai::take_shoved_victims();
         app
+    }
+    #[test]
+    fn bots_turn_to_emitted_infected_sound_without_shooting_through_a_wall() {
+        let (mut app, enemy) = game_app();
+        let mut c = Collision::test_solid_floor();
+        c.test_add_box(Vec3::new(3.8, 0., -3.), Vec3::new(4.2, 3., 3.));
+        app.insert_resource(c);
+        let at = Vec3::X * 8. + Vec3::Y * 0.01;
+        app.world_mut().get_mut::<Transform>(enemy).unwrap().translation = at;
+        let mut teammate = bot(Vec3::Y * 0.01, &pistol());
+        teammate.aim = Vec3::NEG_Z;
+        app.insert_resource(Squad(vec![teammate]));
+        let ai = app.world_mut().register_system(squad_ai);
+        let advance = |app: &mut App, ticks| {
+            for _ in 0..ticks {
+                app.world_mut().resource_mut::<Time<Fixed>>()
+                    .advance_by(std::time::Duration::from_secs_f64(1. / 60.));
+                app.world_mut().run_system(ai).unwrap();
+            }
+        };
+        advance(&mut app, 20);
+        assert!(app.world().resource::<Squad>().0[0].aim.dot(Vec3::NEG_Z) > 0.99);
+        app.world_mut().resource_mut::<game_audio::Queue>()
+            .play_infected(enemy, "Fixture.InfectedSound", at);
+        advance(&mut app, 17);
+        assert!(app.world().resource::<Squad>().0[0].aim.dot(Vec3::NEG_Z) > 0.99);
+        advance(&mut app, 82);
+        let teammate = &app.world().resource::<Squad>().0[0];
+        assert!(teammate.aim.dot(Vec3::X) > 0.85);
+        assert_eq!(teammate.state.shot_serial, 0);
+    }
+
+    #[test]
+    fn bots_hear_headless_common_voice_during_weapon_cooldown() {
+        let (mut app, enemy) = game_app();
+        let mut collision = Collision::test_solid_floor();
+        collision.test_add_box(Vec3::new(3.8, 0., -4.), Vec3::new(4.2, 3., 4.));
+        app.insert_resource(collision);
+        let at = Vec3::new(8., 0.01, 0.);
+        app.world_mut().entity_mut(enemy).insert((
+            Transform::from_translation(at),
+            mind::Mind::wanderer(19, Some(mind::Posture::Sit)),
+        ));
+        // Fixed simulation only: no animation library, renderer or audio mixer.
+        let mut listener = bot(Vec3::new(0., 0.01, -0.8), &pistol());
+        listener.cooldown = 30.;
+        app.insert_resource(Squad(vec![listener]));
+        let ai = app.world_mut().register_system(squad_ai);
+        let common = app.world_mut().register_system(enemy_ai);
+        let mut elapsed = 0;
+        for tick in 1..=370 {
+            app.world_mut().resource_mut::<Time<Fixed>>()
+                .advance_by(std::time::Duration::from_secs_f64(1. / 60.));
+            app.world_mut().run_system(common).unwrap();
+            let emitted = app.world().resource::<game_audio::Queue>().2.iter()
+                .any(|sound| sound.source == enemy && sound.position.distance(at) < 0.15);
+            app.world_mut().run_system(ai).unwrap();
+            if emitted {
+                elapsed = tick;
+                break;
+            }
+        }
+        assert!(elapsed > 0, "the common must emit its actual idle vocalisation");
+        assert!(app.world().resource::<Squad>().0[0].aim.dot(Vec3::NEG_Z) > 0.95);
+        app.world_mut().resource_mut::<Squad>().0[0].cooldown = 0.;
+        for _ in 0..65 {
+            app.world_mut().resource_mut::<Time<Fixed>>()
+                .advance_by(std::time::Duration::from_secs_f64(1. / 60.));
+            // Do not tick the emitter again: only the sound heard on cooldown can cause this.
+            app.world_mut().run_system(ai).unwrap();
+        }
+        let listener = &app.world().resource::<Squad>().0[0];
+        assert!(listener.aim.dot(Vec3::X) > 0.85);
+        assert_eq!(listener.state.shot_serial, 0);
+    }
+
+    #[test]
+    fn stopped_or_occluded_bots_do_not_revive_through_proximity() {
+        let mut blocked = Collision::test_solid_floor();
+        blocked.test_add_box(Vec3::new(0.45, 0., -1.), Vec3::new(0.55, 2., 1.));
+        let a = Vec3::Y * 0.01;
+        let b = a + Vec3::X;
+        assert!(revive_contact(&Collision::test_solid_floor(), b, a));
+        assert!(!revive_contact(&blocked, b, a));
+
+        let mut app = smoked_player_app(b, false);
+        {
+            let mut s = app.world_mut().resource_mut::<Match>();
+            s.pinned = false;
+            s.pinned_by = None;
+        }
+        let weapon = pistol();
+        let mut down = Match::new(&weapon);
+        down.incap = true;
+        app.world_mut().resource_mut::<Squad>().0.push(Companion {
+            state: down, position: a, spawn: a, model: String::new(),
+            vertical: 0., cooldown: 0., revive_time: 0., aim: Vec3::X,
+        });
+        struct RestoreBots;
+        impl Drop for RestoreBots {
+            fn drop(&mut self) { crate::game_state::set_bots_stopped(false); }
+        }
+        let _restore = RestoreBots;
+        let ai = app.world_mut().register_system(squad_ai);
+        let step = |app: &mut App| {
+            app.world_mut().resource_mut::<Time<Fixed>>()
+                .advance_by(std::time::Duration::from_secs_f64(1. / 60.));
+            // Keep sb_stop's test-local state on this thread rather than a scheduler worker.
+            app.world_mut().run_system(ai).unwrap();
+        };
+        crate::game_state::set_bots_stopped(true);
+        for _ in 0..8 { step(&mut app); }
+        assert_eq!(app.world().resource::<Squad>().0[1].revive_time, 0.);
+
+        crate::game_state::set_bots_stopped(false);
+        app.insert_resource(blocked);
+        step(&mut app);
+        assert_eq!(app.world().resource::<Squad>().0[1].revive_time, 0.);
+
+        app.insert_resource(Collision::test_solid_floor());
+        step(&mut app);
+        assert!(app.world().resource::<Squad>().0[1].revive_time > 0.);
     }
     #[test]
     fn bots_shove_a_smoked_player_free_and_never_revive_a_held_player() {

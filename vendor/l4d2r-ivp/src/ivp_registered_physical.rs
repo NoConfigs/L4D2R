@@ -633,7 +633,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     fn contact_definition(world:&FreeWorld)->crate::ivp_registered_contacts::Definition{
         use crate::{ivp_managed_response::{Object as ContactObject,Settings},ivp_motion::ObjectFrame};
-        let d:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-contact-graph-pipeline.json")).unwrap();let c=&d["cases"][0];let k=&c["settings"];let value=|v:&Value|v.as_f64().unwrap() as f32;let admission=crate::ivp_managed_contacts::Settings{distance:value(&k["distance"]),area_epsilon:k["area_epsilon"].as_f64().unwrap()};let work=&c["work"];let w=&work["settings"];
+        let d:Value=serde_json::from_str(&crate::native_fixture("native-ivp-contact-graph-pipeline.json")).unwrap();let c=&d["cases"][0];let k=&c["settings"];let value=|v:&Value|v.as_f64().unwrap() as f32;let admission=crate::ivp_managed_contacts::Settings{distance:value(&k["distance"]),area_epsilon:k["area_epsilon"].as_f64().unwrap()};let work=&c["work"];let w=&work["settings"];
         crate::ivp_registered_contacts::Definition{objects:world.bodies.iter().map(|(&id,b)|{let r=b.current.rotation.transpose();(id as u64+1,ContactObject{core:id,rotation:[r.x_axis,r.y_axis,r.z_axis],translation:b.current.position,radius:0.,material_flags:0,friction:0.8})}).collect(),frames:world.bodies.keys().map(|&id|(id as u64+1,ObjectFrame{shift:None,rotation:None})).collect(),settings:Settings{dt:world.dt,admission,refresh:crate::ivp_refresh::Settings{epsilon:value(&k["epsilon"]),bary_bias:value(&k["bary_bias"]),area_epsilon:admission.area_epsilon,one:value(&k["one"]),opposite:value(&k["opposite"])},threshold_extra:value(&k["threshold_extra"]),minimum_impulse:value(&k["minimum_impulse"]),minimum_determinant_squared:value(&k["minimum_determinant_squared"])},decay:value(&work["coefficient"]),initial_work:value(&work["initial"]),blocked:vec![false;world.bodies.len()],dissipation:crate::ivp_dissipation::Settings{epsilon:value(&w["epsilon"]),one:value(&w["one"]),opposite:value(&w["opposite"]),two:value(&w["two"]),half:value(&w["half"]),huge:value(&w["huge"]),small:value(&w["small"]),fraction:value(&w["fraction"])},allowance:value(&c["allowance_factor"]),energy_bound:value(&c["energy_bound"])}
     }
     fn contact_joint_snapshot(world:&crate::ivp_registered_contacts::ContactWorld)->Value{
@@ -716,7 +716,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
     }
     #[test]
     fn native_initialized_joint_and_contact_trajectories_match_shared_owner(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-joint-contact.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-joint-contact.json")).unwrap();
         assert_eq!(data["authored_steps"],24);assert_eq!(data["cases"].as_array().unwrap().len(),8);
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;}
@@ -726,7 +726,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_joint_contact_chains_continue_through_contact_retirement(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-joint-contact-chain.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-joint-contact-chain.json")).unwrap();
         assert_eq!(data["authored_pairs"],2);assert_eq!(data["authored_steps"],24);
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;}
@@ -735,7 +735,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_joint_world_commands_continue_exact_trajectories(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-commands.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-commands.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -769,7 +769,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_world_joint_deletion_and_detachment_preserve_continuation(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-teardown.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-teardown.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -777,7 +777,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_world_live_public_joint_insertion_constructs_its_own_kernel(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-insert.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-insert.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;for entry in c["insertions"].as_array_mut().unwrap(){entry["definition"]=Value::Null;}}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -800,7 +800,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_world_creates_empty_groups_and_activates_live_public_joints(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-groups.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-groups.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;for entry in c["insertions"].as_array_mut().unwrap(){entry["definition"]=Value::Null;}}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -826,7 +826,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_world_destroys_detached_wrappers_before_and_after_transfer(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-orphans.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-orphans.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -842,7 +842,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_contact_world_creates_late_dynamic_and_fixed_spheres_without_seeding_bodies(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-birth.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-birth.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;for entry in c["births"].as_array_mut().unwrap(){entry["physical"]=Value::Null;entry["history"]=Value::Null;}for entry in c["insertions"].as_array_mut().unwrap(){entry["definition"]=Value::Null;}}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
@@ -850,7 +850,7 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_empty_world_builds_bodies_contacts_and_joints_without_imported_body_or_joint_state(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-empty-world.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-empty-world.json")).unwrap();
         assert!(data["cases"].as_array().unwrap().iter().all(|c|c["initial"]["physical"].as_array().unwrap().is_empty()));
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;for entry in c["births"].as_array_mut().unwrap(){entry["physical"]=Value::Null;entry["history"]=Value::Null;}for entry in c["insertions"].as_array_mut().unwrap(){entry["definition"]=Value::Null;}}
@@ -859,12 +859,12 @@ fn native_public_hinges_construct_their_own_geometry_and_trajectories(){
 
     #[test]
     fn native_late_poly_creation_derives_centers_inertia_and_joint_motion_from_shapes(){
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-contact-poly.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-contact-poly.json")).unwrap();
         let actual=replay_native_joint_contact(&data,true);assert_eq!(actual.len(),208);
         let mut corrupted=data.clone();for c in corrupted["cases"].as_array_mut().unwrap(){c["before_contact"]=Value::Null;c["states"]=Value::Null;for entry in c["births"].as_array_mut().unwrap(){entry["physical"]=Value::Null;entry["history"]=Value::Null;entry["object_offset"]=Value::Null;}for entry in c["insertions"].as_array_mut().unwrap(){entry["definition"]=Value::Null;}}
         assert_eq!(actual,replay_native_joint_contact(&corrupted,false));
     }
 
-    #[test]fn runtime_default_factory_matches_native_empty_world_trajectories(){let mut data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-registered-empty-world.json")).unwrap();data["runtime_defaults"]=json!(true);assert_eq!(replay_native_joint_contact(&data,true).len(),208);}
+    #[test]fn runtime_default_factory_matches_native_empty_world_trajectories(){let mut data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-registered-empty-world.json")).unwrap();data["runtime_defaults"]=json!(true);assert_eq!(replay_native_joint_contact(&data,true).len(),208);}
 
 }

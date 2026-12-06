@@ -36,7 +36,7 @@ impl Order {
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn data()->Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-order.json")).unwrap() }
+    fn data()->Value { serde_json::from_str(&crate::native_fixture("native-ivp-group-order.json")).unwrap() }
     fn check(order:&Order, expected:&Value) {
         assert_eq!(order.dirty(),expected["dirty"].as_u64().unwrap()!=0);
         assert_eq!(order.entries().iter().map(|e|e.id).collect::<Vec<_>>(),

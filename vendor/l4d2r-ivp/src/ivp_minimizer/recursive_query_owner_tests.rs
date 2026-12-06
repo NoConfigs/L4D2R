@@ -4,7 +4,7 @@
  use crate::ivp_joint_apply::tests::{body,snapshot};
  #[test]
  fn recursive_query_notification_preserves_body_banks_and_cache_lifetimes(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../../tools/fixtures/native-ivp-recursive-query-owner.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let mut counts=[0;4];
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-recursive-query-owner.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let mut counts=[0;4];
     for c in d["cases"].as_array().unwrap(){let mut bodies=std::array::from_fn(|i|body(&c["before"][i]));let hulls:Vec<_>=c["hulls"].as_array().unwrap().iter().map(|h|CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(w(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f(&h[20+i*4+j])))).collect()}).collect();let headers:Vec<Vec<_>>=c["hulls"].as_array().unwrap().iter().map(|h|(0..4).map(|i|TriangleHeader(w(&h[4+i*4]))).collect()).collect();let h=[&hulls[0],&hulls[1]];let head=[headers[0].as_slice(),headers[1].as_slice()];
         let clock=Context{time:bodies[0].clock,frame:w(&c["frame"])};let mut cache=WorldCache::new(8).unwrap();
         for i in 0..2{let b=body(&c["initial"][i]);assert_eq!(cache.register_core(b.prediction),b.id);assert_eq!(cache.register_object(b.id,b.object_flags,crate::ivp_motion::ObjectFrame{shift:None,rotation:None}).unwrap(),b.id);}

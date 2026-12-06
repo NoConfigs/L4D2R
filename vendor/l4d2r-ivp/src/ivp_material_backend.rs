@@ -132,7 +132,7 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn live_binding_tracks_native_registry_growth_redefinition_and_shadow(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-registry.json")).unwrap();let mut checked=0;
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-registry.json")).unwrap();let mut checked=0;
         for capture in fixture["captures"].as_array().unwrap(){
             let shared=SharedSurfaceRegistry::new(crate::ivp_surface_registry::Registry::default());let table=WorldMaterialTable::default();let binding=shared.contact_materials(&table).unwrap();
             for (file,state) in capture["files"].as_array().unwrap().iter().zip(capture["snapshots"].as_array().unwrap().iter().skip(1)){
@@ -146,7 +146,7 @@ mod tests {
         }assert_eq!(checked,1024);
     }
     fn world_parse_fixture()->(Value,crate::ivp_surface_registry::Registry){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-world-table-parse.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-world-table-parse.json")).unwrap();
         let mut registry=crate::ivp_surface_registry::Registry::default();
         for file in fixture["surface_files"].as_array().unwrap(){registry.parse_file(file["file"].as_str().unwrap(),file["text"].as_str().unwrap()).unwrap();}
         (fixture,registry)
@@ -194,7 +194,7 @@ mod tests {
     }
     #[test]
     fn native_world_table_updates_propagate_to_existing_and_new_environments(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-world-material.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-world-material.json")).unwrap();
         let backend=Backend{count:fixture["count"].as_u64().unwrap() as usize,shadow:fixture["shadow"].as_i64().unwrap() as i32};
         let table=WorldMaterialTable::default();let mut environments=vec![table.clone(),table.clone()];let mut queries=0;
         let mut check=|state:&Value,environments:&[WorldMaterialTable]|{
@@ -228,7 +228,7 @@ mod tests {
     }
     #[test]
     fn native_backend_indices_shadow_and_null_fallback_match_every_call(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-material-backend.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-material-backend.json")).unwrap();
         let mut count=0;let mut calls=0;
         for row in fixture["cases"].as_array().unwrap(){
             let backend=Backend{count:row["count"].as_u64().unwrap() as usize,shadow:row["shadow"].as_i64().unwrap() as i32};
@@ -247,7 +247,7 @@ mod tests {
     }
     #[test]
     fn native_initialized_environment_manager_queries_match(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-material-backend.json")).unwrap();let mut count=0;
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-material-backend.json")).unwrap();let mut count=0;
         for state in fixture["actual"].as_array().unwrap(){
             let backend=Backend{count:state["count"].as_u64().unwrap() as usize,shadow:state["shadow"].as_i64().unwrap() as i32};let manager=Manager{map:std::array::from_fn(|i|state["map"][i].as_u64().unwrap() as u16)};
             for query in state["queries"].as_array().unwrap(){let slot=manager.resolve(&backend,query["request"].as_u64().unwrap() as u32).unwrap();assert_eq!(slot.map(|i|i as i64).unwrap_or(-1),query["result"].as_i64().unwrap());count+=1;}

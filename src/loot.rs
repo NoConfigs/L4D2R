@@ -531,6 +531,25 @@ pub mod scavenge {
         }
     }
 
+    // The opening roof is at Source Z 2848; the first lower landing is
+    // Z 2752. While the human is up top, retail does not send bots to pick
+    // up things downstairs. Keep a margin for roof geometry and steps.
+    fn hotel_scavenge_floor(map: &std::path::Path, leader: Option<Vec3>) -> Option<f32> {
+        const FLOOR: f32 = 2800. * UNIT;
+        (map.file_stem().is_some_and(|name| name == "c1m1_hotel")
+            && leader.is_some_and(|point| point.y >= FLOOR))
+            .then_some(FLOOR)
+    }
+
+    #[test]
+    fn hotel_scavenge_boundary_releases_when_leader_descends() {
+        let map = std::path::Path::new("c1m1_hotel.bsp");
+        assert!(hotel_scavenge_floor(map, Some(Vec3::Y * 2848. * UNIT)).is_some());
+        assert!(hotel_scavenge_floor(map, Some(Vec3::Y * 2752. * UNIT)).is_none());
+        assert!(hotel_scavenge_floor(std::path::Path::new("c1m2_streets.bsp"),
+            Some(Vec3::Y * 2848. * UNIT)).is_none());
+    }
+
     pub fn update(
         time: Res<Time<Fixed>>,
         state: Res<Match>,
@@ -538,6 +557,8 @@ pub mod scavenge {
         rules: Res<Rules>,
         squad: Res<Squad>,
         mut scavenge: ResMut<Scavenge>,
+        session: Option<Res<crate::campaign_settings::SessionSettings>>,
+        collision: Option<Res<crate::collision::Collision>>,
         pickups: Query<(Entity, &Pickup, Option<&PickupMapEntity>), Without<Taken>>,
         stocks: Query<&Stock>,
         enemies: Query<(&Transform, &crate::game::Enemy)>,
@@ -551,6 +572,42 @@ pub mod scavenge {
         }
         let dt = time.delta_secs();
         let leader = (!state.dead).then_some(body.feet);
+        let roof_floor = session.as_ref().and_then(|s| hotel_scavenge_floor(&s.map, leader));
+        let roof_route_ok = |from: Vec3, to: Vec3| {
+            roof_floor.is_none_or(|floor| {
+                from.y >= floor && to.y >= floor
+                    && navigation.as_ref().and_then(|n| n.survivor_path_above(from, to, floor)) != Some(false)
+            })
+        };
+        // The table's item origin is not a place the bot can stand. Find
+        // clear footing within use range instead, while keeping the entire
+        // shortlisted path on the roof. Keep stock handling on the item.
+        let pickup_approach = |from: Vec3, item: Vec3| -> Option<Vec3> {
+            let Some(floor) = roof_floor else { return Some(item) };
+            if from.y < floor || item.y < floor { return None; }
+            let (Some(c), Some(nav)) = (collision.as_ref(), navigation.as_ref()) else {
+                return roof_route_ok(from, item).then_some(item);
+            };
+            let height = crate::collision::HEIGHT;
+            let directions = [
+                Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z,
+                Vec3::new(1., 0., 1.), Vec3::new(-1., 0., 1.),
+                Vec3::new(1., 0., -1.), Vec3::new(-1., 0., -1.),
+            ];
+            let above = item.with_y(floor + 60. * UNIT);
+            let mut candidates: Vec<_> = std::iter::once(above)
+                .chain([32., 48., 58.].into_iter().flat_map(|radius| {
+                    directions.into_iter().map(move |d| above + d.normalize() * (radius * UNIT))
+                }))
+                .map(|p| c.snap_ground(p, height))
+                .filter(|p| p.y >= floor && p.distance(item) < USE_RANGE - 4. * UNIT
+                    && c.clear_hull(*p, height) && c.grounded(*p, height)
+                    && nav.area_index(*p).is_some()
+                    && c.trace(*p + Vec3::Y, item + Vec3::Y * 0.2, Vec3::ZERO).fraction > 0.99)
+                .collect();
+            candidates.sort_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from)));
+            candidates.into_iter().find(|p| roof_route_ok(from, *p))
+        };
         let leader_in_checkpoint = leader
             .and_then(|l| navigation.as_ref().and_then(|n| n.checkpoint_at(l)))
             .unwrap_or(false);
@@ -581,7 +638,10 @@ pub mod scavenge {
             if let Some((e, _)) = bot.target {
                 if !pickups
                     .get(e)
-                    .is_ok_and(|(e, p, binding)| wanted(&member.state, e, p, binding))
+                    .is_ok_and(|(e, p, binding)| {
+                        wanted(&member.state, e, p, binding)
+                            && roof_floor.is_none_or(|floor| member.position.y >= floor && p.origin.y >= floor)
+                    })
                 {
                     bot.target = None;
                 }
@@ -605,7 +665,7 @@ pub mod scavenge {
                     let unreachable = navigation
                         .as_ref()
                         .and_then(|n| n.survivor_reachable(member.position, at))
-                        == Some(false);
+                        == Some(false) || !roof_route_ok(member.position, at);
                     let next = scavenge.rng.random_float(0., 1.);
                     let bot = scavenge.bot(index);
                     bot.reach_in = next;
@@ -640,17 +700,26 @@ pub mod scavenge {
                         && !infected
                             .iter()
                             .any(|i| i.distance(p.origin) <= INFECTED_CLEARANCE)
-                        && (!leader_in_checkpoint
-                            || navigation
-                                .as_ref()
-                                .is_none_or(|n| n.checkpoint_near(p.origin) == Some(true)))
                 })
-                .min_by(|a, b| {
-                    a.1.origin
-                        .distance_squared(member.position)
-                        .total_cmp(&b.1.origin.distance_squared(member.position))
+                .filter_map(|(e, p, _)| {
+                    // The roof supply table straddles the starting checkpoint
+                    // boundary. Let the squad collect here when the leader
+                    // approaches, without permitting cross-floor scavenging.
+                    if roof_floor.is_some()
+                        && (p.origin - leader).xz().length_squared() > (128. * UNIT).powi(2)
+                    {
+                        return None;
+                    }
+                    let at = pickup_approach(member.position, p.origin)?;
+                    if roof_floor.is_none() && leader_in_checkpoint && navigation.as_ref()
+                        .is_some_and(|n| n.checkpoint_near(at) != Some(true))
+                    {
+                        return None;
+                    }
+                    Some((e, at, p.origin.distance_squared(member.position)))
                 })
-                .map(|(e, p, _)| (e, p.origin));
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(e, at, _)| (e, at));
             // The new behaviour's first update checks the path at once and
             // gives up on an unreachable item (it is picked again, and given
             // up again, next time: the bot keeps following meanwhile).
@@ -660,7 +729,7 @@ pub mod scavenge {
                 .unwrap_or(false);
             let choice = choice
                 .filter(|(_, at)| {
-                    in_checkpoint || {
+                    roof_floor.is_some() || in_checkpoint || {
                         let flow = director.as_ref().and_then(|d| {
                             Some((d.flow_at(member.position)?, d.flow_near(*at, 200.)?))
                         });

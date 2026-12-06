@@ -66,8 +66,8 @@ mod tests {
     use super::*;
     use crate::{ivp_hinge_callback::tests as ht,ivp_joint_callback::tests as rt,ivp_joint_apply::tests as at};
     use serde_json::{Value,json};
-    fn data()->Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-complete.json")).unwrap() }
-    fn physical()->Value { serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-group-apply.json")).unwrap() }
+    fn data()->Value { serde_json::from_str(&crate::native_fixture("native-ivp-group-complete.json")).unwrap() }
+    fn physical()->Value { serde_json::from_str(&crate::native_fixture("native-ivp-group-apply.json")).unwrap() }
     fn f(v:&Value)->f32 { f32::from_bits(v.as_u64().unwrap() as u32) }
     fn member(p:&Value,constructor:&[&Value])->Member {
         let id=p["id"].as_u64().unwrap();

@@ -2,7 +2,7 @@ use super::*;
 use l4d2_formats::phy::CompactEdge;
 #[test]
 fn typed_routes_follow_the_live_table_and_native_wrapper_role_invariants(){
- let table:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-feature-table.json")).unwrap();
+ let table:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-feature-table.json")).unwrap();
  let kinds=[Kind::Point,Kind::Edge,Kind::Face,Kind::Sphere];let mut valid=0;
  for a in kinds{for b in kinds{for selected in 0..2{
     let physical=[a,b];let ordered=[physical[selected],physical[1-selected]];let wrapper=table["entries"][ordered[0] as usize*4+ordered[1] as usize].as_u64().unwrap() as u32;
@@ -17,12 +17,12 @@ fn typed_routes_follow_the_live_table_and_native_wrapper_role_invariants(){
 #[test]
 fn native_live_table_routes_compute_all_six_authored_timing_groups(){
  let sources=[
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-point-pair.json"),[Kind::Point,Kind::Point],0x114dc0),
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-point-edge.json"),[Kind::Point,Kind::Edge],0x115910),
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-edge-edge.json"),[Kind::Edge,Kind::Edge],0x1147e0),
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-sphere-point.json"),[Kind::Sphere,Kind::Point],0x115370),
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-sphere-edge.json"),[Kind::Sphere,Kind::Edge],0x116340),
- (include_str!("../../../tools/fixtures/native-ivp-feature-route-sphere-face.json"),[Kind::Sphere,Kind::Face],0x114660)];
+ (&crate::native_fixture("native-ivp-feature-route-point-pair.json"),[Kind::Point,Kind::Point],0x114dc0),
+ (&crate::native_fixture("native-ivp-feature-route-point-edge.json"),[Kind::Point,Kind::Edge],0x115910),
+ (&crate::native_fixture("native-ivp-feature-route-edge-edge.json"),[Kind::Edge,Kind::Edge],0x1147e0),
+ (&crate::native_fixture("native-ivp-feature-route-sphere-point.json"),[Kind::Sphere,Kind::Point],0x115370),
+ (&crate::native_fixture("native-ivp-feature-route-sphere-edge.json"),[Kind::Sphere,Kind::Edge],0x116340),
+ (&crate::native_fixture("native-ivp-feature-route-sphere-face.json"),[Kind::Sphere,Kind::Face],0x114660)];
  let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let d=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());let mut count=0;let mut searches=0;
  for (source,kinds,handler) in sources{let data:serde_json::Value=serde_json::from_str(source).unwrap();
  for c in data["cases"].as_array().unwrap(){

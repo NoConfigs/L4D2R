@@ -454,6 +454,10 @@ pub struct Match {
     pub revives: u8,
     pub black_white: bool,
     pub damage_serial: u64,
+    /// The retail ground-speed modifier after a common infected's claw.
+    pub common_hit_speed: f32,
+    /// Identifies fresh tags for rewrite-hosted co-op damage updates.
+    pub common_hit_serial: u64,
     pub medical_target: Option<usize>,
     /// Squad member the player is reviving right now (holding use on them).
     /// Bots reviving someone near the player must not show the player's bar.
@@ -542,6 +546,8 @@ impl Match {
             revives: 0,
             black_white: false,
             damage_serial: 0,
+            common_hit_speed: 1.,
+            common_hit_serial: 0,
             medical_target: None,
             reviving: None,
             medical_kind: 0,
@@ -736,6 +742,30 @@ impl Match {
             &mut self.pistol
         }
     }
+    pub fn common_claw_damage(&mut self, amount: f32) {
+        let before = self.damage_serial;
+        self.damage(amount);
+        if self.damage_serial != before && !self.infected && !self.incap && !self.dead
+            && self.adrenaline_time <= 0.
+        {
+            // Measured on retail 2.2.4.3: the infected's hit sets 0.25, and
+            // a subsequent claw restarts from 0.25 instead of stacking.
+            self.common_hit_speed = 0.25;
+            self.common_hit_serial = self.common_hit_serial.wrapping_add(1);
+        }
+    }
+
+    pub fn common_ground_modifier(&self, grounded: bool) -> f32 {
+        if grounded && !self.infected { self.common_hit_speed } else { 1. }
+    }
+
+    pub fn recover_common_ground_speed(&mut self, grounded: bool, dt: f32) {
+        // 0.011111... per 30 Hz ground tick, no change in the air.
+        if grounded && self.common_hit_speed < 1. {
+            self.common_hit_speed = (self.common_hit_speed + dt / 3.).min(1.);
+        }
+    }
+
     pub fn damage(&mut self, amount: f32) {
         if self.dead || !amount.is_finite() || amount <= 0. {
             return;
@@ -902,6 +932,7 @@ impl Match {
         self.temporary = 0.;
     }
     pub fn resuscitate(&mut self) {
+        self.common_hit_speed = 1.;
         self.dead = false;
         self.incap = false;
         self.health = 50.;
@@ -1152,6 +1183,36 @@ pub(crate) mod tests {
         assert_eq!(s.gun().ammo, 48);
         assert_eq!(s.gun().reserve, 0);
     }
+    #[test]
+    fn common_claw_matches_retail_tag_and_ground_recovery() {
+        let mut s = Match::new(&tests_weapon());
+        s.damage(2.);
+        assert_eq!(s.common_ground_modifier(true), 1.);
+        s.common_claw_damage(2.);
+        assert_eq!(s.common_ground_modifier(true), 0.25);
+        assert_eq!(s.common_ground_modifier(false), 1.);
+        s.recover_common_ground_speed(false, 0.6);
+        assert_eq!(s.common_ground_modifier(true), 0.25);
+        for (ticks, retail) in [(1, 0.261111), (11, 0.372222), (29, 0.572222), (68, 1.)] {
+            s.common_claw_damage(1.);
+            for _ in 0..ticks { s.recover_common_ground_speed(true, 1. / 30.); }
+            assert!((s.common_ground_modifier(true) - retail).abs() < 0.000003, "tick {ticks}");
+        }
+        s.common_claw_damage(1.);
+        s.recover_common_ground_speed(true, 0.4);
+        s.common_claw_damage(1.);
+        assert_eq!(s.common_ground_modifier(true), 0.25);
+        s.common_claw_damage(f32::NAN);
+        assert_eq!(s.common_hit_serial, 7);
+        s.recover_common_ground_speed(true, 3.);
+        s.adrenaline_time = 15.;
+        let health = s.health;
+        s.common_claw_damage(2.);
+        assert_eq!(s.health, health - 2.);
+        assert_eq!(s.common_ground_modifier(true), 1.);
+        assert_eq!(s.common_hit_serial, 7);
+    }
+
     #[test]
     fn damage_incap_revive_and_healing_change_live_hud_state() {
         let mut s = Match::new(&pistol());

@@ -396,7 +396,7 @@ mod tests {
     use super::*;
     #[test]
     fn original_delta_sweep_matches_isolated_native_controls(){
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sweep.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sweep.json")).unwrap();
         for c in fixture["cases"].as_array().unwrap(){
             let v=|k:&str,i:usize|c[k][i].as_f64().unwrap() as f32;
             let rotation=Mat3::from_cols(Vec3::new(v("rotation",0),v("rotation",4),v("rotation",8)),Vec3::new(v("rotation",1),v("rotation",5),v("rotation",9)),Vec3::new(v("rotation",2),v("rotation",6),v("rotation",10)));
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn native_object_cache_preparation_matches_prediction_and_object_inputs() {
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-object-cache.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-object-cache.json")).unwrap();
         let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;
         let vec=|v:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));
         let quat=|v:&serde_json::Value|std::array::from_fn(|i|f(&v[i]));let mut count=0;
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn owned_collision_angular_is_reconstructed_from_full_prediction() {
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-angular.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-angular.json")).unwrap();
         let quat=|a:&serde_json::Value|std::array::from_fn::<_,4,_>(|i|a[i].as_f64().unwrap() as f32);
         let mut max=0f32;
         for c in fixture["cases"].as_array().unwrap() {
@@ -451,7 +451,7 @@ mod tests {
     }
     #[test]
     fn owned_first_impacts_trim_the_free_rotation_at_event_time() {
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-trim.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-trim.json")).unwrap();
         let quat=|a:&serde_json::Value|std::array::from_fn::<_,4,_>(|i|a[i].as_f64().unwrap() as f32);
         let mut max=0f32;
         for c in fixture["cases"].as_array().unwrap() {
@@ -467,7 +467,7 @@ mod tests {
     }
     #[test]
     fn owned_glass_impact_cache_restamps_match_remaining_tick_predictions() {
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-restamp.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-restamp.json")).unwrap();
         let vec=|a:&serde_json::Value|Vec3::from_array(std::array::from_fn(|i|a[i].as_f64().unwrap() as f32));
         let quat=|a:&serde_json::Value|std::array::from_fn::<_,4,_>(|i|a[i].as_f64().unwrap() as f32);
         let mut max_p=0f32;let mut max_q=0f32;let mut max_inverse=0f32;

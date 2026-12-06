@@ -108,7 +108,7 @@ mod tests {
     }
     #[test]
     fn complete_surface_payload_and_shared_symbols_match_native_per_file(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-full.json")).unwrap();let mut snapshots=0;
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-full.json")).unwrap();let mut snapshots=0;
         for capture in fixture["captures"].as_array().unwrap(){let mut registry=Registry::default();check_full(&registry,&capture["snapshots"][0]);snapshots+=1;
             for (i,file) in capture["files"].as_array().unwrap().iter().enumerate(){registry.parse_file(file["file"].as_str().unwrap(),file["text"].as_str().unwrap()).unwrap();check_full(&registry,&capture["snapshots"][i+1]);snapshots+=1;}
         }
@@ -117,12 +117,12 @@ mod tests {
     #[test]
     fn complete_installed_retail_payloads_and_sound_symbols_match_native(){
         let root=std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");if !root.exists(){return;}
-        let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-full.json")).unwrap();let retail=fixture["captures"].as_array().unwrap().iter().find(|c|c["label"]=="retail").unwrap();let registry=Registry::load(&mut assets).unwrap();
+        let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-full.json")).unwrap();let retail=fixture["captures"].as_array().unwrap().iter().find(|c|c["label"]=="retail").unwrap();let registry=Registry::load(&mut assets).unwrap();
         check_full(&registry,retail["snapshots"].as_array().unwrap().last().unwrap());
     }
     #[test]
     fn ordered_core_surface_registry_matches_native_after_every_file(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-registry.json")).unwrap();let mut snapshots=0;
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-registry.json")).unwrap();let mut snapshots=0;
         for capture in fixture["captures"].as_array().unwrap(){let mut registry=Registry::default();check(&registry,&capture["snapshots"][0]);snapshots+=1;
             for (i,file) in capture["files"].as_array().unwrap().iter().enumerate(){registry.parse_file(file["file"].as_str().unwrap(),file["text"].as_str().unwrap()).unwrap();check(&registry,&capture["snapshots"][i+1]);snapshots+=1;}
         }
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn installed_retail_full_files_match_native_core_registry(){
         let root=std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");if !root.exists(){return;}
-        let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-surface-registry.json")).unwrap();
+        let mut assets=l4d2r_assets::source_assets::SourceAssets::new(root,vec![]).unwrap();let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-surface-registry.json")).unwrap();
         let retail=fixture["captures"].as_array().unwrap().iter().find(|c|c["label"]=="retail").unwrap();let mut registry=Registry::default();
         for (i,file) in retail["files"].as_array().unwrap().iter().enumerate(){let name=file["file"].as_str().unwrap();let bytes=assets.read(name).unwrap();registry.parse_file(name,std::str::from_utf8(&bytes).unwrap()).unwrap();check(&registry,&retail["snapshots"][i+1]);}
     }

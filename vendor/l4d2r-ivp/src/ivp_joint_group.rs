@@ -25,7 +25,7 @@ mod tests{
     use super::*;
     #[test]
     fn native_shared_joint_groups_match_setup_sweep_direction_and_iteration_factors(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-joint-group.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-joint-group.json")).unwrap();
         for case in data["cases"].as_array().unwrap(){
             assert_eq!(Group::new(case["authored_iterations"].as_i64().unwrap().max(0) as u32).iterations as u64,case["native_iterations"].as_u64().unwrap());
         }

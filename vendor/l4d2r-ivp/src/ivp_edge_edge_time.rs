@@ -24,6 +24,12 @@ pub fn run(i:Input<'_>)->Result<Outcome,&'static str>{
             if let Some(at)=descending(base.now,candidate,target,initial,(angular+epsilon).recip(),0,0x113b20,&mut searches,|k,t|qualifier(poses.at(k,t),other,line,normal)){candidate=at;kind=66;}
         }
     }
+    #[cfg(test)]
+    if base.now>8.39&&base.now<8.44{if let Some(path)=std::env::var_os("L4D2R_TRACE_EDGE_SEARCHES"){
+        use std::io::Write;
+        let row=serde_json::json!({"input":super::describe(&base),"kind":kind,"candidate":(kind!=0).then(||candidate.to_bits()),"searches":searches.iter().map(|s|serde_json::json!({"evaluator":s.evaluator,"target":s.target.to_bits(),"start":s.start.to_bits(),"deadline":s.deadline.to_bits(),"index":s.index,"inverse":s.inverse_bound.to_bits(),"initial":s.initial.to_bits()})).collect::<Vec<_>>()});
+        writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap(),"{row}").unwrap();
+    }}
     Ok(Outcome{kind,candidate:(kind!=0).then_some(candidate),searches})
 }
 
@@ -33,7 +39,7 @@ mod tests{
  use l4d2_formats::phy::CompactEdge;
  #[test]
  fn edge_edge_contact_parallel_and_adjacent_times_match_native_controls(){
-    let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-edge-edge-time.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let d=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());let mut counts=[0;4];let mut searches=0;
+    let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-edge-edge-time.json")).unwrap();let w=|v:&serde_json::Value|v.as_u64().unwrap() as u32;let f=|v:&serde_json::Value|f32::from_bits(w(v));let d=|v:&serde_json::Value|f64::from_bits(v.as_u64().unwrap());let mut counts=[0;4];let mut searches=0;
     assert_eq!(data["constants"],serde_json::json!([0.5f32.to_bits(),0.9f32.to_bits(),0.001f32.to_bits(),0.001f32.to_bits(),0.003f32.to_bits(),2f32.to_bits(),(-0.3f32).to_bits()]));
     for c in data["cases"].as_array().unwrap(){let hulls:Vec<_>=c["hulls"].as_array().unwrap().iter().map(|h|CompactTopology{edges:(0..4).map(|t|std::array::from_fn(|e|CompactEdge(w(&h[5+t*4+e])))).collect(),vertices_ivp:(0..4).map(|i|(i as u16,std::array::from_fn(|j|f(&h[20+i*4+j])))).collect()}).collect();let reverse=w(&c["reverse"]) as usize;let order=[reverse,1-reverse];let physical:Vec<_>=c["before"].as_array().unwrap().iter().map(crate::ivp_joint_apply::tests::body).collect();
         let bodies=std::array::from_fn(|j|{let i=order[j];let b=physical[i];let frame=ObjectFrame{shift:(b.object_flags&0x800==0).then_some(Vec3::ZERO),rotation:None};let cache=b.prediction.prepare_object_cache(b.clock,frame,1);let n=&c["frames"][i];assert_eq!(cache.pose.position.to_array().map(f32::to_bits),std::array::from_fn::<_,3,_>(|k|w(&n[20+k])),"case{} cache origin{i}",c["id"]);assert_eq!(cache.pose.rotation.to_cols_array().map(f32::to_bits),std::array::from_fn::<_,9,_>(|k|w(&n[8+(k%3)*4+k/3])),"case{} cache rotation{i}",c["id"]);Body{prediction:b.prediction,frame,flags:b.object_flags,cached:cache.pose,angular_speed:f(&c["metadata"][i][1]),inverse_diameter:f(&c["metadata"][i][4])}});

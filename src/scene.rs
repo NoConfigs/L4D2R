@@ -540,6 +540,18 @@ impl Scene {
                 scene.loaded_props += 1;
             }
         }
+        // Hotel's elevator output changes the panel from its initial skin
+        // to skin 1. Load the alternate materials before building GPU assets.
+        let elevator_keys: Vec<_> = scene.world.props.iter()
+            .filter(|p| p.model == "models/props_urban/elevator_buttons001.mdl")
+            .map(|p| (p.model.clone(), 1, p.body)).collect();
+        for key in elevator_keys {
+            if !scene.models.contains_key(&key) {
+                if let Ok(draws) = studio::load_lod(&mut assets, &key.0, key.1, key.2, 0) {
+                    scene.models.insert(key, draws);
+                }
+            }
+        }
         for (instance, p) in scene.world.props.iter().enumerate() {
             if p.lighting_flags & 0x40 != 0 {
                 continue;

@@ -28,6 +28,93 @@ enum Caption {
     Status(usize),
     InfectedName(usize),
     Score(usize),
+    VersusScore(usize),
+    VersusChapter,
+}
+#[derive(Component)]
+struct VersusPanel;
+#[derive(Component)]
+struct VersusDistance(usize);
+#[derive(Component)]
+struct TeamMenu;
+#[derive(Component)]
+struct TeamChoice(u8);
+#[derive(Component)]
+struct TeamStatus;
+static TEAM_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn team_menu_open() -> bool {
+    TEAM_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn setup_team_menu(commands: &mut Commands, font: &Handle<Font>, cards: [Handle<Image>; 2]) {
+    let root = commands.spawn((Node {
+        position_type: PositionType::Absolute,
+        width: percent(100.), height: percent(100.),
+        justify_content: JustifyContent::Center, align_items: AlignItems::Center,
+        display: Display::None, ..default()
+    }, GlobalZIndex(220), TeamMenu)).id();
+    // PC TeamMenu.res: black 390x180 panel with two 95 square team pictures.
+    let panel = commands.spawn((Node {
+        width: vh(390. / 4.8), height: vh(180. / 4.8),
+        margin: UiRect::top(vh(24.)), border: UiRect::all(px(1.)), ..default()
+    }, BackgroundColor(Color::srgba(0., 0., 0., 0.90)),
+        BorderColor::all(Color::srgb_u8(86, 46, 38)), ChildOf(root))).id();
+    text(commands, panel, font, "SELECT A SIDE TO JOIN", rect(13., 11., 280., 24.), 16.);
+    for (id, x, image) in [(0, 65., cards[0].clone()), (1, 200., cards[1].clone())] {
+        let button = commands.spawn((Button, TeamChoice(id),
+            Node { border: UiRect::all(px(1.)), ..rect(x, 40., 95., 95.) },
+            BorderColor::all(Color::WHITE), BackgroundColor(Color::BLACK), ImageNode::new(image),
+            ChildOf(panel))).id();
+        commands.entity(button).insert(Name::new(if id == 0 { "Play Survivors" } else { "Play Infected" }));
+    }
+    let cancel = commands.spawn((Button, TeamChoice(2), rect(300., 148., 80., 18.),
+        BackgroundColor(Color::srgb_u8(47, 47, 47)), ChildOf(panel))).id();
+    text(commands, cancel, font, "CANCEL", rect(20., 2., 60., 14.), 11.);
+    let status = text(commands, panel, font, "", rect(13., 148., 275., 25.), 11.);
+    commands.entity(status).insert(TeamStatus);
+}
+fn team_menu(
+    keys: Res<ButtonInput<KeyCode>>, frontend: Res<crate::game_menu::Frontend>,
+    console: Res<crate::game_console::Console>,
+    cinematic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
+    mut roots: Query<&mut Node, With<TeamMenu>>,
+    mut buttons: Query<(&Interaction, &TeamChoice, &mut BackgroundColor)>,
+    mut status: Query<&mut Text, With<TeamStatus>>,
+    mut open: Local<bool>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let capture = std::env::args().any(|a| a == "--capture-team-menu");
+    let enabled = frontend.page == crate::game_menu::Page::Game
+        && !console.open && !cinematic.as_ref().is_some_and(|c| c.active)
+        && crate::game_modes::current().versus_rules();
+    if !enabled || keys.just_pressed(KeyCode::Escape) { *open = false; }
+    else if keys.just_pressed(KeyCode::KeyM) { *open = !*open; }
+    let can_switch = !crate::net_flow::online();
+    let mut selected = if keys.just_pressed(KeyCode::Digit1) { Some(0) }
+        else if keys.just_pressed(KeyCode::Digit2) { Some(1) } else { None };
+    for (interaction, choice, mut color) in &mut buttons {
+        let allowed = choice.0 == 2 || can_switch;
+        color.0 = match (allowed, *interaction) {
+            (false, _) => Color::srgb_u8(51, 48, 43),
+            (true, Interaction::Hovered | Interaction::Pressed) => Color::srgb_u8(173, 66, 32),
+            _ => Color::srgb_u8(82, 69, 55),
+        };
+        if allowed && *interaction == Interaction::Pressed { selected = Some(choice.0); }
+    }
+    if enabled && *open {
+        if let Some(choice) = selected {
+            if choice == 2 { *open = false; }
+            else if can_switch {
+                let cmd = if choice == 0 { "team survivor" } else { "team infected" };
+                crate::source_commands::submit(cmd);
+                *open = false;
+            }
+        }
+    }
+    let showing = enabled && (*open || capture);
+    TEAM_MENU_OPEN.store(showing, Relaxed);
+    for mut node in &mut roots { node.display = if showing { Display::Flex } else { Display::None }; }
+    let message = if !can_switch { "Online team changes are not supported yet." } else { "" };
+    for mut label in &mut status { if label.0 != message { label.0 = message.into(); } }
 }
 #[derive(Resource)]
 struct Artwork {
@@ -106,7 +193,8 @@ fn show(held: bool, focused: bool, playing: bool, console: bool, cinematic: bool
 }
 pub fn install(app: &mut App) {
     app.add_systems(Startup, setup.before(crate::game_ui::target_camera))
-        .add_systems(Update, update.after(crate::game_menu::update));
+        .add_systems(Update, update.after(crate::game_menu::update))
+        .add_systems(Update, team_menu.before(crate::game::controls));
 }
 pub(crate) fn setup(
     mut commands: Commands,
@@ -176,6 +264,10 @@ pub(crate) fn setup(
             Board,
         ))
         .id();
+    let cards = ["select_survivors", "select_pz"].map(|name| {
+        crate::game_menu::image(&mut assets, &mut images, &format!("materials/vgui/{name}.vtf"))
+    });
+    setup_team_menu(&mut commands, &font, cards.clone());
     let panel = commands
         .spawn((
             rect(0., 0., 340., 480.),
@@ -185,6 +277,29 @@ pub(crate) fn setup(
         .id();
     if let Some(bg) = handles.get("scoreboardbg") {
         art(&mut commands, panel, bg.clone(), rect(0., 0., 340., 480.));
+    }
+    let versus_layout = crate::game_modes::current().versus_rules();
+    let vs = commands.spawn((
+        Node { display: Display::None, ..rect(20., 39., 300., 108.) },
+        VersusPanel, ChildOf(panel),
+    )).id();
+    for (team, x, title) in [(0, 0., "Your Team"), (1, 156., "Enemy Team")] {
+        let summary = commands.spawn((rect(x, 0., 144., 38.),
+            BackgroundColor(Color::srgba(0., 0., 0., 0.90)), ChildOf(vs))).id();
+        text(&mut commands, summary, &font, title, rect(9., 5., 120., 13.), 11.);
+        let caption = text(&mut commands, summary, &font, "", rect(9., 20., 130., 15.), 11.);
+        commands.entity(caption).insert(Caption::VersusScore(team));
+    }
+    let chapter_score = commands.spawn((rect(0., 45., 300., 60.),
+        BackgroundColor(Color::srgba(0., 0., 0., 0.90)), ChildOf(vs))).id();
+    art(&mut commands, chapter_score, cards[0].clone(), rect(6., 5., 48., 48.));
+    let chapter = text(&mut commands, chapter_score, &font, "", rect(60., 5., 234., 15.), 11.);
+    commands.entity(chapter).insert(Caption::VersusChapter);
+    for lane in 0..4 {
+        let track = commands.spawn((rect(60., 25. + lane as f32 * 5., 234., 3.),
+            BackgroundColor(Color::srgb_u8(58, 57, 57)), ChildOf(chapter_score))).id();
+        commands.spawn((rect(0., 0., 0., 3.), VersusDistance(lane),
+            BackgroundColor(Color::srgb_u8(209, 172, 106)), ChildOf(track)));
     }
     let campaign = catalog.campaigns.iter().find(|c| {
         c.chapters
@@ -206,11 +321,11 @@ pub(crate) fn setup(
         &mut commands,
         panel,
         &font,
-        &format!("{title}, {}", session.difficulty.name()),
+        &format!("{title}, {}", if versus_layout { "Versus Mode" } else { session.difficulty.name() }),
         rect(20., 13., 310., 24.),
         18.,
     );
-    if let Some(campaign) = campaign {
+    if let Some(campaign) = campaign.filter(|_| !versus_layout) {
         let current = campaign
             .chapters
             .iter()
@@ -445,7 +560,16 @@ fn update(
         )>,
     >,
     mut labels: Query<(&Caption, &mut Text)>,
+    versus: (Option<Res<crate::versus::VersusMatch>>, Option<Res<crate::net_play::NetPlay>>,
+        Query<(&mut Node, Option<&VersusDistance>), (Or<(With<VersusPanel>, With<VersusDistance>)>,
+            Without<Board>, Without<SurvivorRow>, Without<Fill>, Without<Item>, Without<InfectedRow>)>),
 ) {
+    let (versus, net, mut scores) = versus;
+    let snapshot = if crate::net_play::guest() {
+        net.as_ref().and_then(|n| n.versus_board.as_ref()).map(|(_, data)| *data)
+    } else {
+        versus.as_ref().filter(|v| !v.map.is_empty()).map(|v| v.board_snapshot())
+    };
     static CAPTURE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     let (capture, capture_infected) = *CAPTURE.get_or_init(|| {
         let infected = std::env::args().any(|a| a == "--capture-scoreboard-infected");
@@ -469,6 +593,15 @@ fn update(
             }
         }
         return;
+    }
+    let versus_mode = crate::game_modes::current().versus_rules();
+    for (mut node, bar) in &mut scores {
+        if let Some(bar) = bar {
+            let progress = snapshot.map_or(0., |v| v.lanes[bar.0]);
+            node.width = vh(234. * progress / 4.8);
+        } else {
+            node.display = if versus_mode { Display::Flex } else { Display::None };
+        }
     }
     let roles = roster(&session);
     let survivors: Vec<_> = roles
@@ -648,6 +781,12 @@ fn update(
                 name[..1].make_ascii_uppercase();
                 name
             }),
+            Caption::VersusScore(i) => snapshot
+                .map_or_else(|| "Total Score:  -".into(), |v| format!("Total Score:  {}", v.scores[i])),
+            Caption::VersusChapter => snapshot.map_or_else(
+                || "Distance unavailable".into(),
+                |v| format!("Distance                    {} / {}",
+                    crate::versus::distance_points(v.limit, &v.lanes), v.limit)),
             Caption::Score(i) => if i < infected.len() { "0" } else { "—" }.into(),
         };
         if text.0 != next {

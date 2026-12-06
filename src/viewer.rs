@@ -1939,6 +1939,17 @@ fn source_transform(origin: [f32; 3], angles: [f32; 3]) -> Transform {
         ..default()
     }
 }
+/// These two c2m1 sky reference meshes contain only the Black
+/// milltown001 material. In the matching retail view they merge into the
+/// sky; drawing them as solid grey geometry produces duplicate tree/bush
+/// silhouettes behind the real props. Keep the actual sky scenery.
+fn hidden_highway_sky_reference(model: &str) -> bool {
+    matches!(model,
+        "models/props_skybox/dmx/c2m1_ref_ents_obj1.mdl"
+        | "models/props_skybox/dmx/c2m1_ref_ents_obj2.mdl"
+    )
+}
+
 fn sky_transform(scene: &Scene, transform: Transform, is_sky: bool) -> Transform {
     if !is_sky {
         return transform;
@@ -2584,7 +2595,7 @@ fn setup(
     // L4D2R_NO_SKY3D: debug, leaves the 3D skybox's models out.
     let no_sky_models = std::env::var_os("L4D2R_NO_SKY3D").is_some();
     for (instance, p) in scene.world.props.iter().enumerate() {
-        if p.sky && no_sky_models {
+        if p.sky && (no_sky_models || hidden_highway_sky_reference(&p.model)) {
             continue;
         }
         if instance != 0 && instance % 512 == 0 {
@@ -2773,10 +2784,16 @@ fn setup(
             let mut draw_entity = commands.spawn((
                 Name::new(format!("{} / {}", p.classname, p.model)),
                 Mesh3d(lit_mesh),
-                MeshMaterial3d(mat),
+                MeshMaterial3d(mat.clone()),
                 sky_transform(scene, source_transform(p.origin, p.angles), p.sky),
                 RenderLayers::layer(1),
             ));
+            if p.model.starts_with("models/props/effects/tankwall_") {
+                draw_entity.insert((
+                    RenderLayers::layer(crate::special_infected::VERSUS_BARRICADE_LAYER),
+                    bevy::light::NotShadowCaster,
+                ));
+            }
             if p.static_index.is_some() && !p.sky {
                 draw_entity.insert(crate::visibility::Clusters(p.clusters.clone()));
             }
@@ -2804,6 +2821,26 @@ fn setup(
                         crate::l4d2r_cinematic::MapEntity(index),
                         map_entity_visibility(index, scene, logic.as_deref()),
                     ));
+                    if p.model == "models/props_urban/elevator_buttons001.mdl" && p.skin == 0 {
+                        if let Some(alternate) = model_handles.get(&(p.model.clone(), 1, p.body))
+                            .and_then(|draws| draws.get(draw_index))
+                            .and_then(|(_, name)| material_handles.get(name))
+                        {
+                            let mut alternate = alternate.clone();
+                            if dynamic && legacy_lighting {
+                                let mut changed = materials.get(&alternate).unwrap().clone();
+                                let old = &materials.get(&mat).unwrap().extension;
+                                changed.extension.settings.y = old.settings.y;
+                                changed.extension.ambient_cube = old.ambient_cube;
+                                changed.extension.sun_direction = old.sun_direction;
+                                changed.extension.sun_color = old.sun_color;
+                                alternate = materials.add(changed);
+                            }
+                            draw_entity.insert(crate::l4d2r_cinematic::ElevatorPanelSkins {
+                                idle: mat.clone(), pressed: alternate, current: false,
+                            });
+                        }
+                    }
                     if (p.classname.starts_with("prop_dynamic") || p.classname == "prop_health_cabinet")
                         && !p.model.ends_with("ghostanim.mdl")
                     {

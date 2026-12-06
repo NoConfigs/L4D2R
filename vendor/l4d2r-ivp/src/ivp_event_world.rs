@@ -134,7 +134,7 @@ mod tests{
     }
     #[test]
     fn native_psi_and_user_events_share_clock_handles_and_nonempty_epoch_shifts(){
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-psi-queue.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-psi-queue.json")).unwrap();
         let mut snapshots=0;
         for case in fixture["cases"].as_array().unwrap(){
             let mut w=World::new(1000).unwrap();w.set_timestep(f32::from_bits(case["physics_dt_bits"].as_u64().unwrap() as u32)).unwrap();
@@ -157,7 +157,7 @@ mod tests{
     }
     #[test]
     fn native_mixed_frame_deltas_time_resets_and_timestep_changes_match(){
-        let fixture:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-psi-variable.json")).unwrap();
+        let fixture:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-psi-variable.json")).unwrap();
         let mut total=0;
         for case in fixture["cases"].as_array().unwrap(){
             let mut w=World::new(1000).unwrap();w.set_timestep(f32::from_bits(case["physics_dt_bits"].as_u64().unwrap() as u32)).unwrap();

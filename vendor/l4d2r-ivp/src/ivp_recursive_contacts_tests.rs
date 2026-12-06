@@ -46,7 +46,7 @@ fn parent_packet(owner:&ownership::Ownership,id:usize)->serde_json::Value{
  serde_json::json!({"flags":owner.graph.flags(id).unwrap(),"active":owner.graph.active().contains(&id),"inactive":owner.graph.inactive().contains(&id),"handle":handle,"object_active":objects.map(|o|owner.graph.object_links(o).unwrap().iter().any(|l|l.pair==id)),"object_inactive":objects.map(|o|owner.graph.inactive_object_links(o).unwrap().iter().any(|l|l.pair==id)),"far":owner.far(id).map_or([None,None],|f|std::array::from_fn(|side|{let (token,key)=owner.hulls[objects[side]].entry(f.handles[side]).unwrap();Some(serde_json::json!({"handle":f.handles[side],"key":key.to_bits(),"owner_matches":token==id*2+side}))}))})
 }
 fn check_split(registered:bool){
- let data:serde_json::Value=serde_json::from_str(if registered{include_str!("../../../tools/fixtures/native-ivp-recursive-parent.json")}else{include_str!("../../../tools/fixtures/native-ivp-recursive-contacts.json")}).unwrap();
+ let data:serde_json::Value=serde_json::from_str(&if registered{crate::native_fixture("native-ivp-recursive-parent.json")}else{crate::native_fixture("native-ivp-recursive-contacts.json")}).unwrap();
  // Retail geometry stays local; missing evidence must fail this validation.
  let phy=std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../local-research/parity/ivp-bounds-1025-bound-cores/4.phy")).expect("restore the hash-verified local pallet .phy before running native recursive validation");
  let pallet=l4d2_formats::phy::parse_phy(&phy).unwrap();let hex=data["box"].as_str().unwrap();let raw=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();let mut packet=(raw.len() as u32).to_le_bytes().to_vec();packet.extend(raw);let boxes=l4d2_formats::phy::parse_collision(&packet,1).unwrap();
@@ -96,7 +96,7 @@ fn check_split(registered:bool){
 
 #[test]
 fn feature_directed_recursive_contact_routes_and_children_match_native(){
- let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-recursive-failure.json")).unwrap();
+ let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-recursive-failure.json")).unwrap();
  // Retail geometry stays local; missing evidence must fail this validation.
  let phy=std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../local-research/parity/ivp-bounds-1025-bound-cores/4.phy")).expect("restore the hash-verified local pallet .phy before running native recursive validation");
  let pallet=l4d2_formats::phy::parse_phy(&phy).unwrap();let hex=data["box"].as_str().unwrap();let raw=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();let mut packet=(raw.len() as u32).to_le_bytes().to_vec();packet.extend(raw);let boxes=l4d2_formats::phy::parse_collision(&packet,1).unwrap();

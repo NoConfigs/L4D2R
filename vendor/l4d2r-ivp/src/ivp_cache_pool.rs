@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn nonretaining_access_matches_native_frames_and_repeated_reuse(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-access.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-access.json")).unwrap();
         let mut preparations=0;let mut unchanged=0;
         for row in fixture["cases"].as_array().unwrap(){
             let p=&row["prediction"];let f=|v:&Value|v.as_f64().unwrap() as f32;
@@ -236,7 +236,7 @@ mod tests {
             replay(frames,latest,e,&e["input"]);
             slots[slot].frame_stamp=frames.get(slot as u32+1,owner as u64+1,e["input"]["frame"].as_u64().unwrap() as u32).unwrap().frame_stamp;
         }
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-search.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-search.json")).unwrap();
         let (mut total,mut allocated,mut refreshed,mut reused,mut preparations)=(0,0,0,0,0);
         for profile in data["profiles"].as_array().unwrap(){
             let events=profile["frame_events"].as_array().unwrap();let mut next=0;
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn native_cache_pool_reuses_source_ownership_across_consecutive_allocations(){
-        let fixture:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-cache-pool.json")).unwrap();
+        let fixture:Value=serde_json::from_str(&crate::native_fixture("native-ivp-cache-pool.json")).unwrap();
         let mut state=(Vec::new(),Vec::new(),0);let mut chained=0;let mut prepared=0;
         for row in fixture["cases"].as_array().unwrap(){
             let b=&row["before"];let a=&row["after"];let target=row["target"].as_u64().unwrap() as usize;

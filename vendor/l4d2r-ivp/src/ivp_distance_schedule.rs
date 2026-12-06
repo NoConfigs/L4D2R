@@ -122,7 +122,7 @@ pub fn captured_input(s:&serde_json::Value)->Input{
 mod tests{
  #[test]
  fn native_live_hull_endpoint_deltas_complete_before_pair_addition(){
-  let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hull-linear-delta.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
+  let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-hull-linear-delta.json")).unwrap();let f=|v:&serde_json::Value|f32::from_bits(v.as_u64().unwrap() as u32);
   for (i,row) in data["cases"].as_array().unwrap().iter().enumerate(){let budgets=std::array::from_fn(|k|{let b=&row["budgets"][k];Budget{time:f64::from_bits(b["time"].as_u64().unwrap()),rates:std::array::from_fn(|j|f(&b["rates"][j])),accumulated:std::array::from_fn(|j|f(&b["accumulated"][j])),flags:0}});assert_eq!(hull_linear_delta(f64::from_bits(row["now"].as_u64().unwrap()),budgets).to_bits() as u64,row["delta"].as_u64().unwrap(),"native hull row{i}");}
   assert_eq!(data["cases"].as_array().unwrap().len(),646);
  }
@@ -130,7 +130,7 @@ mod tests{
  use super::*;
  #[test]
  fn public_gravity_rebuilds_the_native_distance_profile(){
-  let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-gravity-settings.json")).unwrap();let mut config=Config::default();
+  let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-gravity-settings.json")).unwrap();let mut config=Config::default();
   for case in data["cases"].as_array().unwrap(){
    let input=std::array::from_fn::<_,3,_>(|k|f32::from_bits(case["input"][k].as_u64().unwrap() as u32));let unit=f32::from_bits(0x3cd013a9);
    config.set_force_gravity(Vec3::new(input[0]*unit,-(input[2]*unit),input[1]*unit)).unwrap();
@@ -150,11 +150,11 @@ mod tests{
  }
  #[test]
  fn initialized_world_settings_match_independent_native_capture_and_all_schedule_inputs(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-distance-config.json")).unwrap();
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-distance-config.json")).unwrap();
     let c=Config::default();let settings=&d["settings"];
     assert_eq!(serde_json::json!(c.targets.iter().map(|v|v.to_bits()).collect::<Vec<_>>()),settings["targets_bits"]);
     for (key,value) in [("slow_gate_bits",c.slow_gate),("time_scale_bits",c.time_scale),("gap_bits",c.gap)]{assert_eq!(value.to_bits() as u64,settings[key].as_u64().unwrap());}
-    let schedules:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-distance-schedule.json")).unwrap();let mut count=0;
+    let schedules:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-distance-schedule.json")).unwrap();let mut count=0;
     for case in schedules["cases"].as_array().unwrap(){for s in case["schedules"].as_array().unwrap(){
         let flags=s["before"]["flags"].as_u64().unwrap() as u32;
         assert_eq!(c.target(flags).unwrap().to_bits(),(s["target"].as_f64().unwrap() as f32).to_bits());
@@ -165,7 +165,7 @@ mod tests{
  }
  #[test]
  fn native_distance_schedule_decisions_flags_tracking_and_queue_keys_match(){
-    let d:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-distance-schedule.json")).unwrap();let mut count=0;let mut feature=0;let mut hull=0;let mut queued=0;
+    let d:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-distance-schedule.json")).unwrap();let mut count=0;let mut feature=0;let mut hull=0;let mut queued=0;
     let f=|v:&serde_json::Value|v.as_f64().unwrap() as f32;
     for c in d["cases"].as_array().unwrap(){for s in c["schedules"].as_array().unwrap(){
         let config=Config::default();let mut input=captured_input(s);

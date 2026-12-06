@@ -635,7 +635,7 @@ fn tick(
                     hunter.cooldown = CLAW_INTERVAL;
                 } else if logic
                     .as_mut()
-                    .is_some_and(|l| l.pound_obstacle(body.feet, direction, &collision))
+                    .is_some_and(|l| l.pound_obstacle(body.feet, direction, &collision, true))
                 {
                     sounds.play("Claw.Hit", None);
                     hunter.cooldown = CLAW_INTERVAL;

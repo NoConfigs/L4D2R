@@ -61,7 +61,7 @@ pub fn accumulate_work(energy:&mut f32,delta:f32,threshold:f32)->bool {
 mod tests {
     use super::*;
     use serde_json::Value;
-    fn fixture()->Value {serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-redistribute.json")).unwrap()}
+    fn fixture()->Value {serde_json::from_str(&crate::native_fixture("native-ivp-redistribute.json")).unwrap()}
     fn f(v:&Value)->f32 {v.as_f64().unwrap() as f32}
     fn v(v:&Value)->Vec3 {Vec3::from_array(std::array::from_fn(|i|f(&v[i])))}
     fn groups(vv:&Value)->Vec<Group> {vv.as_array().unwrap().iter().map(|g|Group {timer:g["timer"].as_i64().unwrap() as i32,energy:f(&g["energy"]),contacts:g["rows"].as_array().unwrap().iter().map(|c|Contact {core_key:c["core_key"].as_u64().unwrap(),point:v(&c["point"]),normal:v(&c["normal"]),basis:std::array::from_fn(|i|v(&c["basis"][i])),mix:std::array::from_fn(|i|f(&c["mix"][i]))}).collect()}).collect()}

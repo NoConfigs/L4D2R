@@ -56,7 +56,7 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn native_x87_hinge_angles_match_and_restore_caller_control_word() {
-        let data: Value = serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-hinge-callback.json")).unwrap();
+        let data: Value = serde_json::from_str(&crate::native_fixture("native-ivp-hinge-callback.json")).unwrap();
         let mut total = 0;
         for call in data["calls"].as_array().unwrap() {
             let a = &call["angle_data"]; if a.is_null() { continue; }

@@ -78,13 +78,14 @@ pub fn clown_steps(
         if entry.1 >= 0.9 {
             entry.1 %= 0.9;
             entry.2 = !entry.2;
-            audio.play(
+            audio.play_infected(
+                id,
                 if entry.2 {
                     "Clown.Default.RunLeft"
                 } else {
                     "Clown.Default.RunRight"
                 },
-                Some(t.translation),
+                t.translation,
             );
             signals.pulses.retain(|(who, _, _)| *who != id);
             signals.pulses.push((id, t.translation, now + 1.2));

@@ -71,7 +71,7 @@ impl Queue {
         // the decompiler's float-cast pseudocode is not the native operation.
         let _=owner;self.pop()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-diagnostics"))]
     pub fn snapshot(&self)->serde_json::Value{
         serde_json::json!({"epoch":self.epoch,"last_bits":self.last_offset.to_bits(),"minimum_bits":self.entries.budget.threshold.to_bits(),
             "entries":self.entries.ordered_keys().into_iter().map(|(handle,owner,offset_bits)|serde_json::json!({"owner":owner,"handle":handle,"offset_bits":offset_bits})).collect::<Vec<_>>()})
@@ -83,7 +83,7 @@ mod tests{
     use super::*;
     #[test]
     fn native_event_handles_ties_replacements_and_time_resets_match(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-event-queue.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-event-queue.json")).unwrap();
         let mut count=0;
         for scenario in data["scenarios"].as_array().unwrap(){
             let mut q=Queue::new(scenario["capacity"].as_u64().unwrap() as usize,scenario["epoch"].as_f64().unwrap()).unwrap();

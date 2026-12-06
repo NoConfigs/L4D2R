@@ -234,6 +234,9 @@ pub fn setup(
                     base_color_texture: Some(image),
                     unlit: true,
                     alpha_mode: AlphaMode::Multiply,
+                    // The target surface already includes fog. Fogging the
+                    // white (neutral) atlas border darkens the entire quad.
+                    fog_enabled: false,
                     cull_mode: None,
                     ..default()
                 }));
@@ -405,9 +408,55 @@ fn pick(data: &mut Impacts, choices: &[Decal]) -> (Decal, Vec2) {
     let r = ((data.seed >> 8) & 0xffff) as f32 / 65535. * 2. - 1.;
     (pick, pick.size * (1. + pick.variation * r))
 }
+/// Clip the splat against the receiving surface instead of drawing a quad
+/// across doorways and edges. Use a short projection normal to the hit face;
+/// do not stamp onto a second wall behind the first or around a corner.
+fn blood_mesh(
+    decal: &Decal,
+    size: Vec2,
+    mut supported: impl FnMut(Vec2) -> bool,
+) -> Option<Mesh> {
+    const N: usize = 8;
+    let [u0, v0, u1, v1] = decal.uv;
+    let mut positions = Vec::with_capacity((N + 1) * (N + 1));
+    let mut uvs = Vec::with_capacity(positions.capacity());
+    let mut valid = Vec::with_capacity(positions.capacity());
+    for y in 0..=N {
+        for x in 0..=N {
+            let uv = Vec2::new(x as f32, y as f32) / N as f32;
+            let p = (uv - Vec2::splat(0.5)) * size;
+            positions.push([p.x, 0., p.y]);
+            uvs.push([u0 + uv.x * (u1 - u0), v0 + uv.y * (v1 - v0)]);
+            valid.push(supported(p));
+        }
+    }
+    let mut indices = Vec::new();
+    for y in 0..N {
+        for x in 0..N {
+            let a = y * (N + 1) + x;
+            let b = a + 1;
+            let d = a + N + 1;
+            let c = d + 1;
+            for ids in [[a, c, b], [a, d, c]] {
+                if ids.iter().all(|&i| valid[i]) {
+                    indices.extend(ids.map(|i| i as u32));
+                }
+            }
+        }
+    }
+    if indices.is_empty() { return None; }
+    let count = positions.len();
+    Some(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; count])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.; 4]; count])
+        .with_inserted_indices(Indices::U32(indices)))
+}
+
 /// A blood splat from the retail "Blood" group: DecalModulate, so the wall
 /// keeps its own light and the pale texels around the blood leave it as is.
-fn blood_splat(commands: &mut Commands, meshes: &mut Assets<Mesh>, data: &mut Impacts, position: Vec3, normal: Vec3, shotgun: bool) {
+fn blood_splat(commands: &mut Commands, meshes: &mut Assets<Mesh>, data: &mut Impacts, collision: &crate::collision::Collision, position: Vec3, normal: Vec3, shotgun: bool) {
     if !position.is_finite() || !normal.is_finite() || normal.length_squared() < 0.5 {
         return;
     }
@@ -423,11 +472,18 @@ fn blood_splat(commands: &mut Commands, meshes: &mut Assets<Mesh>, data: &mut Im
     let choices = data.blood_decals.clone();
     let (decal, size) = pick(data, &choices);
     let normal = normal.normalize();
+    let rotation = hole_rotation(normal);
+    let Some(mesh) = blood_mesh(&decal, size, |p| {
+        let point = position + rotation * Vec3::new(p.x, 0., p.y);
+        let reach = 0.75 * crate::collision::UNIT;
+        let contact = collision.trace(point + normal * reach, point - normal * reach, Vec3::ZERO);
+        !contact.start_solid && contact.fraction < 1. && contact.normal.dot(normal) > 0.98
+    }) else { return; };
     let entity = commands
         .spawn((
-            Mesh3d(meshes.add(hole_mesh(&decal, size, Vec3::ONE))),
+            Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(handle),
-            Transform::from_translation(position + normal * 0.002).with_rotation(hole_rotation(normal)),
+            Transform::from_translation(position + normal * 0.002).with_rotation(rotation),
             bevy::light::NotShadowCaster,
         ))
         .id();
@@ -583,12 +639,12 @@ pub fn update(
         let start = hit.position + direction * 0.03;
         let end = start + direction * 3.;
         let trace = collision.trace(start, end, Vec3::ZERO);
-        if trace.fraction < 1. && trace.normal.length_squared() > 0.5 {
+        if !trace.start_solid && trace.fraction < 1. && trace.normal.length_squared() > 0.5 {
             let position = start + (end - start) * trace.fraction;
             // Only movable entities veto a splat (not trigger or fog volumes).
             let moving = crate::game::decal_on_movable(Some(&logic), position);
             if !moving {
-                blood_splat(&mut commands, &mut meshes, &mut impacts, position, trace.normal, hit.shotgun);
+                blood_splat(&mut commands, &mut meshes, &mut impacts, &collision, position, trace.normal, hit.shotgun);
             }
         }
     }
@@ -597,6 +653,20 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blood_decal_does_not_bridge_a_surface_edge() {
+        let decal = Decal { uv: [0., 0., 1., 1.], size: Vec2::ONE,
+            variation: 0., modulate: true };
+        let full = blood_mesh(&decal, Vec2::ONE, |_| true).unwrap();
+        let edge = blood_mesh(&decal, Vec2::ONE, |p| p.x <= 0.).unwrap();
+        assert_eq!(full.indices().unwrap().len(), 8 * 8 * 6);
+        assert_eq!(edge.indices().unwrap().len(), 4 * 8 * 6);
+        let bevy::mesh::VertexAttributeValues::Float32x3(points) =
+            edge.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() else { panic!("positions") };
+        assert!(edge.indices().unwrap().iter().all(|i| points[i][0] <= 0.));
+        assert!(blood_mesh(&decal, Vec2::ONE, |_| false).is_none());
+    }
+
     #[test]
     fn impact_groups_pick_subrects_and_blank_surfaces_get_none() {
         let script = r#"

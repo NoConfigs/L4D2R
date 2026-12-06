@@ -3,7 +3,7 @@
 use super::*;
 use crate::{ivp_distance_schedule as schedule,ivp_feature_handler as timing,ivp_event_queue::Queue};
 #[derive(Clone,Copy)]
-pub struct Properties{pub radius:f32,pub inverse_diameter:f32,pub angular_speed:f32,pub angular_bound:f32,pub sweep_axis:Vec3}
+pub struct Properties{pub radius:f32,pub inverse_diameter:f32,pub angular_speed:f32,pub angular_bound:f32,pub linear_bound:f32,pub sweep_axis:Vec3}
 #[derive(Clone,Copy)]
 pub struct Schedule{pub deadline:f64,pub dt:f32,pub delay:u8,pub config:schedule::Config,pub face_epsilon:f32,pub properties:[Properties;2],pub budgets:[schedule::Budget;2],pub allow_far:bool}
 impl Contact{
@@ -15,7 +15,10 @@ impl Contact{
       if cache.object_core(self.objects[j])?!=bodies[j].id{return Err("compact scheduling cache/core binding differs");}
       cache.update_core(bodies[j].id,bodies[j].prediction)?;cache.set_flags(self.objects[j],bodies[j].object_flags)?;
     }
-    let linear=bodies.map(|b|crate::ivp_bounds::speed(Vec3::from_array(b.linear[..3].try_into().unwrap())));
+    //1010b840/1010c450 read core+13c, retained by the prediction owner.
+    // Current velocity can differ (including fixed-body impulse bookkeeping).
+    let linear=i.properties.map(|p|p.linear_bound);
+    if linear.iter().any(|v|!v.is_finite()||*v<0.){return Err("invalid cached linear motion bound");}
     let input=schedule::Input{flags:self.flags,counter:*counter,now:clock.time,deadline:i.deadline,dt:i.dt,distance:geometry.distance,target:i.config.target(self.flags)?,normal:geometry.normal,cores:std::array::from_fn(|j|schedule::Core{motion:crate::ivp_bounds::Motion{axis:i.properties[j].sweep_axis,angular_bound:i.properties[j].angular_bound,velocity:Vec3::from_array(bodies[j].linear[..3].try_into().unwrap())},linear:linear[j]}),budgets:i.budgets,allow_far:i.allow_far,slow_gate:i.config.slow_gate};
     let result=schedule::queue::run(queue,owner,input,i.delay,i.config,|request|{
       let route=timing::dispatch::route(features.map(|f|f.kind()),request.flags)?;

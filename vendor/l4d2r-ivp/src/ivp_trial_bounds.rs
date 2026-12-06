@@ -181,7 +181,10 @@ impl World{
         let o=self.objects.get_mut(id).ok_or("unknown bounds prediction object")?;
         let m=o.manager.as_mut().ok_or("bounds prediction during dispatch")?;
         o.center=center;o.body.linear=linear;o.body.angular=angular;
-        let due=m.budget.advance(now,dt,linear,angular);Ok(Prepared{object:id,now,due})
+        #[cfg(test)] let before=m.budget;
+        let due=m.budget.advance(now,dt,linear,angular);
+        #[cfg(test)] crate::ivp_hull_budget::BUDGET_AUDIT.with(|a|{if let Some(rows)=a.borrow_mut().as_mut(){rows.push(serde_json::json!({"object":id,"time":now,"dt":dt,"linear":linear,"angular":angular,"before":crate::ivp_hull_budget::audit_state(before),"after":crate::ivp_hull_budget::audit_state(m.budget)}));}});
+        Ok(Prepared{object:id,now,due})
     }
     ///1010fd30/1010f960 finish all core/object predictions before1010f870
     /// consumes the hull dispatch vector backwards. Geometry callbacks must
@@ -264,7 +267,9 @@ impl World{
         let elapsed=now-m.budget.time;for i in 0..2{m.budget.accumulated[i]=(elapsed*m.budget.rates[i] as f64+m.budget.accumulated[i] as f64) as f32;}
         m.budget.rates=[0.;2];let mut failure=None;
         m.rebase(|_,n|{if n.owner!=BROAD&&n.owner&DISTANCE!=0{let pair=n.owner&!DISTANCE;let result=match self.distances.get(pair).and_then(Option::as_ref){Some(p)=>hooks.distance(DistanceEvent::Rebase{pair,objects:p.objects,object:id,motion:n.a,linear:n.b}),None=>Err("sleep rebase lost distance owner")};match result{Ok(DistanceAction::Keep)=>{},Ok(_)=>failure=Some("sleep rebase changed membership"),Err(error)=>failure=Some(error)}}});
-        m.budget.advance(now,dt,0.,0.);if let Some(error)=failure{return Err(error);}Ok(requests)
+        //100f14c0 stops rates and rebases, retaining the previous budget clock.
+        // The later1010f960 prediction owns the next clock/predicted update.
+        if let Some(error)=failure{return Err(error);}Ok(requests)
     }
 }
 

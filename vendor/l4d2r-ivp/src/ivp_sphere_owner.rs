@@ -575,7 +575,7 @@ impl bounds::Hooks for Context<'_>{
     fn native_sphere_inactive_notifications_reactivate_without_scheduling(){
         use serde_json::{Value,json};
         use crate::ivp_joint_apply::tests::{body,snapshot};
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-inactive.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-inactive.json")).unwrap();
         let packet=|owner:&Owner,id:usize|{let p=&owner.pairs[&id];let g=p.geometry;let (slots,objects,_)=owner.cache.metadata();
             json!({"flags":owner.graph.flags(id).unwrap(),"frame":p.frame,"geometry":[g.projection.to_bits(),g.linear_delta.to_bits(),g.distance.to_bits(),g.normal.x.to_bits(),g.normal.y.to_bits(),g.normal.z.to_bits()],"active":owner.graph.active().contains(&id),"inactive":owner.graph.inactive().contains(&id),"handle":p.handle.unwrap_or(u16::MAX),"object_active":p.objects.map(|o|owner.graph.object_links(o).unwrap().iter().any(|s|s.pair==id)),"object_inactive":p.objects.map(|o|owner.graph.inactive_object_links(o).unwrap().iter().any(|s|s.pair==id)),"refs":p.objects.map(|o|slots[objects[o].cache.unwrap()].references)})};
         let mut count=0;
@@ -602,8 +602,8 @@ impl bounds::Hooks for Context<'_>{
     #[test]
     fn native_sphere_material_assignments_preserve_public_wake_and_contact_sequences(){
         use serde_json::{Value,json};
-        let data:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-material-assign.json")).unwrap();
-        let systems:Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-material-systems.json")).unwrap();
+        let data:Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-material-assign.json")).unwrap();
+        let systems:Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-material-systems.json")).unwrap();
         let system_bank=|w:&crate::ivp_registered_contacts::ContactWorld|json!((1..=3).map(|object|w.contacts().material_system_snapshot(object)).collect::<Vec<_>>());
         let f=|v:&Value|f32::from_bits(v.as_u64().unwrap() as u32);let vec=|v:&Value|Vec3::from_array(std::array::from_fn(|i|f(&v[i])));
         let bank=|v:&Value|json!(v.as_array().unwrap().iter().enumerate().map(|(i,p)|{let mut a=p[0].clone();let mut b=p[1].clone();a["id"]=json!(i);b["id"]=json!(i);assert_eq!(a,b);a}).collect::<Vec<_>>());
@@ -681,7 +681,7 @@ impl bounds::Hooks for Context<'_>{
     }
     #[test]
     fn primary_response_uses_source_materials_and_admitted_native_geometry(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-wave.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-wave.json")).unwrap();
         for c in data["cases"].as_array().unwrap(){
             let dt=1./60.;let mut physical=crate::ivp_registered_contacts::ContactWorld::empty_native(dt,c["initial_seed"].as_u64().unwrap() as u32,Vec3::new(0.,-0.,0.),Vec3::ZERO).unwrap();
             let spin=Vec3::from_array(std::array::from_fn(|k|c["spin"][k].as_f64().unwrap() as f32));
@@ -692,7 +692,7 @@ impl bounds::Hooks for Context<'_>{
             }
             let radius=c["radius"].as_f64().unwrap() as f32*f32::from_bits(0x3cd013a9);let mut owner=Owner::new(physical.bodies(),vec![radius;2],&[0,1],dt).unwrap();
             let scenario=c["scenario"].as_u64().unwrap() as usize;
-            let coarse:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-coarse.json")).unwrap();
+            let coarse:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-coarse.json")).unwrap();
             for step in 0..[255,234,536,401][scenario%4]{
                 owner.advance(&mut physical,0.001).unwrap();
                 if step==0{
@@ -705,7 +705,7 @@ impl bounds::Hooks for Context<'_>{
             }
             let snapshot=|b:&[Body]|serde_json::json!(b.iter().copied().map(crate::ivp_joint_apply::tests::snapshot).collect::<Vec<_>>());assert_eq!(snapshot(physical.bodies()),c["before"]["physical"]);
             let mut continuation_owner=owner.clone();let mut continuation_physical=physical.clone();
-            let revisions:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-revision.json")).unwrap();let revisions=&revisions["cases"][scenario];
+            let revisions:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-revision.json")).unwrap();let revisions=&revisions["cases"][scenario];
             let owner=std::cell::RefCell::new(owner);let before=crate::ivp_registered_contacts::snapshot(&physical);let mut called=0;
             let result=physical.advance_with_discovery_context(0.001,|b,order,notices,clock,deadline,q|owner.borrow_mut().predict(b,order,notices,clock,deadline,q),|context,id,clock,deadline,q|{
                 called+=1;let mut owner=owner.borrow_mut();let Event::Impact(pair)=owner.event(id,context.bodies()?,clock,deadline,q)? else{panic!("expected generated native impact")};
@@ -749,7 +749,7 @@ impl bounds::Hooks for Context<'_>{
     }
     #[test]
     fn generated_contacts_admit_with_native_physical_and_registry_state(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-admission.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-admission.json")).unwrap();
         for c in data["cases"].as_array().unwrap(){
             let dt=1./60.;let mut physical=crate::ivp_registered_contacts::ContactWorld::empty_native(dt,c["initial_seed"].as_u64().unwrap() as u32,Vec3::new(0.,-0.,0.),Vec3::ZERO).unwrap();
             let spin=Vec3::from_array(std::array::from_fn(|k|c["spin"][k].as_f64().unwrap() as f32));
@@ -790,7 +790,7 @@ impl bounds::Hooks for Context<'_>{
     }
     #[test]
     fn first_generated_events_recheck_and_stage_at_native_callback_time(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-impact-event.json")).unwrap();
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-impact-event.json")).unwrap();
         for c in data["cases"].as_array().unwrap(){
             let dt=1./60.;let mut physical=crate::ivp_registered_contacts::ContactWorld::empty_native(dt,c["initial_seed"].as_u64().unwrap() as u32,Vec3::new(0.,-0.,0.),Vec3::ZERO).unwrap();
             for id in 0..2{
@@ -820,7 +820,7 @@ impl bounds::Hooks for Context<'_>{
     }
     #[test]
     pub fn native_preimpact_sphere_lifecycle_is_source_owned(){
-        let data:serde_json::Value=serde_json::from_str(include_str!("../../../tools/fixtures/native-ivp-sphere-queue.json")).unwrap();let mut checked=0;let mut pending=0;
+        let data:serde_json::Value=serde_json::from_str(&crate::native_fixture("native-ivp-sphere-queue.json")).unwrap();let mut checked=0;let mut pending=0;
         for c in data["cases"].as_array().unwrap(){
             let rows=c["states"].as_array().unwrap();let end=rows.iter().position(|r|!r["contact"].is_null()).unwrap();let dt=1./60.;
             let mut physical=crate::ivp_registered_contacts::ContactWorld::empty_native(dt,rows[0]["poll"]["seed"].as_u64().unwrap() as u32,Vec3::new(0.,-0.,0.),Vec3::ZERO).unwrap();
