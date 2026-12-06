@@ -206,16 +206,22 @@ fn run(setup: HostSetup, s: Arc<Mutex<HostShared>>, rx: Receiver<HostCommand>) -
                     }
                     s.lock().unwrap().started = true;
                 }
-                Ok(HostCommand::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(HostCommand::Stop) | Err(TryRecvError::Disconnected) => {
+                    for peer in core.peers.values_mut() {
+                        if let Some(frame) = peer.assoc.teardown() { let _ = pcap.send(&frame); }
+                    }
+                    return Ok(());
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }
         if Instant::now() >= next_tick {
             next_tick += Duration::from_millis(33);
             // Console players: give each a survivor slot and move it by its commands.
+            console.retain(|c| core.peers.values().any(|p| p.xuid == c.xuid));
             for p in core.peers.values() {
                 if p.xuid != 0 && !console.iter().any(|c| c.xuid == p.xuid) {
-                    let slot = setup.console_slot + console.len() as u32;
+                    let Some(slot) = (setup.console_slot..=4).find(|slot| !console.iter().any(|c| c.slot == *slot)) else { continue };
                     let origin = core.world.world.origin(slot).unwrap_or_default();
                     console.push(ConsolePlayer { xuid: p.xuid, name: p.name.clone(), slot, origin, yaw: 0.0, pitch: 0.0, in_game: false });
                 }

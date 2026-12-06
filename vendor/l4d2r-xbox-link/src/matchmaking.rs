@@ -12,6 +12,16 @@ pub enum Kv {
 }
 
 impl Kv {
+    /// Update one settings value, preserving case-insensitive Source key lookup.
+    pub fn set(&mut self, path: &[&str], value: Kv) -> bool {
+        let Some((name, rest)) = path.split_first() else { *self = value; return true };
+        let Kv::Section(children) = self else { return false };
+        let index = match children.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some(i) => i,
+            None => { children.push((name.to_string(), Kv::Section(Vec::new()))); children.len() - 1 }
+        };
+        children[index].1.set(rest, value)
+    }
     pub fn get(&self, path: &[&str]) -> Option<&Kv> {
         let mut node = self;
         for name in path {
@@ -256,7 +266,15 @@ pub fn parse_game_details(msg: &Message) -> Option<Lobby> {
         return None;
     }
     // Settings blob: 8 zero bytes, KeyValues, 4 zero bytes.
-    let settings = (msg.binary.len() >= 12).then(|| read_kv(&msg.binary[8..msg.binary.len() - 4]).ok()).flatten();
+    let settings = (msg.binary.len() >= 12).then(|| {
+        let bytes = &msg.binary[8..msg.binary.len() - 4];
+        let mut pos = 0;
+        let mut count = 0;
+        let children = read_section(bytes, &mut pos, 0, &mut count).ok()?;
+        // GameDetails pads short settings to its fixed-size binary blob. Keep
+        // strict read_kv semantics elsewhere; only zero padding is valid here.
+        bytes[pos..].iter().all(|b| *b == 0).then_some(Kv::Section(children))
+    }).flatten();
     Some(Lobby {
         host_name: body.str(&["player", "name"]).unwrap_or("").to_string(),
         host_xuid: body.u64(&["player", "xuid"]).unwrap_or(0),

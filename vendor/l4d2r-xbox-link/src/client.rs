@@ -78,6 +78,8 @@ pub struct Member {
 
 #[derive(Debug, Clone)]
 pub struct Shared {
+    /// Monotonic notification: the host ended gameplay without closing the lobby.
+    pub lobby_returns: u64,
     pub phase: Phase,
     pub lobbies: Vec<LobbyInfo>,
     pub members: Vec<Member>,
@@ -122,6 +124,7 @@ pub struct Vote {
 impl Default for Shared {
     fn default() -> Self {
         Shared {
+            lobby_returns: 0,
             phase: Phase::Idle,
             lobbies: Vec::new(),
             members: Vec::new(),
@@ -329,6 +332,96 @@ fn members_from(settings: &Kv) -> Vec<Member> {
         }
     }
     out
+}
+
+/// A join reply is also broadcast when somebody else joins. Only our initial
+/// authorization may change the connection phase; other replies synchronize members.
+fn apply_join_reply(g: &mut Shared, body: &Kv, xuid: u64) -> Result<bool, String> {
+    let Some(id) = body.u64(&["id"]) else { return Ok(false) };
+    if let Some(error) = body.str(&["error"]) {
+        return if id == xuid && g.phase == Phase::Joining { Err(error.to_string()) } else { Ok(false) };
+    }
+    let Some(settings) = body.get(&["Settings"]) else {
+        return if id == xuid && g.phase == Phase::Joining { Err("Missing join settings".into()) } else { Ok(false) };
+    };
+    let members = members_from(settings);
+    if !members.iter().any(|m| m.xuid == xuid) {
+        return if id == xuid && g.phase == Phase::Joining { Err("Join reply omits our player".into()) } else { Ok(false) };
+    }
+    g.members = members;
+    let initial = id == xuid && g.phase == Phase::Joining;
+    if initial { g.phase = Phase::InLobby; g.error = None; }
+    Ok(initial)
+}
+
+fn apply_lobby_return(g: &mut Shared, body: &Kv) -> bool {
+    if body.get(&["Delete", "Server"]).is_none()
+        || !matches!(g.phase, Phase::Connecting | Phase::SigningOn | Phase::InGame) { return false }
+    g.phase = Phase::InLobby;
+    g.map = None;
+    g.state = None;
+    g.our_entity = None;
+    g.vote = None;
+    g.voice_in.clear();
+    g.shots.clear();
+    g.lobby_returns += 1;
+    true
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::matchmaking::section;
+    fn reply(id: u64) -> Kv {
+        section(vec![("id", Kv::U64(id)), ("Settings", section(vec![("Members", section(vec![
+            ("machine0", section(vec![("player0", section(vec![("xuid", Kv::U64(1))]))])),
+            ("machine1", section(vec![("player0", section(vec![("xuid", Kv::U64(2))]))]))
+        ]))]))])
+    }
+    #[test]
+    fn own_rejection_and_malformed_settings_are_not_successful_joins() {
+        let mut g = Shared { phase: Phase::Joining, ..Shared::default() };
+        let rejection = section(vec![("id", Kv::U64(2)), ("error", Kv::Str("full".into()))]);
+        assert_eq!(apply_join_reply(&mut g, &rejection, 2), Err("full".into()));
+        assert_eq!(g.phase, Phase::Joining);
+        assert!(apply_join_reply(&mut g, &section(vec![("id", Kv::U64(2))]), 2).is_err());
+        assert!(g.members.is_empty());
+        assert_eq!(apply_join_reply(&mut g, &reply(2), 2), Ok(true));
+        assert_eq!(g.phase, Phase::InLobby);
+    }
+    #[test]
+    fn other_player_and_duplicate_own_reply_preserve_gameplay() {
+        let mut g = Shared { phase: Phase::InGame, our_entity: Some(5), map: Some("c1m1_hotel".into()), ..Shared::default() };
+        assert_eq!(apply_join_reply(&mut g, &reply(3), 2), Ok(false));
+        assert_eq!(apply_join_reply(&mut g, &reply(2), 2), Ok(false));
+        let other_error = section(vec![("id", Kv::U64(3)), ("error", Kv::Str("full".into()))]);
+        assert_eq!(apply_join_reply(&mut g, &other_error, 2), Ok(false));
+        assert_eq!(g.phase, Phase::InGame);
+        assert_eq!(g.our_entity, Some(5));
+        assert_eq!(g.members.len(), 2);
+    }
+    #[test]
+    fn lobby_return_preserves_members_and_notifies_once() {
+        let mut g = Shared { phase: Phase::Joining, ..Shared::default() };
+        apply_join_reply(&mut g, &reply(2), 2).unwrap();
+        g.phase = Phase::InGame;
+        g.map = Some("c1m1_hotel".into());
+        g.our_entity = Some(5);
+        let update = section(vec![("Delete", section(vec![("Server", Kv::Str("delete".into()))]))]);
+        assert!(apply_lobby_return(&mut g, &update));
+        assert_eq!(g.phase, Phase::InLobby);
+        assert_eq!(g.members.len(), 2);
+        assert_eq!(g.map, None);
+        assert_eq!(g.our_entity, None);
+        assert_eq!(g.lobby_returns, 1);
+        assert!(!apply_lobby_return(&mut g, &update));
+        assert_eq!(g.lobby_returns, 1);
+        // A membership sync after returning must not count as a new authorization.
+        assert_eq!(apply_join_reply(&mut g, &reply(3), 2), Ok(false));
+        g.phase = Phase::Connecting;
+        assert!(apply_lobby_return(&mut g, &update));
+        assert_eq!(g.lobby_returns, 2);
+    }
 }
 
 /// This machine's adapter (Npcap), or a PC bridge: the frame transport, our
@@ -644,8 +737,34 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                         for m in game::walk(blob, 0, blob.len() * 8, true).0 {
                             let Msg::KeyValues(Kv::Section(c)) = m else { continue };
                             let Some((name, body)) = c.first() else { continue };
+                            if name == "SysSession::OnUpdate" && apply_lobby_return(&mut s.lock().unwrap(), body) {
+                                let mut bye = BitWriter::new();
+                                bye.u(6, game::id::DISCONNECT);
+                                bye.string("Returning to lobby");
+                                pcap.send(&j.assoc.vdp(27005, 27015, &j.game_chan.send(&bye)))?;
+                                j.game_chan = Channel::game();
+                                j.signon = Signon::default();
+                                j.tables = StringTables::default();
+                                j.cvars.clear(); j.history.clear(); j.events.clear(); j.voice_out.clear();
+                                j.input = UserCmd::default(); j.select = None; j.cookie = 0;
+                                j.tick = 0; j.command = 0; j.join_team_at = None;
+                                j.join_team_tries = 0; j.idle_on_bot = false;
+                                world = None;
+                                note(&s, "The host returned to the lobby.");
+                                continue;
+                            }
                             match name.as_str() {
                                 "SysSession::ReplyJoinData" => {
+                                    let reply_result = { let mut g = s.lock().unwrap(); apply_join_reply(&mut g, body, xuid) };
+                                    let initial = match reply_result {
+                                        Ok(initial) => initial,
+                                        Err(error) => {
+                                            note(&s, format!("Lobby join refused: {error}"));
+                                            if let Some(frame) = j.assoc.teardown() { pcap.send(&frame)?; }
+                                            return Err(format!("Lobby join refused: {error}"));
+                                        }
+                                    };
+                                    if !initial { continue }
                                     let members = body.get(&["Settings"]).map(members_from).unwrap_or_default();
                                     let list: Vec<String> = members.iter().map(|m| format!("{} {:016X} '{}'", m.name, m.xuid, m.avatar)).collect();
                                     note(&s, format!("host members: {} (we are {xuid:016X})", list.join(", ")));
@@ -699,6 +818,7 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                             // Joining a game already running: the START reservation went out
                             // before we joined; it is the session nonce (relay capture).
                             let running = name == "SysSession::ReplyJoinData"
+                                && body.u64(&["id"]) == Some(xuid)
                                 && body.str(&["Settings", "game", "state"]) == Some("game");
                             note(&s, format!("lobby message {name}{}", if running { " (game in progress)" } else { "" }));
                             let reservation = body.u64(&["update", "server", "reservationid"])
@@ -720,7 +840,7 @@ fn run(cfg: Config, s: Arc<Mutex<Shared>>, rx: Receiver<Command>) -> Result<(), 
                         }
                     }
                 }
-                (27015, 27005) => match j.game_chan.receive(&encrypted) {
+                (27015, 27005) if matches!(s.lock().unwrap().phase, Phase::Connecting | Phase::SigningOn | Phase::InGame) => match j.game_chan.receive(&encrypted) {
                     Incoming::Connectionless(d) => {
                         let phase = s.lock().unwrap().phase;
                         if let Some(ch) = game::parse_challenge(&d) {

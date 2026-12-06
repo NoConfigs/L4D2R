@@ -948,6 +948,7 @@ const ME: u32 = 1;
 
 /// The multiplayer client link to an Xbox host.
 pub struct Bridge {
+    lobby_returns: u64,
     welcomed: bool,
     started: bool,
     left: bool,
@@ -1150,7 +1151,7 @@ impl Horde {
 
 impl Bridge {
     pub fn new() -> Bridge {
-        Bridge { welcomed: false, started: false, left: false, sent_members: Value::Null, sent_settings: Value::Null, last_serial: 0, last_sample: Instant::now(), outbox: VecDeque::new(), horde: Horde::default(), map: None, map_seen: None, survivor_announced: false, our_pick: None, our_pick_at: None, our_pin: None, pins: PinHold::default(), round_seen: (0.0, 0.0), round_start_sent: 0.0, round_end_sent: false }
+        Bridge { lobby_returns: 0, welcomed: false, started: false, left: false, sent_members: Value::Null, sent_settings: Value::Null, last_serial: 0, last_sample: Instant::now(), outbox: VecDeque::new(), horde: Horde::default(), map: None, map_seen: None, survivor_announced: false, our_pick: None, our_pick_at: None, our_pin: None, pins: PinHold::default(), round_seen: (0.0, 0.0), round_start_sent: 0.0, round_end_sent: false }
     }
 
     fn push(&mut self, v: Value) {
@@ -1217,6 +1218,25 @@ impl Bridge {
                 return Some(self.outbox.drain(..).collect());
             }
             return None;
+        }
+        if self.lobby_returns != g.lobby_returns {
+            self.lobby_returns = g.lobby_returns;
+            self.started = false;
+            self.map = None;
+            self.map_seen = None;
+            self.horde = Horde::default();
+            self.pins = PinHold::default();
+            self.our_pin = None;
+            self.last_serial = 0;
+            self.round_seen = (0.0, 0.0);
+            self.round_start_sent = 0.0;
+            self.round_end_sent = false;
+            self.survivor_announced = false;
+            self.our_pick = None;
+            self.our_pick_at = None;
+            self.outbox.clear();
+            *OUR_SURVIVOR.lock().unwrap() = None;
+            self.push(json!({"t": "lobby"}));
         }
         let our_xuid = g.xuid;
         if self.our_pick_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(6)) {

@@ -106,6 +106,23 @@ fn kv_str(s: &str) -> Kv {
 }
 
 impl LobbyHost {
+    pub fn player_count(&self) -> i32 {
+        1 + self.machines.iter().map(|m| m.int(&["numPlayers"]).unwrap_or(0) as i32).sum::<i32>()
+    }
+
+    pub fn remove_machine(&mut self, id: u64) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.machines.retain(|m| {
+            if m.u64(&["id"]) != Some(id) { return true }
+            for n in 0..m.int(&["numPlayers"]).unwrap_or(0) {
+                if let Some(xuid) = m.u64(&[&format!("player{n}"), "xuid"]) { removed.push(xuid); }
+            }
+            false
+        });
+        self.settings.players = self.player_count();
+        removed
+    }
+
     pub fn new(settings: GameSettings, host: HostMember, nonce: u64) -> Self {
         LobbyHost { settings, host, machines: Vec::new(), nonce }
     }
@@ -114,7 +131,7 @@ impl LobbyHost {
         let h = &self.host;
         let mut list = vec![
             ("numMachines".to_string(), Kv::Int(1 + self.machines.len() as i32)),
-            ("numPlayers".to_string(), Kv::Int(1 + self.machines.len() as i32)),
+            ("numPlayers".to_string(), Kv::Int(self.player_count())),
             ("numSlots".to_string(), Kv::Int(self.settings.slots)),
             (
                 "machine0".to_string(),
@@ -145,7 +162,7 @@ impl LobbyHost {
     /// The full `Settings` tree sent in ReplyJoinData.
     pub fn settings_kv(&self) -> Kv {
         let s = &self.settings;
-        section(vec![
+        let mut settings = section(vec![
             (
                 "System",
                 section(vec![("network", kv_str("lan")), ("access", kv_str("public")), ("nonce", Kv::U64(self.nonce))]),
@@ -168,26 +185,47 @@ impl LobbyHost {
             ),
             ("Options", section(vec![("server", kv_str("listen"))])),
             ("Members", self.members()),
-        ])
+        ]);
+        // Native clients look for Server after joining; game/state alone is
+        // insufficient for a console that missed the original START message.
+        if s.state == "game" {
+            settings.set(&["Server"], section(vec![("server", kv_str("listen")), ("reservationid", Kv::U64(self.nonce))]));
+        }
+        settings
     }
 
     /// A RequestJoinData (connectionless) -> our ReplyJoinData, adding the
-    /// joiner. None when it is not a join request or the game is full.
+    /// joiner. Recognized requests receive either settings or an explicit error.
     pub fn join(&mut self, request: &Message) -> Option<Kv> {
         if request.name()? != "SysSession::RequestJoinData" {
             return None;
         }
         let body = request.body()?;
         let id = body.u64(&["id"])?;
-        let machine = body.get(&["Settings", "Members", "machine0"])?.clone();
+        let reject = |error: &str| section(vec![("SysSession::ReplyJoinData",
+            section(vec![("id", Kv::U64(id)), ("error", kv_str(error))]))]);
+        let Some(machine) = body.get(&["Settings", "Members", "machine0"]) else { return Some(reject("n/a")) };
+        // Gameplay currently assigns one driven survivor to each console. Refuse
+        // split-screen explicitly until both input streams and slots are supported.
+        if id == 0 || id == self.host.xuid || machine.u64(&["id"]) != Some(id)
+            || body.int(&["Settings", "Members", "numMachines"]) != Some(1)
+            || body.int(&["Settings", "Members", "numPlayers"]) != Some(1)
+            || machine.int(&["numPlayers"]) != Some(1)
+            || machine.u64(&["player0", "xuid"]) != Some(id) {
+            return Some(reject("n/a"));
+        }
         let known = self.machines.iter().any(|m| m.u64(&["id"]) == Some(id));
         if !known {
-            if 1 + self.machines.len() as i32 >= self.settings.slots {
-                return None;
+            if self.player_count() >= self.settings.slots {
+                return Some(reject("full"));
             }
-            self.machines.push(machine);
+            if machine.str(&["tuver"]) != Some("20120724") {
+                return Some(section(vec![("SysSession::ReplyJoinData", section(vec![
+                    ("id", Kv::U64(id)), ("error", kv_str("turequired")), ("turequired", kv_str("20120724"))]))]));
+            }
+            self.machines.push(machine.clone());
         }
-        self.settings.players = 1 + self.machines.len() as i32;
+        self.settings.players = self.player_count();
         Some(section(vec![(
             "SysSession::ReplyJoinData",
             section(vec![("id", Kv::U64(id)), ("Settings", self.settings_kv())]),
@@ -213,16 +251,27 @@ impl LobbyHost {
             .iter()
             .find(|m| m.u64(&["id"]) == Some(xuid))
             .and_then(|m| m.str(&["player0", "name"]))
-            .unwrap_or("")
+            ?
             .to_string();
-        match what.as_str() {
-            "Game::Ready" => Some(self.player_updated(xuid, &name, vec![("ready", kv_str(body.str(&["ready"])?))])),
+        let (key, value) = match what.as_str() {
+            "Game::Ready" => {
+                let ready = body.str(&["ready"])?;
+                if ready != "yes" && ready != "no" { return None }
+                ("ready", ready.to_string())
+            }
             "Game::Avatar" => {
                 let avatar = body.str(&["Avatar"])?.to_ascii_lowercase();
-                Some(self.player_updated(xuid, &name, vec![("Avatar", Kv::Str(avatar))]))
+                if !["", "gambler", "producer", "coach", "mechanic"].contains(&avatar.as_str()) { return None }
+                if !avatar.is_empty() && (self.host.avatar.eq_ignore_ascii_case(&avatar)
+                    || self.machines.iter().any(|m| m.u64(&["id"]) != Some(xuid)
+                        && m.str(&["player0", "game", "Avatar"]).is_some_and(|a| a.eq_ignore_ascii_case(&avatar)))) { return None }
+                ("Avatar", avatar)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        self.machines.iter_mut().find(|m| m.u64(&["id"]) == Some(xuid))?
+            .set(&["player0", "game", key], kv_str(&value));
+        Some(self.player_updated(xuid, &name, vec![(key, kv_str(&value))]))
     }
 
     /// START: lock the lobby and hand out the game reservation.

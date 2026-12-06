@@ -69,6 +69,8 @@ pub enum Event {
     Settings(Settings),
     /// The leader started the game with these settings.
     Start(Settings),
+    /// Gameplay ended while the host kept the lobby open.
+    Lobby,
     /// A notice for the lobby chat ("Name joined.").
     Notice(String),
     /// A gameplay message from member `id` (net_play.rs).
@@ -618,6 +620,10 @@ impl SessionCore {
                 let reason = text("reason");
                 self.close();
                 events.push(Event::Status(format!("Refused: {reason}")));
+            }
+            "lobby" => {
+                self.playing = false;
+                events.push(Event::Lobby);
             }
             "members" => {
                 self.read_members(message.get("members"));
@@ -1241,6 +1247,14 @@ pub(crate) fn run(
                         }
                     }
                 }
+            }
+            Event::Lobby => {
+                frontend.page = Page::Lobby;
+                frontend.started = false;
+                frontend.restart = false;
+                lobby.started = false;
+                lobby.pending_start = false;
+                session.inbox.clear();
             }
             Event::Members => {}
             Event::Game(from, m) => session.inbox.push((from, m)),
