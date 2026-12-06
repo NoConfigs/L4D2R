@@ -152,10 +152,9 @@ fn release_cpu_meshes(
 /// (+265 MiB on the iPhone at c2m1's first upload, where it was killed).
 fn upload_drawn_meshes(drawn: Query<(&Mesh3d, Has<ReleaseCpuMesh>), Changed<Mesh3d>>, mut meshes: ResMut<Assets<Mesh>>) {
     use bevy::asset::RenderAssetUsages;
-    let phone = crate::performance::mobile_memory_profile();
     for (mesh, draw_only) in &drawn {
         let Some(usage) = meshes.get(&mesh.0).map(|m| m.asset_usage) else { continue };
-        let wanted = if draw_only && phone {
+        let wanted = if draw_only {
             RenderAssetUsages::RENDER_WORLD
         } else {
             usage | RenderAssetUsages::RENDER_WORLD
@@ -166,6 +165,15 @@ fn upload_drawn_meshes(drawn: Query<(&Mesh3d, Has<ReleaseCpuMesh>), Changed<Mesh
             }
         }
     }
+}
+fn install_mobile_mesh_promotion(app: &mut App) {
+    // Publish a new mesh's Added and usage-change events together. Running
+    // this in Last was too late: extraction saw Added and took the GPU-only
+    // data, then the next frame's Modified tried to take it a second time.
+    app.add_systems(
+        PostUpdate,
+        upload_drawn_meshes.before(bevy::asset::AssetEventSystems),
+    );
 }
 #[derive(Resource, Default)]
 pub struct Warmup {
@@ -416,8 +424,8 @@ pub fn install(app: &mut App) {
                     .before(allocate_and_free_meshes)
                     .before(prepare_assets::<RenderMesh>));
         }
-        app.add_systems(Update, release_cpu_meshes)
-            .add_systems(Last, upload_drawn_meshes);
+        app.add_systems(Update, release_cpu_meshes);
+        install_mobile_mesh_promotion(app);
         println!("Mobile mesh uploads: 8 MiB/frame; slabs=32 MiB; warmup reupload disabled");
     }
     app.init_resource::<LoadingFrame>()
@@ -455,6 +463,40 @@ mod tests {
             bevy::asset::RenderAssetUsages::default());
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[x, 0., 0.]; 3]);
         mesh
+    }
+    #[test]
+    fn mobile_new_draw_publishes_promotion_before_one_shot_extraction() {
+        use bevy::asset::{AssetApp, AssetEvent, AssetPlugin, RenderAssetUsages};
+        use bevy::ecs::message::{MessageCursor, Messages};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>();
+        install_mobile_mesh_promotion(&mut app);
+        let mut mesh = triangle(1.);
+        mesh.asset_usage = RenderAssetUsages::MAIN_WORLD;
+        let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+        app.world_mut().spawn((Mesh3d(handle.clone()), ReleaseCpuMesh::default()));
+
+        app.update();
+        let mut reader = MessageCursor::<AssetEvent<Mesh>>::default();
+        {
+            let events = app.world().resource::<Messages<AssetEvent<Mesh>>>();
+            let first_frame: Vec<_> = reader.read(events).copied().collect();
+            assert!(first_frame.iter().any(|e| matches!(e, AssetEvent::Added { id } if *id == handle.id())));
+            assert!(first_frame.iter().any(|e| matches!(e, AssetEvent::Modified { id } if *id == handle.id())));
+        }
+        // Emulate the extract schedule moving the now GPU-only data once.
+        {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let mesh = meshes.get_mut_untracked(&handle).unwrap();
+            assert_eq!(mesh.asset_usage, RenderAssetUsages::RENDER_WORLD);
+            assert!(mesh.take_gpu_data().is_ok());
+        }
+
+        app.update();
+        let events = app.world().resource::<Messages<AssetEvent<Mesh>>>();
+        assert!(!reader.read(events).any(|e| matches!(e, AssetEvent::Modified { id } if *id == handle.id())));
     }
     #[test]
     fn upload_budget_keeps_latest_changes_and_cancels_removed_meshes() {

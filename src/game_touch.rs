@@ -998,6 +998,7 @@ pub(crate) fn editor_update(
     controls: Option<Res<TouchControls>>,
     mut layout: Option<ResMut<TouchLayout>>,
     mut interface: Option<ResMut<crate::game::ui_fit::Interface>>,
+    launch_scale: Option<Res<crate::game::ui_fit::LaunchRenderScale>>,
     mut editor: ResMut<TouchEditor>,
     safe: Option<Res<crate::game::ui_fit::SafeArea>>,
     input: (Res<Touches>, Res<ButtonInput<MouseButton>>, Query<&Window>),
@@ -1267,10 +1268,15 @@ pub(crate) fn editor_update(
                 "LOOK SPEED {:.0}%",
                 interface.as_ref().map_or(crate::game::ui_fit::DEFAULT_LOOK_SENSITIVITY, |i| i.look_sensitivity) * 100.
             ),
-            EditorText::Render => format!(
-                "RENDER RES {:.0}%",
-                interface.as_ref().map_or(crate::game::ui_fit::DEFAULT_RENDER_SCALE, |i| i.render_scale) / 3. * 100.
-            ),
+            EditorText::Render => {
+                let scale = interface.as_ref().map_or(crate::game::ui_fit::DEFAULT_RENDER_SCALE, |i| i.render_scale);
+                let pending = launch_scale.as_ref().zip(interface.as_ref()).is_some_and(|(launch, settings)| launch.pending(settings));
+                if pending {
+                    format!("RENDER RES {:.0}% (REOPEN APP)", scale / 3. * 100.)
+                } else {
+                    format!("RENDER RES {:.0}%", scale / 3. * 100.)
+                }
+            },
         };
         if text.0 != value {
             text.0 = value;

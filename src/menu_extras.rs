@@ -136,6 +136,27 @@ pub(crate) fn achievement_list(strings: &str) -> Vec<(String, String, String)> {
     out
 }
 
+pub(super) fn achievements_back(
+    commands: &mut Commands,
+    panel: Entity,
+    font: &Handle<Font>,
+) -> Entity {
+    // Keep the 48-high touch target in the header, outside the scroll area's
+    // clipping and clear of the title at x=130.
+    button(
+        commands,
+        panel,
+        "BACK",
+        font,
+        Node {
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            ..rect(18., 12., 96., 48.)
+        },
+        ButtonAction::Back,
+    )
+}
+
 /// ACHIEVEMENTS: every achievement the game defines, with its icon. The
 /// rewrite does not record unlocks yet, so all show locked.
 pub(super) fn achievements_content(

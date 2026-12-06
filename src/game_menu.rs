@@ -206,6 +206,10 @@ pub(crate) struct ModeDescription;
 #[derive(Component)]
 pub(crate) struct OptionsFlyout;
 #[derive(Component)]
+pub(crate) struct TouchOptionsFlyout {
+    in_game: bool,
+}
+#[derive(Component)]
 pub(crate) enum Detail {
     Difficulty,
     Aspect,
@@ -627,15 +631,28 @@ fn disabled_label(
     spawn_glow(commands, root, label, font, 17. / 7.2, colour.with_alpha(DISABLED_SHARE));
     root
 }
-/// How far the home OPTIONS button sits from where the OPTIONS flyout is
-/// drawn for (150, 399, 270 wide): one row lower since JOIN A GAME; on
-/// phones in the left column's third, taller row.
-fn home_options_offset() -> (f32, f32) {
-    if crate::game::ui_fit::touch_build() {
-        (150. + 300. - 420., 369. + 42. * 2. - 399.)
-    } else {
-        (0., 30.)
-    }
+// Shared touch home button geometry keeps the flyout's border cutout
+// glued to the OPTIONS row if the home columns move.
+const TOUCH_HOME_X: f32 = 150.;
+const TOUCH_HOME_Y: f32 = 369.;
+const TOUCH_HOME_COLUMN_STEP: f32 = 570.;
+const TOUCH_HOME_ROW_STEP: f32 = 42.;
+const TOUCH_HOME_BUTTON_W: f32 = 300.;
+const TOUCH_HOME_BUTTON_H: f32 = 38.;
+const TOUCH_HOME_OPTIONS_ROW: usize = 2;
+const TOUCH_OPTIONS_TOP: f32 = 375.;
+const TOUCH_OPTIONS_WIDTH: f32 = 205.;
+const TOUCH_OPTIONS_ROW: f32 = 38.;
+const TOUCH_OPTIONS_HEIGHT: f32 = 4. * TOUCH_OPTIONS_ROW + 12.;
+
+fn touch_home_button(col: usize, row: usize) -> (f32, f32) {
+    (TOUCH_HOME_X + TOUCH_HOME_COLUMN_STEP * col as f32,
+        TOUCH_HOME_Y + TOUCH_HOME_ROW_STEP * row as f32)
+}
+
+fn touch_home_options_place() -> (f32, f32) {
+    let (x, y) = touch_home_button(0, TOUCH_HOME_OPTIONS_ROW);
+    (x + TOUCH_HOME_BUTTON_W, y - TOUCH_OPTIONS_TOP)
 }
 /// Retail flyout background (gameui 1002e040): black, solid over the left
 /// half, fading 255 -> 220 -> 0 over the right half; 2-pixel border-colour
@@ -687,6 +704,50 @@ fn flyout_panel(commands: &mut Commands, parent: Entity, node: Node, owner_tall:
     ));
     panel
 }
+fn setup_touch_options(commands: &mut Commands, panel: Entity, font: &Handle<Font>) {
+    let (left, opening_top) = touch_home_options_place();
+    let home = flyout_panel(
+        commands,
+        panel,
+        rect(left, TOUCH_OPTIONS_TOP, TOUCH_OPTIONS_WIDTH, TOUCH_OPTIONS_HEIGHT),
+        // flyout_panel places the lower left rule at owner_tall - 2.
+        opening_top + TOUCH_HOME_BUTTON_H + 2.,
+    );
+    // The upper rule stops at the exact top of the OPTIONS owner, leaving
+    // an opening for its own top and bottom red selection rules.
+    commands.spawn((
+        rect(0., 0., 2., opening_top),
+        BackgroundColor(BORDER_RED),
+        ZIndex(-1),
+        Pickable::IGNORE,
+        ChildOf(home),
+    ));
+    commands.entity(home).insert((TouchOptionsFlyout { in_game: false }, Visibility::Inherited));
+
+    // Keep the pause flyout's existing placement and sizing.
+    const PAUSE_ROW: f32 = 34.;
+    let pause = flyout_panel(
+        commands, panel, rect(480., 423., 234., 4. * PAUSE_ROW + 12.), 38.,
+    );
+    commands.entity(pause).insert((TouchOptionsFlyout { in_game: true }, Visibility::Hidden));
+
+    for (i, (label, action)) in [
+        ("Video", ButtonAction::Video),
+        ("Audio", ButtonAction::Audio),
+        ("Touch & HUD", ButtonAction::TouchHud),
+        ("Glows", ButtonAction::Glows),
+    ]
+    .into_iter()
+    .enumerate() {
+        let row = |height| FLYOUT_TEXT + (height - FLYOUT_ROW) * 0.5 + i as f32 * height;
+        hybrid_button(commands, home, label, font,
+            rect(12., row(TOUCH_OPTIONS_ROW), TOUCH_OPTIONS_WIDTH - 24., TOUCH_OPTIONS_ROW),
+            action, Hybrid::Flyout);
+        hybrid_button(commands, pause, label, font, rect(12., row(PAUSE_ROW), 210., PAUSE_ROW),
+            action, Hybrid::Flyout);
+    }
+}
+
 /// Paints the hybrid buttons each frame (see `Hybrid`).
 pub fn hybrid_paint(
     frontend: Res<Frontend>,
@@ -1109,8 +1170,8 @@ pub fn setup(
         // home fit keeps y 47..595 on screen).
         let node = if crate::game::ui_fit::touch_build() {
             let (col, row) = (i / 4, i % 4);
-            // The right column starts past the OPTIONS flyout (x 450..684).
-            rect(150. + 570. * col as f32, 369. + 42. * row as f32, 300., 38.)
+            let (x, y) = touch_home_button(col, row);
+            rect(x, y, TOUCH_HOME_BUTTON_W, TOUCH_HOME_BUTTON_H)
         } else {
             rect(150., 369. + 30. * i as f32, 270., 30.)
         };
@@ -1256,38 +1317,15 @@ pub fn setup(
             // Retail OptionsFlyout.res, opened at the OPTIONS button's top
             // right (home: 150 + 270, 412.5; `presentation` moves it to the
             // in-game button). The button paints its own open state.
-            // Its left edge runs down from the owner's bottom: phones'
-            // home buttons are 38 tall.
-            let phone = crate::game::ui_fit::touch_build();
-            let owner = if phone { 38. } else { 30. };
-            if phone {
-                // Phones: only the entries that do something on a phone
-                // (no Steam Input, Multiplayer or Steam Cloud), in rows tall
-                // enough to tap.
-                const ROW: f32 = 34.;
-                let flyout = flyout_panel(&mut commands, panel, rect(420., 412.5, 234., 4. * ROW + 12.), owner);
-                commands.entity(flyout).insert(OptionsFlyout);
-                for (i, (label, action)) in [
-                    ("Video", ButtonAction::Video),
-                    ("Audio", ButtonAction::Audio),
-                    ("Touch & HUD", ButtonAction::TouchHud),
-                    ("Glows", ButtonAction::Glows),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    // Labels sit at the top of their button; each button
-                    // reaches down to the next label.
-                    let top = FLYOUT_TEXT + (ROW - FLYOUT_ROW) * 0.5 + i as f32 * ROW;
-                    hybrid_button(&mut commands, flyout, label, &font, rect(12., top, 210., ROW), action, Hybrid::Flyout);
-                }
+            if crate::game::ui_fit::touch_build() {
+                setup_touch_options(&mut commands, panel, &font);
                 continue;
             }
             // OptionsFlyout.res (PC): Video, Audio, Steam Input, Keyboard/Mouse,
             // Multiplayer, Steam Cloud, as live retail shows them; then the
             // rewrite's own HUD Size and Glows. The rewrite has no Steam
             // Input, key binding, multiplayer or cloud pages: disabled.
-            let flyout = flyout_panel(&mut commands, panel, rect(420., 412.5, 234., 8. * FLYOUT_ROW + 3.), owner);
+            let flyout = flyout_panel(&mut commands, panel, rect(420., 412.5, 234., 8. * FLYOUT_ROW + 3.), 30.);
             commands.entity(flyout).insert(OptionsFlyout);
             let row = |i: f32| rect(12., FLYOUT_TEXT + i * FLYOUT_ROW, 210., FLYOUT_ROW);
             hybrid_button(&mut commands, flyout, "Video", &font, row(0.), ButtonAction::Video, Hybrid::Flyout);
@@ -1566,7 +1604,9 @@ pub fn setup(
         } else if page == Page::Credits {
             extras::credits_content(&mut commands, panel, &font, &mut assets);
         } else if page == Page::Achievements {
+            extras::achievements_back(&mut commands, panel, &font);
             extras::achievements_content(&mut commands, panel, &font, &mut assets, &mut images);
+            continue;
         } else if page == Page::Audio {
             audio::setup(&mut commands, panel, &font);
             continue;
@@ -2316,6 +2356,7 @@ pub fn presentation(
     mut motion: Local<(usize, f32)>,
     video: Option<Res<crate::menu_video::Video>>,
     mut flyouts: Query<&mut UiTransform, With<OptionsFlyout>>,
+    mut touch_flyouts: Query<(&TouchOptionsFlyout, &mut Visibility)>,
     hovers: Query<(&Interaction, Option<&CarouselTile>, Option<&Hybrid>), Changed<Interaction>>,
     mut outline: Local<Outline>,
 ) {
@@ -2328,10 +2369,15 @@ pub fn presentation(
         *transform = UiTransform::from_translation(if frontend.started {
             Val2::new(vh(60. / 7.2), vh(10.5 / 7.2))
         } else {
-            // The flyout is built for an OPTIONS button at (150, 399, 270
-            // wide); move it to where the home list puts the button now.
-            let (dx, dy) = home_options_offset();
-            Val2::new(vh(dx / 7.2), vh(dy / 7.2))
+            // The desktop home list puts OPTIONS one row lower.
+            Val2::new(px(0.), vh(30. / 7.2))
+        });
+    }
+    for (flyout, mut visibility) in &mut touch_flyouts {
+        visibility.set_if_neq(if flyout.in_game == frontend.started {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
         });
     }
     if motion.0 != frontend.mode {
@@ -3156,6 +3202,54 @@ mod tests {
         assert_eq!(app.world().resource::<Frontend>().mode, 3);
         assert_eq!(app.world().get::<Text>(tiles[0].1).unwrap().0, "VERSUS");
     }
+    #[test]
+    fn phone_home_options_fits_landscape_safe_area_and_excludes_right_column() {
+        use crate::game::ui_fit::{SafeArea, home_scale};
+
+        let screen = Vec2::new(852., 393.);
+        let safe = SafeArea { left: 59., right: 59., top: 0., bottom: 10.5 }.rect(screen);
+        let k = screen.y / 720.;
+        let scale = home_scale(screen, safe.width(), screen.y, true);
+        let sx = |x| safe.min.x + 20. * k + (x - 100.) * k * scale;
+        let sy = |y| screen.y * 0.5 + (y - 321.) * k * scale;
+        let (x, opening_top) = touch_home_options_place();
+        let (_, owner_top) = touch_home_button(0, TOUCH_HOME_OPTIONS_ROW);
+        let (right_column, _) = touch_home_button(1, 0);
+
+        assert_eq!(TOUCH_OPTIONS_TOP + opening_top, owner_top);
+        assert!(sy(TOUCH_OPTIONS_TOP + TOUCH_OPTIONS_HEIGHT) <= safe.max.y - 12.);
+        assert!(sy(TOUCH_OPTIONS_TOP) >= safe.min.y + 12.);
+        assert!(sx(x) >= safe.min.x + 12.);
+        assert!(sx(x + TOUCH_OPTIONS_WIDTH) < sx(right_column) - 24.);
+        let last_row_end = FLYOUT_TEXT + (TOUCH_OPTIONS_ROW - FLYOUT_ROW) * 0.5 + 4. * TOUCH_OPTIONS_ROW;
+        assert!(last_row_end <= TOUCH_OPTIONS_HEIGHT);
+    }
+
+    #[test]
+    fn achievements_back_returns_to_its_menu_without_restarting() {
+        for (started, expected) in [(false, Page::Home), (true, Page::Pause)] {
+            let mut app = app();
+            {
+                let mut frontend = app.world_mut().resource_mut::<Frontend>();
+                frontend.page = Page::Achievements;
+                frontend.started = started;
+            }
+            let world = app.world_mut();
+            let panel = world.spawn(Node::default()).id();
+            let mut commands = world.commands();
+            let back = extras::achievements_back(&mut commands, panel, &Handle::default());
+            world.flush();
+            let node = world.get::<Node>(back).unwrap();
+            assert_eq!(node.left, rect(18., 12., 96., 48.).left);
+            assert_eq!(node.top, rect(18., 12., 96., 48.).top);
+            assert_eq!(world.get::<ChildOf>(back).unwrap().parent(), panel);
+            *world.get_mut::<Interaction>(back).unwrap() = Interaction::Pressed;
+            app.update();
+            let frontend = app.world().resource::<Frontend>();
+            assert!(frontend.page == expected && frontend.started == started && !frontend.restart);
+        }
+    }
+
     #[test]
     fn options_back_preserves_the_paused_session() {
         let mut app = app();

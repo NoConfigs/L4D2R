@@ -18,6 +18,7 @@
 //! captioning are kept but not used yet (no surround output, one quality,
 //! no captions); Steam Cloud's footer is left out.
 use super::*;
+use bevy::input::touch::{TouchInput, TouchPhase};
 
 /// A drop-down field: 0 speakers, 1 sound quality, 2 captioning.
 pub(crate) const SPEAKERS: [&str; 5] = ["Headphones", "2 Speakers", "4 Speakers", "5.1 Speakers", "7.1 Speakers"];
@@ -244,39 +245,105 @@ pub(crate) fn presentation(
     }
 }
 
-/// Sliders: a click or drag on the bar sets the value (stepSize 0.05), and
-/// the arrow keys step a hovered row's.
+const VOLUME_STEP: f32 = 0.05;
+
+fn volume_fraction(local_x: f32) -> f32 {
+    ((local_x + 0.5).clamp(0., 1.) / VOLUME_STEP).round() * VOLUME_STEP
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SliderTouch {
+    id: u64,
+    window: Entity,
+    slider: u8,
+}
+
+/// Capture one finger on the bar. Raw touch messages preserve the final
+/// position and even a fast start/end that arrives in one update.
+fn touch_slider(
+    capture: &mut Option<SliderTouch>,
+    event: &TouchInput,
+    sample: impl FnOnce(Option<u8>) -> Option<(u8, f32)>,
+) -> Option<(u8, f32)> {
+    match event.phase {
+        TouchPhase::Started if capture.is_none() => {
+            let (slider, x) = sample(None)?;
+            *capture = Some(SliderTouch { id: event.id, window: event.window, slider });
+            Some((slider, volume_fraction(x)))
+        }
+        TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Canceled => {
+            let owner = (*capture).filter(|t| t.id == event.id && t.window == event.window)?;
+            if event.phase != TouchPhase::Moved {
+                *capture = None;
+            }
+            if event.phase == TouchPhase::Canceled {
+                return None;
+            }
+            let (_, x) = sample(Some(owner.slider))?;
+            Some((owner.slider, volume_fraction(x)))
+        }
+        _ => None,
+    }
+}
+
+/// Sliders respond to mouse, touch or keyboard while the audio page is open.
 pub(crate) fn sliders(
     frontend: Res<Frontend>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    bars: Query<(&AudioBar, &Interaction, &ComputedNode, &UiGlobalTransform)>,
+    bars: Query<(&AudioBar, &Interaction, &ComputedNode, &UiGlobalTransform, &InheritedVisibility)>,
     rows: Query<(&Action, &Interaction)>,
     mut settings: ResMut<game_audio::Settings>,
     mut dragging: Local<Option<u8>>,
+    mut touch: Local<Option<SliderTouch>>,
+    mut touch_input: MessageReader<TouchInput>,
 ) {
     if frontend.page != Page::Audio {
         *dragging = None;
+        *touch = None;
+        touch_input.clear();
         return;
     }
-    if !mouse.pressed(MouseButton::Left) {
+    if touch.is_some_and(|t| windows.get(t.window).is_err()) {
+        *touch = None;
+    }
+    let mut touch_owned_frame = touch.is_some();
+    let mut changed = false;
+    for event in touch_input.read() {
+        let result = touch_slider(&mut touch, event, |active| {
+            let physical = event.position * windows.get(event.window).ok()?.scale_factor();
+            bars.iter().find_map(|(bar, _, node, transform, visible)| {
+                if !visible.get() || active.is_some_and(|id| bar.0 != id) {
+                    return None;
+                }
+                let local = node.normalize_point(*transform, physical)?;
+                // The visible 10px bar is thin on a phone. Use its full
+                // row height as the touch target without changing its look.
+                let in_bar = local.x.abs() <= 0.5 && local.y.abs() <= TALL / (2. * BAR.1);
+                (active.is_some() || in_bar).then_some((bar.0, local.x))
+            })
+        });
+        if let Some((slider, value)) = result {
+            changed |= settings.set_slider(slider, value);
+            touch_owned_frame = true;
+        }
+    }
+    if touch_owned_frame || !mouse.pressed(MouseButton::Left) {
         *dragging = None;
     }
-    let cursor = windows.iter().next().and_then(|w| w.physical_cursor_position());
-    let mut changed = false;
-    for (bar, interaction, node, transform) in &bars {
-        if *interaction == Interaction::Pressed && mouse.just_pressed(MouseButton::Left) {
-            *dragging = Some(bar.0);
+    if !touch_owned_frame {
+        let cursor = windows.iter().next().and_then(|w| w.physical_cursor_position());
+        for (bar, interaction, node, transform, _) in &bars {
+            if *interaction == Interaction::Pressed && mouse.just_pressed(MouseButton::Left) {
+                *dragging = Some(bar.0);
+            }
+            if *dragging != Some(bar.0) {
+                continue;
+            }
+            let Some(local) = cursor.and_then(|p| node.normalize_point(*transform, p)) else { continue };
+            changed |= settings.set_slider(bar.0, volume_fraction(local.x));
         }
-        if *dragging != Some(bar.0) {
-            continue;
-        }
-        let Some(cursor) = cursor else { continue };
-        let size = node.size();
-        let left = transform.translation.x - size.x * 0.5;
-        let fraction = ((cursor.x - left) / size.x.max(1.)).clamp(0., 1.);
-        changed |= settings.set_slider(bar.0, (fraction / 0.05).round() * 0.05);
     }
     let step = if keys.just_pressed(KeyCode::ArrowRight) {
         0.05
@@ -295,5 +362,49 @@ pub(crate) fn sliders(
     }
     if changed {
         settings.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(phase: TouchPhase, id: u64, window: Entity) -> TouchInput {
+        TouchInput { phase, id, window, position: Vec2::ZERO, force: None }
+    }
+
+    #[test]
+    fn touch_sliders_track_both_channels_at_five_percent_steps() {
+        let mut state = None;
+        let window = Entity::from_raw_u32(1).unwrap();
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Started, 1, window),
+            |active| { assert_eq!(active, None); Some((0, 0.114)) }), Some((0, 0.6)));
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Moved, 1, window),
+            |active| Some((active.unwrap(), 1.))), Some((0, 1.)));
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Ended, 1, window),
+            |active| Some((active.unwrap(), -0.9))), Some((0, 0.)));
+        assert!(state.is_none());
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Started, 2, window),
+            |_| Some((1, -0.29))), Some((1, 0.2)));
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Ended, 2, window),
+            |active| Some((active.unwrap(), 0.))), Some((1, 0.5)));
+        assert!(state.is_none());
+    }
+
+    #[test]
+    fn touch_slider_ignores_off_bar_starts_other_fingers_windows_and_cancellation() {
+        let mut state = None;
+        let window = Entity::from_raw_u32(1).unwrap();
+        let other = Entity::from_raw_u32(2).unwrap();
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Started, 1, window), |_| None), None);
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Moved, 1, window), |_| unreachable!()), None);
+        touch_slider(&mut state, &event(TouchPhase::Started, 2, window), |_| Some((1, 0.)));
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Started, 3, window), |_| unreachable!()), None);
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Moved, 3, window), |_| unreachable!()), None);
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Ended, 2, other), |_| unreachable!()), None);
+        assert!(state.is_some());
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Canceled, 2, window), |_| unreachable!()), None);
+        assert!(state.is_none());
+        assert_eq!(touch_slider(&mut state, &event(TouchPhase::Ended, 2, window), |_| unreachable!()), None);
     }
 }
