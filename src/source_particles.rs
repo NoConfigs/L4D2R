@@ -1693,6 +1693,21 @@ fn alpha_envelope(
 fn birth_age(interval: f32, index: usize, count: usize) -> f32 {
     interval * (1. - index as f32 / count.max(1) as f32)
 }
+// CP0 moves on fixed gameplay ticks. Spread new trail births over the
+// interval just travelled instead of bunching a whole tick at its endpoint.
+fn moving_trail_birth(
+    previous: Option<l4d2r_math::Mat4>,
+    origin: Vec3,
+    index: usize,
+    count: usize,
+) -> Vec3 {
+    previous.map_or(origin, |previous| {
+        let start = Vec3::from_array(binary::source_position(
+            previous.w_axis.truncate().to_array(),
+        ));
+        start.lerp(origin, index as f32 / count.max(1) as f32)
+    })
+}
 fn sheet_uv(sheet: &[SheetSequence], sequence: usize, age: f32, fps: f32) -> [f32; 4] {
     sheet_frames(sheet, sequence, age * fps).0
 }
@@ -1941,7 +1956,9 @@ pub fn update(
         // Viewmodel effects bypass world PVS; live attachment motion must not
         // trigger BSP cluster scans every rendered frame.
         let precipitation = e.me.targetname.starts_with(crate::precipitation::PREFIX);
+        let moving_trail = e.me.targetname.starts_with(crate::projectiles::LAUNCHER_TRAIL_PREFIX);
         if !e.me.targetname.starts_with("__rewrite_muzzle_fp_")
+            && !moving_trail
             && !precipitation
             && batch.cull_origin != Some(origin)
             // Control-point systems (string lights) span their points; scan
@@ -2009,6 +2026,9 @@ pub fn update(
             batch.cull_origin = Some(origin);
         }
         let show = e.me.targetname.starts_with("__rewrite_muzzle_fp_")
+            // The last control point's leaf cannot cull already-emitted smoke
+            // on the other side of a corner. Live bounds still gate drawing.
+            || moving_trail
             || precipitation
             || sky.is_some()
             || !pvs
@@ -2107,7 +2127,11 @@ pub fn update(
                     None => rng.random_int(0, highest as i32) as usize,
                 };
                 let center = if cp == 0 {
-                    origin
+                    if moving_trail {
+                        moving_trail_birth(batch.previous_control, origin, particle_index, count)
+                    } else {
+                        origin
+                    }
                 } else {
                     point(&logic, batch.controls[cp - 1])
                 };
@@ -3985,6 +4009,16 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+    #[test]
+    fn launcher_trail_births_fill_the_distance_between_control_samples() {
+        let previous = l4d2r_math::Mat4::from_translation(l4d2r_math::Vec3::new(100., 0., 0.));
+        let end = Vec3::X * 3.54;
+        let oldest = moving_trail_birth(Some(previous), end, 0, 4);
+        let newest = moving_trail_birth(Some(previous), end, 3, 4);
+        assert!((oldest.x - 2.54).abs() < 1e-5);
+        assert!((newest.x - 3.29).abs() < 1e-5);
+        assert_eq!(moving_trail_birth(None, end, 0, 1), end);
     }
     #[test]
     fn birth_subframe_ages_show_brief_fading_particles_without_killing_them() {

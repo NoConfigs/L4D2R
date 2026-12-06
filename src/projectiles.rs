@@ -38,7 +38,7 @@ impl Kind {
         }
     }
 }
-const FX: [&str; 7] = [
+const FX: [&str; 8] = [
     "molotov_groundfire_low",
     "weapon_pipebomb",
     "vomit_jar",
@@ -46,10 +46,13 @@ const FX: [&str; 7] = [
     "weapon_grenadelauncher_dirt",
     "weapon_grenadelauncher_water",
     "weapon_grenadelauncher_water_splash",
+    "weapon_grenadelauncher_trail",
 ];
 const FX_LAUNCHER_DIRT: usize = 4;
 const FX_LAUNCHER_WATER: usize = 5;
 const FX_LAUNCHER_SPLASH: usize = 6;
+const FX_LAUNCHER_TRAIL: usize = 7;
+pub(crate) const LAUNCHER_TRAIL_PREFIX: &str = "__rewrite_launcher_trail_";
 const SURF_SKY: i32 = 0x4;
 
 fn launcher_kicks_up_dirt(material: u8) -> bool {
@@ -113,10 +116,17 @@ const LAUNCHER_HULL: f32 = 1.25 * UNIT;
 const LAUNCHER_RADIUS: f32 = 180. * UNIT;
 const LAUNCHER_STUMBLE: f32 = 250. * UNIT;
 const POOL: usize = 8;
+fn fx_target(slot: usize, effect: usize) -> String {
+    if effect == FX_LAUNCHER_TRAIL {
+        format!("{LAUNCHER_TRAIL_PREFIX}{slot}")
+    } else {
+        format!("__rewrite_throw_fx_{slot}_{effect}")
+    }
+}
 pub fn prepare(world: &mut EntityWorld) {
     for slot in 0..POOL {
         for (kind, fx) in FX.iter().enumerate() {
-            let name = format!("__rewrite_throw_fx_{slot}_{kind}");
+            let name = fx_target(slot, kind);
             if !world.find(&name).is_empty() {
                 continue;
             }
@@ -155,6 +165,7 @@ pub struct Projectile {
     pub age: f32,
     beep: f32,
     upgrade: Option<crate::upgrades::Kind>,
+    trail: Option<usize>,
 }
 struct Patch {
     kind: Kind,
@@ -273,6 +284,7 @@ pub fn controls(
                         age: 0.,
                         beep: 0.,
                         upgrade: None,
+                        trail: None,
                     },
                 ))
                 .id();
@@ -341,6 +353,7 @@ pub(crate) fn launch_grenade(
                 age: 0.,
                 beep: 0.,
                 upgrade,
+                trail: None,
             },
         ))
         .id();
@@ -427,6 +440,40 @@ pub fn flight(
     }
     collided
 }
+// One control point per round. Keep emitting while in flight; on removal
+// leave the existing particles alone so their authored lifetimes run out.
+fn launcher_trail(
+    world: &mut EntityWorld,
+    trail: &mut Option<usize>,
+    position: Option<Vec3>,
+    has_particles: impl Fn(usize) -> bool,
+) {
+    let Some(position) = position else {
+        if let Some(id) = trail.take()
+            && let Some(e) = world.ents.get_mut(id)
+            && let EntityKind::Particle { active, .. } = &mut e.kind
+        {
+            *active = false;
+        }
+        return;
+    };
+    let id = match *trail {
+        Some(id) => id,
+        None => {
+            let Some(id) = (0..POOL)
+                .filter_map(|slot| world.find(&fx_target(slot, FX_LAUNCHER_TRAIL)).first().copied())
+                .find(|&id| matches!(world.ents[id].kind, EntityKind::Particle { active: false, .. })
+                    && !has_particles(id))
+            else { return };
+            world.ents[id].kind = EntityKind::Particle { active: true, started: world.time };
+            *trail = Some(id);
+            id
+        }
+    };
+    world.ents[id].me.origin =
+        l4d2r_math::Vec3::new(position.x, -position.z, position.y) / UNIT;
+}
+
 /// Deferred map-prop reaction, consumed once by normal impact presentation.
 #[derive(Component)]
 pub(crate) struct PropReaction(pub Kind, pub Vec3);
@@ -445,13 +492,15 @@ pub fn tick(
     mut enemies: Query<(Entity, &Transform, &mut Enemy), Without<Projectile>>,
     mut impacts: Option<ResMut<crate::bullet_impacts::Impacts>>,
     reactions: Query<(Entity, &PropReaction)>,
+    particles: Option<Res<crate::source_particles::Effects>>,
 ) {
     if state.paused || state.dead {
         return;
     }
     let dt = time.delta_secs();
     if state.elapsed < data.epoch {
-        for (id, _, _, _) in &shots {
+        for (id, _, mut shot, _) in &mut shots {
+            launcher_trail(&mut logic.world, &mut shot.trail, None, |_| false);
             commands.entity(id).despawn();
         }
         data.patches.clear();
@@ -498,6 +547,7 @@ pub fn tick(
                     .map(|(id, t, _)| (id, t.translation)),
             );
             if hit || shot.age >= LAUNCHER_FUSE {
+                launcher_trail(&mut logic.world, &mut shot.trail, None, |_| false);
                 commands.entity(entity).despawn();
                 let sky = hit && surface
                     .and_then(|id| logic.world.bsp.texinfo.get(id))
@@ -507,6 +557,9 @@ pub fn tick(
                     detonations.push((shot.kind, position, victim, false, shot.upgrade));
                 }
             } else {
+                launcher_trail(&mut logic.world, &mut shot.trail, Some(position), |id| {
+                    particles.as_ref().is_some_and(|effects| effects.owner_has_particles(id))
+                });
                 transform.translation = position;
                 transform.rotation =
                     Quat::from_rotation_arc(Vec3::NEG_Z, shot.velocity.normalize_or_zero());
@@ -780,6 +833,37 @@ mod tests {
             Vec3::X * 2.
         );
         assert!(data.attraction(Vec3::ZERO, actor, true, true).is_none());
+    }
+    #[test]
+    fn launcher_trail_follows_then_drains_without_reusing_a_live_emitter() {
+        let mut data = vec![0u8; 1036];
+        data[..4].copy_from_slice(b"VBSP");
+        data[4..8].copy_from_slice(&21i32.to_le_bytes());
+        let bsp = std::sync::Arc::new(l4d2_formats::bsp::Bsp::parse(data).unwrap());
+        let w = &mut EntityWorld::new(bsp, vec![], 1);
+        prepare(w);
+        let mut first = None;
+        let mut second = None;
+        w.time = 1.;
+        launcher_trail(w, &mut first, Some(Vec3::ZERO), |_| false);
+        let first_id = first.unwrap();
+        launcher_trail(w, &mut second, Some(Vec3::Z), |_| false);
+        let second_id = second.unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(w.ents[first_id].me.kv("effect_name"), Some("weapon_grenadelauncher_trail"));
+        w.time = 2.;
+        launcher_trail(w, &mut first, Some(Vec3::X * (5. * UNIT)), |_| false);
+        assert!((w.ents[first_id].me.origin.x - 5.).abs() < 1e-5);
+        assert!(matches!(w.ents[first_id].kind, EntityKind::Particle { active: true, started } if started == 1.));
+        launcher_trail(w, &mut first, None, |_| false);
+        assert!(first.is_none());
+        assert!(matches!(w.ents[first_id].kind, EntityKind::Particle { active: false, started } if started == 1.));
+        launcher_trail(w, &mut first, Some(Vec3::Y), |id| id == first_id);
+        assert_ne!(first, Some(first_id));
+        launcher_trail(w, &mut first, None, |_| false);
+        launcher_trail(w, &mut first, Some(Vec3::ZERO), |_| false);
+        assert_eq!(first, Some(first_id));
+        assert!(matches!(w.ents[first_id].kind, EntityKind::Particle { active: true, started } if started == 2.));
     }
     #[test]
     fn launcher_dirt_branches_use_the_native_material_codes() {
