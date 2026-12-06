@@ -17,6 +17,7 @@ pub enum Kind {
     Molotov,
     Pipe,
     Bile,
+    Launcher,
 }
 impl Kind {
     pub fn parse(class: &str) -> Option<Self> {
@@ -32,10 +33,21 @@ impl Kind {
             Self::Molotov => 0,
             Self::Pipe => 1,
             Self::Bile => 2,
+            Self::Launcher => 3,
         }
     }
 }
-const FX: [&str; 3] = ["molotov_groundfire_low", "weapon_pipebomb", "vomit_jar"];
+const FX: [&str; 4] = [
+    "molotov_groundfire_low",
+    "weapon_pipebomb",
+    "vomit_jar",
+    "weapon_grenadelauncher",
+];
+pub(crate) const LAUNCHER_ROUND_MODEL: &str = "models/w_models/weapons/w_he_grenade.mdl";
+const LAUNCHER_FUSE: f32 = 1.5;
+const LAUNCHER_HULL: f32 = 1.25 * UNIT;
+const LAUNCHER_RADIUS: f32 = 180. * UNIT;
+const LAUNCHER_STUMBLE: f32 = 250. * UNIT;
 const POOL: usize = 8;
 pub fn prepare(world: &mut EntityWorld) {
     for slot in 0..POOL {
@@ -78,6 +90,7 @@ pub struct Projectile {
     pub velocity: Vec3,
     pub age: f32,
     beep: f32,
+    upgrade: Option<crate::upgrades::Kind>,
 }
 struct Patch {
     kind: Kind,
@@ -195,6 +208,7 @@ pub fn controls(
                         velocity: forward * (750. * UNIT) + Vec3::Y * (200. * UNIT) + body.velocity,
                         age: 0.,
                         beep: 0.,
+                        upgrade: None,
                     },
                 ))
                 .id();
@@ -225,6 +239,94 @@ pub fn controls(
         }
     }
 }
+/// Native-game launch parameters. Shot-serial spread is deterministic but
+/// does not reproduce the Source random stream.
+pub(crate) fn launch_grenade(
+    commands: &mut Commands,
+    collision: &Collision,
+    models: Option<&RenderModels>,
+    eye: Vec3,
+    rotation: Quat,
+    serial: u64,
+    upgrade: Option<crate::upgrades::Kind>,
+) {
+    let (forward, right, up) = (
+        rotation * Vec3::NEG_Z,
+        rotation * Vec3::X,
+        rotation * Vec3::Y,
+    );
+    let muzzle = eye + (forward * 16. + right * 4.) * UNIT;
+    let trace = collision.trace(eye, muzzle, Vec3::splat(8. * UNIT));
+    if trace.start_solid {
+        return;
+    }
+    let variance = |seed: u64| {
+        let hash = seed.wrapping_add(1).wrapping_mul(0x9E3779B97F4A7C15);
+        ((hash >> 48) as f32 / 65535. * 20.) - 10.
+    };
+    let root = commands
+        .spawn((
+            Transform::from_translation(eye.lerp(muzzle, trace.fraction)).with_rotation(rotation),
+            Visibility::Hidden,
+            Projectile {
+                kind: Kind::Launcher,
+                velocity: (forward * 1200.
+                    + up * (100. + variance(serial ^ 313))
+                    + right * variance(serial))
+                    * UNIT,
+                age: 0.,
+                beep: 0.,
+                upgrade,
+            },
+        ))
+        .id();
+    if let Some(handles) = models.and_then(|m| m.0.get(&(LAUNCHER_ROUND_MODEL.to_owned(), 0, 0))) {
+        for (mesh, material) in handles {
+            commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                crate::viewer::DynamicModelLighting::default(),
+                Transform::default(),
+                RenderLayers::layer(1),
+                ChildOf(root),
+            ));
+        }
+    }
+}
+
+fn launcher_step(
+    collision: &Collision,
+    position: Vec3,
+    velocity: &mut Vec3,
+    dt: f32,
+    actors: impl Iterator<Item = (Entity, Vec3)>,
+) -> (Vec3, bool, Option<Entity>) {
+    let old_velocity = *velocity;
+    velocity.y -= 800. * 0.4 * UNIT * dt;
+    let travel = (old_velocity + *velocity) * (0.5 * dt);
+    let trace = collision.physics_trace(position, position + travel, Vec3::splat(LAUNCHER_HULL));
+    if !trace.start_solid {
+        let actor = actors
+            .filter_map(|(id, feet)| {
+                let half = Vec3::new(0.31, 0., 0.31) + Vec3::splat(LAUNCHER_HULL);
+                let fraction =
+                    crate::ray_box(position, travel, feet - half, feet + Vec3::Y * 1.72 + half)?;
+                (fraction <= trace.fraction).then_some((id, fraction))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((id, fraction)) = actor {
+            return (position + travel * fraction, true, Some(id));
+        }
+    }
+    let hit = trace.start_solid || trace.fraction < 1.;
+    let offset = if hit {
+        trace.normal * (0.6 * UNIT)
+    } else {
+        Vec3::ZERO
+    };
+    (position + travel * trace.fraction + offset, hit, None)
+}
+
 /// Swept, bounded contact steps with Source-unit gravity. Restitution/friction
 /// remain explicit provisional values until compared against native trajectories.
 pub fn flight(
@@ -261,6 +363,10 @@ pub fn flight(
     }
     collided
 }
+/// Deferred map-prop reaction, consumed once by normal impact presentation.
+#[derive(Component)]
+pub(crate) struct PropReaction(pub Kind, pub Vec3);
+
 pub fn tick(
     mut commands: Commands,
     time: Res<Time<Fixed>>,
@@ -270,16 +376,17 @@ pub fn tick(
     mut data: ResMut<Projectiles>,
     mut logic: ResMut<crate::l4d2r_cinematic::MapLogic>,
     mut sounds: ResMut<crate::game_audio::Queue>,
-    mut shots: Query<(Entity, &mut Transform, &mut Projectile), Without<Enemy>>,
+    mut shots: Query<(Entity, &mut Transform, &mut Projectile, &mut Visibility), Without<Enemy>>,
     mut enemies: Query<(Entity, &Transform, &mut Enemy), Without<Projectile>>,
     mut impacts: Option<ResMut<crate::bullet_impacts::Impacts>>,
+    reactions: Query<(Entity, &PropReaction)>,
 ) {
     if state.paused || state.dead {
         return;
     }
     let dt = time.delta_secs();
     if state.elapsed < data.epoch {
-        for (id, _, _) in &shots {
+        for (id, _, _, _) in &shots {
             commands.entity(id).despawn();
         }
         data.patches.clear();
@@ -306,7 +413,39 @@ pub fn tick(
         b.2 -= dt;
     }
     data.biled.retain(|b| b.2 > 0.);
-    for (entity, mut transform, mut shot) in &mut shots {
+    let mut detonations = Vec::new();
+    for (id, reaction) in &reactions {
+        commands.entity(id).despawn();
+        detonations.push((reaction.0, reaction.1, None, true, None));
+    }
+    for (entity, mut transform, mut shot, mut visibility) in &mut shots {
+        if shot.kind == Kind::Launcher {
+            let step = dt.min((LAUNCHER_FUSE - shot.age).max(0.));
+            shot.age += dt;
+            let (position, hit, victim) = launcher_step(
+                &collision,
+                transform.translation,
+                &mut shot.velocity,
+                step,
+                enemies
+                    .iter()
+                    .filter(|(_, _, enemy)| enemy.health > 0.)
+                    .map(|(id, t, _)| (id, t.translation)),
+            );
+            if hit || shot.age >= LAUNCHER_FUSE {
+                commands.entity(entity).despawn();
+                data.impacts += 1;
+                detonations.push((shot.kind, position, victim, false, shot.upgrade));
+            } else {
+                transform.translation = position;
+                transform.rotation =
+                    Quat::from_rotation_arc(Vec3::NEG_Z, shot.velocity.normalize_or_zero());
+                if shot.age >= 0.15 {
+                    *visibility = Visibility::Inherited;
+                }
+            }
+            continue;
+        }
         shot.age += dt;
         let mut position = transform.translation;
         let mut velocity = shot.velocity;
@@ -347,11 +486,23 @@ pub fn tick(
             "Throwable impact: {:?}; age={:.2}; impacts={}",
             shot.kind, shot.age, data.impacts
         );
+        detonations.push((shot.kind, position, victim, false, None));
+    }
+    for (kind, mut position, victim, prop, upgraded_round) in detonations {
+        if prop && kind == Kind::Molotov {
+            let start = position + Vec3::Y * (10. * UNIT);
+            let end = position - Vec3::Y * 1024.;
+            let trace = collision.trace(start, end, Vec3::ZERO);
+            if trace.start_solid || trace.fraction >= 1. {
+                continue;
+            }
+            position = start.lerp(end, trace.fraction);
+        }
         let fx = (0..POOL)
             .flat_map(|slot| {
                 logic
                     .world
-                    .find(&format!("__rewrite_throw_fx_{slot}_{}", shot.kind.index()))
+                    .find(&format!("__rewrite_throw_fx_{slot}_{}", kind.index()))
             })
             .find(|id| !data.patches.iter().any(|p| p.fx == *id));
         if let Some(fx) = fx {
@@ -363,25 +514,32 @@ pub fn tick(
                 started,
             };
             data.patches.push(Patch {
-                kind: shot.kind,
+                kind: kind,
                 position,
-                left: match shot.kind {
+                left: match kind {
                     Kind::Molotov => 15.,
                     Kind::Pipe => 2.,
                     Kind::Bile => 20.,
+                    Kind::Launcher => 2.,
                 },
                 fx,
             });
         }
-        sounds.play(
-            match shot.kind {
-                Kind::Molotov => "GlassBottle.ImpactHard",
-                Kind::Pipe => "BaseGrenade.Explode",
-                Kind::Bile => "CedaJar.Explode",
-            },
-            Some(position),
-        );
-        if shot.kind == Kind::Bile {
+        if prop && kind == Kind::Pipe {
+            sounds.play("PropaneTank.Burst", Some(position));
+        }
+        if !prop || kind != Kind::Molotov {
+            sounds.play(
+                match kind {
+                    Kind::Molotov => "GlassBottle.ImpactHard",
+                    Kind::Pipe => "BaseGrenade.Explode",
+                    Kind::Bile => "CedaJar.Explode",
+                    Kind::Launcher => "GrenadeLauncher.Explode",
+                },
+                Some(position),
+            );
+        }
+        if kind == Kind::Bile {
             if let Some(id) = victim {
                 if enemies.get(id).is_ok_and(|(_, _, e)| {
                     crate::infected_population::Kind::model(&e.model)
@@ -391,11 +549,15 @@ pub fn tick(
                 }
             }
         }
-        if shot.kind == Kind::Pipe {
+        if matches!(kind, Kind::Pipe | Kind::Launcher) {
+            let launcher = kind == Kind::Launcher;
+            let radius = if launcher { LAUNCHER_RADIUS } else { 8.9 };
+            let stumble = if launcher { LAUNCHER_STUMBLE } else { radius };
+            let peak = if launcher { 400. } else { 250. };
             for (id, t, mut enemy) in &mut enemies {
                 let distance = t.translation.distance(position);
                 if enemy.health > 0.
-                    && distance < 8.9
+                    && distance < stumble
                     && collision
                         .trace(
                             position + Vec3::Y * 0.15,
@@ -405,7 +567,15 @@ pub fn tick(
                         .fraction
                         >= 0.99
                 {
-                    enemy.health -= 250. * (1. - distance / 8.9);
+                    enemy.health -= peak * (1. - distance / radius).max(0.)
+                        + if launcher {
+                            (1. - distance / stumble).max(0.)
+                        } else {
+                            0.
+                        };
+                    if launcher && upgraded_round == Some(crate::upgrades::Kind::Incendiary) {
+                        commands.entity(id).insert(crate::upgrades::Burn(4.));
+                    }
                     // Only the player throws (bots carry no grenades yet).
                     crate::game_ui::kill_feed::hit(id, crate::game_ui::kill_feed::Killer::Player);
                     enemy.reaction = 2;
@@ -422,10 +592,18 @@ pub fn tick(
                         if let Some(impacts) = impacts.as_mut() {
                             impacts.gore.push(crate::infected_gore::Hit {
                                 damage_force_source: None,
-                                entity: id, position: t.translation + Vec3::Y, direction: (t.translation - position).normalize_or_zero(),
-                                box_index: 0, cause: crate::infected_death::Cause::Explosion, distance,
-                                damage_type: crate::infected_gore::DMG_BLAST, sniper: false, swing: None,
-                                back: false, decapitates: false, seed: id.to_bits(),
+                                entity: id,
+                                position: t.translation + Vec3::Y,
+                                direction: (t.translation - position).normalize_or_zero(),
+                                box_index: 0,
+                                cause: crate::infected_death::Cause::Explosion,
+                                distance,
+                                damage_type: crate::infected_gore::DMG_BLAST,
+                                sniper: false,
+                                swing: None,
+                                back: false,
+                                decapitates: false,
+                                seed: id.to_bits(),
                             });
                         }
                     }
@@ -435,16 +613,28 @@ pub fn tick(
             for id in ids {
                 if let Some((lo, hi)) = logic.bounds(id) {
                     let d = ((lo + hi) * 0.5).distance(position);
-                    if d < 8.9 {
+                    if d < radius
+                        && (!launcher
+                            || collision
+                                .trace(position + Vec3::Y * 0.15, (lo + hi) * 0.5, Vec3::ZERO)
+                                .fraction
+                                >= 0.99)
+                    {
                         logic
                             .world
-                            .damage_entity(id, 250. * (1. - d / 8.9), DamageKind::Blast);
+                            .damage_entity(id, peak * (1. - d / radius), DamageKind::Blast);
                     }
                 }
             }
             let d = body.feet.distance(position);
-            if d < 8.9 {
-                state.damage(50. * (1. - d / 8.9));
+            if d < radius
+                && (!launcher
+                    || collision
+                        .trace(position + Vec3::Y * 0.15, body.feet + Vec3::Y, Vec3::ZERO)
+                        .fraction
+                        >= 0.99)
+            {
+                state.damage(50. * (1. - d / radius));
             }
         }
     }
@@ -504,6 +694,30 @@ mod tests {
             Vec3::X * 2.
         );
         assert!(data.attraction(Vec3::ZERO, actor, true, true).is_none());
+    }
+    #[test]
+    fn launcher_sweeps_through_crossed_actor_and_stops_at_world_first() {
+        let id = Entity::from_bits(1);
+        let mut velocity = Vec3::Z * (1200. * UNIT);
+        let (position, hit, victim) = launcher_step(
+            &Collision::default(),
+            Vec3::Y,
+            &mut velocity,
+            0.1,
+            [(id, Vec3::Z * 1.5)].into_iter(),
+        );
+        assert!(hit && position.z < 1.5);
+        assert_eq!(victim, Some(id));
+        let mut downward = -Vec3::Y * (1200. * UNIT);
+        let (position, hit, victim) = launcher_step(
+            &Collision::test_floor(),
+            Vec3::Y,
+            &mut downward,
+            0.1,
+            [(id, -Vec3::Y * 2.)].into_iter(),
+        );
+        assert!(hit && position.y >= 0.);
+        assert_eq!(victim, None);
     }
     #[test]
     fn swept_throw_bounces_and_free_fall_is_step_rate_independent() {

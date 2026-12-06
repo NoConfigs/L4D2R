@@ -14,6 +14,23 @@ pub struct Stock {
 pub struct Dropped(pub Option<Gun>);
 #[derive(Component)]
 pub(crate) struct DropHull(pub Vec3);
+#[derive(Component)]
+pub(crate) struct DroppedCanister {
+    pub kind: crate::projectiles::Kind,
+    pub health: f32,
+}
+impl DroppedCanister {
+    fn new(class: &str) -> Option<Self> {
+        Some(Self {
+            kind: match class {
+                "weapon_gascan" => crate::projectiles::Kind::Molotov,
+                "weapon_propanetank" => crate::projectiles::Kind::Pipe,
+                _ => return None,
+            },
+            health: 20.,
+        })
+    }
+}
 #[derive(Component, Clone, Copy)]
 pub struct PickupPlacement(pub Vec3);
 #[derive(Component)]
@@ -29,6 +46,24 @@ pub fn pickup_active(
     logic: Option<&crate::l4d2r_cinematic::MapLogic>,
 ) -> bool {
     binding.is_none_or(|b| logic.is_some_and(|l| l.world.ents.get(b.0).is_some_and(|e| e.alive)))
+}
+/// Physical canisters share one pose between their renderer, their
+/// collision proxy and the hand-use query.
+pub(crate) fn physical_pickup(logic: &crate::l4d2r_cinematic::MapLogic, id: usize) -> bool {
+    logic.world.ents.get(id).is_some_and(|entity| {
+        entity.me.classname.starts_with("prop_physics")
+            && entity.me.mdl.as_deref().and_then(crate::source_breakables::explosive_kind).is_some()
+    })
+}
+pub(crate) fn current_pickup_center(
+    pickup: &Pickup,
+    binding: Option<&PickupMapEntity>,
+    logic: Option<&crate::l4d2r_cinematic::MapLogic>,
+) -> Vec3 {
+    logic.zip(binding)
+        .filter(|(logic, binding)| physical_pickup(logic, binding.0))
+        .and_then(|(logic, binding)| logic.bounds(binding.0))
+        .map_or(pickup.origin, |(lo, hi)| (lo + hi) * 0.5)
 }
 /// Long melee pickups are authored leaning against scenery. Preserve that
 /// pose instead of dropping their pivot onto a different collision surface.
@@ -132,6 +167,9 @@ pub fn drop_item(
             Visibility::Inherited,
         ))
         .id();
+    if let Some(canister) = DroppedCanister::new(class) {
+        commands.entity(root).insert(canister);
+    }
     if let Some(handles) = rules
         .weapons
         .get(class)

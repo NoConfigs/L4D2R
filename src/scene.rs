@@ -53,6 +53,9 @@ pub fn pickup_class(
         if let Some(model) = e.get("model") {
             match model.replace('\\', "/").to_ascii_lowercase().as_str() {
                 "models/props_junk/gascan001a.mdl" => return Some("weapon_gascan".into()),
+                "models/props_junk/propanecanister001a.mdl" => {
+                    return Some("weapon_propanetank".into());
+                }
                 "models/w_models/weapons/w_cola.mdl" => return Some("weapon_cola_bottles".into()),
                 _ => {}
             }

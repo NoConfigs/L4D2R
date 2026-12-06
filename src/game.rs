@@ -680,6 +680,8 @@ pub(crate) fn prepare(
         "weapon_rifle_sg552",
         "weapon_sniper_awp",
         "weapon_sniper_scout",
+        "weapon_rifle_m60",
+        "weapon_grenade_launcher",
         "weapon_first_aid_kit",
         "weapon_pain_pills",
         "weapon_adrenaline",
@@ -689,6 +691,7 @@ pub(crate) fn prepare(
         "weapon_vomitjar",
         "weapon_gascan",
         "weapon_cola_bottles",
+        "weapon_propanetank",
         "weapon_upgradepack_incendiary",
         "weapon_upgradepack_explosive",
     ] {
@@ -844,6 +847,9 @@ pub(crate) fn prepare(
     native_director.flow_start(spawn);
     // Rotating doors are posed once at scene load (scene.rs posed_prop_keys,
     // "closed"/"idle"); posing them again here laid metal_door_112 on its side.
+    if weapons.contains_key("weapon_grenade_launcher") {
+        scene.add_models(root, &[crate::projectiles::LAUNCHER_ROUND_MODEL.into()])?;
+    }
     for weapon in weapons.values_mut() {
         scene.add_models(root, &[weapon.model.clone()])?;
         if !weapon.player_model.is_empty() {
@@ -1120,7 +1126,11 @@ pub(crate) fn prepare(
                 upgraded_rounds: 0,
                 class: class.clone(),
                 ammo: weapon.clip,
-                reserve: 100,
+                reserve: if weapon.is_m60() || weapon.is_grenade_launcher() {
+                    weapon.reserve_capacity()
+                } else {
+                    100
+                },
             };
             if weapon.throwable() {
                 initial.throwable = Some(class.clone());
@@ -2040,7 +2050,15 @@ fn initialize(
                 }
             }
         }
-        let placed = crate::loot::spawn_position(&collision, class, *origin, lo, hi);
+        // The map physics body already settles to the support, so applying
+        // an independent render-only drop offset clips the model and leaves
+        // its usable/shootable locations apart.
+        let physical = crate::loot::physical_pickup(&logic, *map_id);
+        let placed = if physical {
+            *origin
+        } else {
+            crate::loot::spawn_position(&collision, class, *origin, lo, hi)
+        };
         let offset = crate::loot::PickupPlacement(placed - *origin);
         if std::env::args().any(|a| a == "--audit-pickup-placement") {
             println!(
@@ -3186,11 +3204,12 @@ fn interact(
                 || p.class == "weapon_adrenaline" && s.adrenaline
                 || p.class == "weapon_defibrillator" && s.defibrillator)
         })
-        .filter_map(|(entity, p, _)| {
-            pickup_aim_score(eye, forward, p.origin).map(|score| (entity, p, score))
+        .filter_map(|(entity, p, binding)| {
+            let position = crate::loot::current_pickup_center(p, binding, cinematic.as_deref());
+            pickup_aim_score(eye, forward, position).map(|score| (entity, p, score, position))
         })
-        .filter(|(entity, p, _)| {
-            let target = p.origin + Vec3::Y * 0.12;
+        .filter(|(entity, _, _, position)| {
+            let target = *position + Vec3::Y * 0.12;
             let binding = pickups.get(*entity).ok().and_then(|(_, _, b)| b);
             // Items inside a prop (medical cabinets) ignore that prop.
             let owner = binding.map(|b| b.0).or_else(|| inside.get(*entity).ok().map(|i| i.0));
@@ -3203,7 +3222,7 @@ fn interact(
                 >= 0.99
         })
         .max_by(|a, b| a.2.total_cmp(&b.2))
-        .map(|(entity, p, _)| (entity, p));
+        .map(|(entity, p, _, _)| (entity, p));
     if s.carried.is_none() {
     s.hint = nearest
         .map(|(_, p)| {
@@ -3344,7 +3363,7 @@ fn interact(
                     s.slot = 4;
                     true
                 }
-                "weapon_gascan" | "weapon_cola_bottles" => {
+                "weapon_gascan" | "weapon_propanetank" | "weapon_cola_bottles" => {
                     if s.carried.is_some() {
                         false
                     } else {
@@ -3558,8 +3577,13 @@ pub(crate) fn combat(
     mut hit_audit: Option<ResMut<crate::studio_hitboxes::Audit>>,
     damage_session: Option<Res<crate::campaign_settings::SessionSettings>>,
     mut upgrade_fx: Option<ResMut<crate::upgrades::Effects>>,
-    mut squad: Option<ResMut<Squad>>,
+    targets: (
+        Option<ResMut<Squad>>,
+        Option<Res<viewer::RenderModels>>,
+        Query<(Entity, &Pickup, &crate::loot::DropHull, &mut crate::loot::DroppedCanister), Without<Taken>>,
+    ),
 ) {
+    let (mut squad, models, mut canisters) = targets;
     let _timing = crate::performance::scope("game::combat");
     if s.infected
         || s.paused
@@ -3770,6 +3794,14 @@ pub(crate) fn combat(
         }
         return;
     }
+    if weapon.is_grenade_launcher() {
+        let upgrade = crate::upgrades::take_round(s.gun_mut());
+        crate::projectiles::launch_grenade(
+            &mut commands, &c, models.as_deref(), origin, rotation, s.shot_serial, upgrade,
+        );
+        s.view_punch += gun_punch(weapon.punch, &body);
+        return;
+    }
     let mut bleeding = std::collections::HashSet::new();
     // Build bone inverses once per attack, shared by every shotgun pellet.
     let hitboxes: std::collections::HashMap<_, _> = enemies
@@ -3798,6 +3830,27 @@ pub(crate) fn combat(
         crate::ballistics::directions_with_upgrade(weapon, rotation, s.shot_serial, cone, laser)
     {
         let trace = c.trace(origin, origin + direction * range, Vec3::ZERO);
+        if !weapon.melee() {
+            // Carried props lose their map body when picked up; a drop now has
+            // its own hit volume and accumulates damage across pellets/shots.
+            let target = canisters
+                .iter()
+                .filter(|(_, _, _, can)| can.health > 0.)
+                .filter_map(|(id, pickup, hull, _)| {
+                    let d = crate::ray_box(origin, direction, pickup.origin - hull.0, pickup.origin + hull.0)?;
+                    (d <= range * trace.fraction).then_some((id, d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((id, d)) = target {
+                if let Ok((_, pickup, _, mut can)) = canisters.get_mut(id) {
+                    can.health -= weapon.damage_at(d);
+                    if can.health <= 0. {
+                        commands.spawn(crate::projectiles::PropReaction(can.kind, pickup.origin));
+                        commands.entity(id).despawn();
+                    }
+                }
+            }
+        }
         if let Some(logic) = cinematic.as_mut() {
             logic.shoot_prop(origin, direction, range, crate::prop_physics::survivor_shot_impulse(weapon.damage), &c);
             logic.shoot_car_alarm(origin, direction, range, &c);
@@ -4066,6 +4119,7 @@ pub(crate) fn combat(
     }
     if !shove {
         s.view_punch += gun_punch(weapon.punch, &body);
+        s.discard_depleted_m60(weapon);
     }
 }
 /// Retail CTerrorGun punch (server 103e8c40; z_gun_vertical_punch 1,

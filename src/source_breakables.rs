@@ -3,6 +3,31 @@ use crate::{binary, kv, source_assets::SourceAssets};
 use l4d2r_game_core::entities::{Durability, EntityWorld, Kind};
 use std::collections::{BTreeMap, HashMap};
 use bevy::prelude::*;
+
+pub(crate) fn explosive_kind(model: &str) -> Option<crate::projectiles::Kind> {
+    match model.rsplit(['/', '\\']).next()? {
+        name if name.eq_ignore_ascii_case("gascan001a.mdl") => Some(crate::projectiles::Kind::Molotov),
+        name if name.eq_ignore_ascii_case("propanecanister001a.mdl") => Some(crate::projectiles::Kind::Pipe),
+        _ => None,
+    }
+}
+
+pub(crate) fn prop_reaction(
+    logic: &crate::l4d2r_cinematic::MapLogic,
+    id: usize,
+) -> Option<crate::projectiles::PropReaction> {
+    let prop = logic.world.ents.get(id)?;
+    if !prop.me.classname.starts_with("prop_physics") {
+        return None;
+    }
+    let kind = explosive_kind(prop.me.mdl.as_deref()?)?;
+    let position = if kind == crate::projectiles::Kind::Pipe {
+        logic.bounds(id).map(|(lo, hi)| (lo + hi) * 0.5)?
+    } else {
+        crate::l4d2r_cinematic::transform(logic.world.world_matrix(id)).translation
+    };
+    Some(crate::projectiles::PropReaction(kind, position))
+}
 use std::sync::Arc;
 
 /// Owned server 100dd510: break sound by brush material enum.
@@ -349,6 +374,63 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld) -> HashMap<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streets_canisters_use_native_health_hulls_and_distinct_reactions() {
+        let root = std::path::Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2",
+        );
+        let path = root.join("left4dead2/maps/c1m2_streets.bsp");
+        if !path.is_file() { return; }
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let mut collision = crate::collision::Collision::load(&path).unwrap();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        for (hammer, expected) in [
+            ("710913", crate::projectiles::Kind::Molotov),
+            ("710933", crate::projectiles::Kind::Pipe),
+        ] {
+            let id = logic.world.find_hammer_id(hammer)[0];
+            assert!(crate::loot::physical_pickup(&logic, id));
+            assert!(logic.prop_shapes.get(&id).is_some_and(|s| !s.is_empty()));
+            let (lo, hi) = logic.bounds(id).unwrap();
+            let center = (lo + hi) * 0.5;
+            let pickup = crate::game::Pickup { class: String::new(), origin: Vec3::ZERO };
+            let binding = crate::loot::PickupMapEntity(id);
+            assert_eq!(crate::loot::current_pickup_center(&pickup, Some(&binding), Some(&logic)), center);
+            let original = logic.world.ents[id].me.origin;
+            logic.world.ents[id].me.origin.x += 16.;
+            let moved = crate::loot::current_pickup_center(&pickup, Some(&binding), Some(&logic));
+            assert!((moved - center - Vec3::X * (16. * crate::collision::UNIT)).length() < 1e-4);
+            logic.world.ents[id].me.origin = original;
+            assert_eq!(logic.world.durability[&id].health, 20.);
+            assert!(!logic.world.damage_entity(id, 99., l4d2r_game_core::entities::DamageKind::Club));
+            // Use the live model hull and the normal gun trace, not an entity-
+            // damage shortcut. Aim from whichever side the map leaves clear.
+            let ray = [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y]
+                .into_iter()
+                .find_map(|axis| {
+                    let eye = center + axis * 0.75;
+                    let direction = -axis;
+                    let distance = logic.breakable_hit_distance(id, eye, direction, 1.)?;
+                    let hit = collision.prop_trace(id, eye, eye + direction * distance, Vec3::ZERO);
+                    (!hit.start_solid && (1. - hit.fraction) * distance <= 0.002)
+                        .then_some((eye, direction, distance))
+                }).expect("canister has an unobstructed native hull");
+            let (eye, direction, distance) = ray;
+            let shot = |logic: &mut crate::l4d2r_cinematic::MapLogic, damage| {
+                let hit = logic.shoot_breakable(eye, direction, distance + 0.01, damage,
+                    l4d2r_game_core::entities::DamageKind::Bullet, &collision).unwrap();
+                assert!((hit - distance).abs() < 0.01);
+            };
+            shot(&mut logic, 19.);
+            assert!(logic.world.ents[id].alive);
+            shot(&mut logic, 1.);
+            assert!(!logic.world.ents[id].alive);
+            assert_eq!(logic.world.events.iter().filter(|event| matches!(event,
+                l4d2r_game_core::entities::EntEvent::Broken { ent } if *ent == id)).count(), 1);
+            assert_eq!(prop_reaction(&logic, id).unwrap().0, expected);
+        }
+    }
+
     #[test]
     fn damaged_hotel_door_and_fragments_use_upright_authored_pose() {
         let root=std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");

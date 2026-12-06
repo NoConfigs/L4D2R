@@ -1043,11 +1043,19 @@ impl MapLogic {
             })
             .filter_map(|(id, _)| {
                 let distance = self.breakable_hit_distance(id, eye, forward, range)?;
-                if distance <= wall + 0.1 && distance <= range {
-                    Some((id, distance))
-                } else {
-                    None
+                if distance > wall + 0.1 || distance > range {
+                    return None;
                 }
+                // The usual trace can stop at the target collider's skin.
+                // Ignore only this canister on a second trace, so that skin
+                // tolerance does not let a shot through an intervening wall.
+                if crate::loot::physical_pickup(self, id) {
+                    let hit = collision.prop_trace(id, eye, eye + forward * distance, Vec3::ZERO);
+                    if hit.start_solid || (1. - hit.fraction) * distance > 0.002 {
+                        return None;
+                    }
+                }
+                Some((id, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((id, distance)) = target {
@@ -1089,13 +1097,17 @@ impl MapLogic {
                     return None;
                 }
                 let distance = self.breakable_hit_distance(id, eye, direction, range)?;
-                (distance <= range && distance <= wall + 0.08).then_some((
-                    id,
-                    distance,
-                    self.physics.center_world(id,&self.world).unwrap_or((lo+hi)*0.5),
-                ))
+                (distance <= range && distance <= wall + 0.08).then_some((id, distance, lo, hi))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
+            .filter(|&(id, distance, _, _)| {
+                let hit = collision.prop_trace(id, eye, eye + direction * distance, Vec3::ZERO);
+                !hit.start_solid && (1. - hit.fraction) * distance <= 0.002
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(id, distance, lo, hi)| {
+                let center = self.physics.center_world(id, &self.world).unwrap_or((lo + hi) * 0.5);
+                (id, distance, center)
+            });
         if let Some((id, distance, center)) = target {
             self.physics
                 .impulse(id, direction, impulse, eye + direction * distance - center);
@@ -1724,6 +1736,10 @@ pub fn tick(
     }
     for event in &logic.world.events {
         if let l4d2r_game_core::entities::EntEvent::Broken { ent } = event {
+            if let Some(reaction) = crate::source_breakables::prop_reaction(&logic, *ent) {
+                commands.spawn(reaction);
+                continue;
+            }
             if let Some(d) = logic.world.durability.get(ent) {
                 if d.sound.is_empty() { continue; }
                 let p = logic.world.world_matrix(*ent).w_axis.truncate();

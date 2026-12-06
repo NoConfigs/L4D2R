@@ -245,6 +245,12 @@ impl Weapon {
         }
         Ok(weapon)
     }
+    pub(crate) fn is_m60(&self) -> bool {
+        self.class == "weapon_rifle_m60"
+    }
+    pub(crate) fn is_grenade_launcher(&self) -> bool {
+        self.class == "weapon_grenade_launcher"
+    }
     pub fn melee(&self) -> bool {
         self.class.starts_with("weapon_melee_")
     }
@@ -328,6 +334,7 @@ impl Weapon {
             "weapon_hunting_rifle" => 150,
             "weapon_sniper_military" | "weapon_sniper_awp" | "weapon_sniper_scout" => 180,
             "weapon_grenade_launcher" => 30,
+            "weapon_rifle_m60" => 0,
             class if class.starts_with("weapon_rifle") => 360,
             _ => 0,
         }
@@ -825,7 +832,18 @@ impl Match {
         self.reload_phase = 0;
         true
     }
+    pub(crate) fn discard_depleted_m60(&mut self, weapon: &Weapon) {
+        if self.slot == 1 && weapon.is_m60() && self.gun().ammo == 0
+            && !crate::game_modes::infinite_primary_ammo()
+        {
+            self.primary = None;
+            self.slot = 2;
+        }
+    }
     pub fn begin_reload(&mut self, weapon: &Weapon) {
+        if weapon.is_m60() {
+            return;
+        }
         self.reload_empty = self.gun().ammo == 0;
         // Retail rifle/SMG probes: magazine rounds return to reserve at reload
         // start, leaving clip=0 until refill. Shell reloads retain their rounds.

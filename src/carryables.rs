@@ -219,7 +219,15 @@ pub fn update(
     for (entity, mut transform, mut pickup, mut flight, hull) in &mut drops {
         let center = pickup.origin - transform.translation;
         if let Some(start) = flight.start.take() {
-            transform.translation = start;
+            // A toss beside a wall must not teleport the hull to the other
+            // side or start it inside the wall. The drop placement is the
+            // fallback when there is no clear sweep to the release point.
+            let from = transform.translation + center;
+            let delta = start + center - from;
+            let hit = collision.trace(from, from + delta, hull.0);
+            if !hit.start_solid {
+                transform.translation += delta * hit.fraction;
+            }
         }
         flight.age += dt;
         flight.velocity.y -= 800. * crate::collision::UNIT * dt;
