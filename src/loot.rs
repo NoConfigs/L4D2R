@@ -350,6 +350,95 @@ pub fn place_item(
     }
     root
 }
+/// CWeaponCSBase::CanWeaponBeAbsorbedBySpawn: primaries, pistols and
+/// grenades, except the chainsaw, grenade launcher and M60 (their own
+/// overrides return false).
+pub fn absorbable(class: &str) -> bool {
+    match class {
+        "weapon_grenade_launcher" | "weapon_rifle_m60" | "weapon_chainsaw" => false,
+        "weapon_pistol" | "weapon_pistol_magnum" => true,
+        "weapon_molotov" | "weapon_pipe_bomb" | "weapon_vomitjar" => true,
+        c => {
+            c.starts_with("weapon_smg")
+                || c.starts_with("weapon_rifle")
+                || c.contains("shotgun")
+                || c == "weapon_hunting_rifle"
+                || c.starts_with("weapon_sniper_")
+        }
+    }
+}
+fn grenade(class: &str) -> bool {
+    matches!(class, "weapon_molotov" | "weapon_pipe_bomb" | "weapon_vomitjar")
+}
+/// SF_ITEM_ABSORB_ALL_WEAPONS.
+const ABSORB_ALL: i32 = 0x4;
+/// CCSPlayer::CSWeaponDrop / CPistol::Drop: a dropped weapon is absorbed by
+/// the first weapon spawn (map order) of its type within 200 units of
+/// `center` that accepts it (CWeaponSpawn::AbsorbWeapon). Returns whether
+/// it was absorbed instead of dropped.
+pub fn absorb(
+    commands: &mut Commands,
+    class: &str,
+    gun: Option<&Gun>,
+    center: Vec3,
+    spawns: &Query<(Entity, &Pickup, &PickupMapEntity), With<Stock>>,
+    stocks: &mut Query<&mut Stock>,
+    logic: Option<&crate::l4d2r_cinematic::MapLogic>,
+    rendered: &Query<(Entity, &Name, &Transform, Option<&PickupOwner>), Without<Pickup>>,
+) -> bool {
+    use crate::collision::UNIT;
+    let Some(logic) = logic else { return false };
+    if !absorbable(class) {
+        return false;
+    }
+    let upgraded = gun.is_some_and(|g| g.laser || g.ammo_upgrade.is_some() || g.upgraded_rounds > 0);
+    let mut candidates: Vec<_> = spawns.iter().collect();
+    candidates.sort_by_key(|(_, _, map)| map.0);
+    for (entity, pickup, map) in candidates {
+        let Some(ent) = logic.world.ents.get(map.0) else { continue };
+        let classname = ent.me.classname.as_str();
+        if !(classname.ends_with("_spawn") && classname.starts_with("weapon_"))
+            || matches!(classname, "weapon_melee_spawn" | "weapon_scavenge_item_spawn" | "weapon_ammo_spawn")
+        {
+            continue;
+        }
+        let flags = ent.me.kv_i32("spawnflags").unwrap_or(0);
+        let any = flags & ABSORB_ALL != 0 && !grenade(class);
+        if pickup.class != class && !any {
+            continue;
+        }
+        if pickup.origin.distance_squared(center) >= (200. * UNIT) * (200. * UNIT) {
+            continue;
+        }
+        // AbsorbWeapon.
+        if !any && upgraded {
+            continue;
+        }
+        let Ok(mut stock) = stocks.get_mut(entity) else { continue };
+        if grenade(class) && stock.initial == stock.remaining {
+            continue;
+        }
+        if stock.remaining >= 0 {
+            if stock.remaining == 0 {
+                // Was emptied: show it again.
+                commands.entity(entity).remove::<Taken>().insert(Visibility::Inherited);
+                for (e, name, t, owner) in rendered {
+                    if owner.is_some_and(|owner| owner.0 == entity)
+                        || (t.translation.distance(pickup.origin) < 0.2
+                            && (name.as_str().starts_with(&format!("{}_spawn", pickup.class))
+                                || name.as_str().starts_with("weapon_spawn")
+                                || name.as_str().starts_with("weapon_item_spawn")))
+                    {
+                        commands.entity(e).remove::<Taken>().insert(Visibility::Inherited);
+                    }
+                }
+            }
+            stock.remaining += 1;
+        }
+        return true;
+    }
+    false
+}
 pub fn consume(
     commands: &mut Commands,
     entity: Entity,

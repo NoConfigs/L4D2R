@@ -18,6 +18,14 @@ Vendored formats and entity/tracing modules live under `vendor/`; native asset f
 
 ## Validation
 
+2026-12-06 physics research: package/native controls live in `vendor/l4d2r-ivp`.
+They do not establish that the playable prop/ragdoll solver uses a complete native
+backend. Current source audit and original-function mappings are recorded in
+RETAIL_PARITY.md and SOURCE_REFERENCE.md. Public/game-side reference source is
+available; internal IVP/VPhysics source was not found. Expanded rotated-hinge
+continuation remains failing. Preserve established performance budgets and require
+native correctness followed by actual game integration and quiet/horde profiling.
+
 
 ## Fidelity boundaries
 

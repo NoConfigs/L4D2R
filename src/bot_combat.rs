@@ -73,6 +73,8 @@ struct Track {
     target: Option<u64>,
     acquired: f32,
     bloom: f32,
+    /// This bot's m_vecPunchAngle pitch in degrees (bots are players).
+    punch: f32,
     recognition_delay: f32,
     listening: bool,
     noises: Vec<Noise>,
@@ -159,6 +161,7 @@ impl Aim {
         t.clock += dt;
         t.listening = false;
         t.bloom = weapon.accuracy.ease(t.bloom, weapon.accuracy.target(true, false, 0., Default::default()), dt);
+        t.punch = crate::game::decay_punch(t.punch, dt);
     }
     pub fn forget(&mut self, index: usize) {
         if let Some(t) = self.0.get_mut(index) {
@@ -202,16 +205,44 @@ impl Aim {
         let cone = self.0[index].bloom.max(target);
         crate::ballistics::directions_with_upgrade(
             weapon,
-            Quat::from_rotation_arc(Vec3::NEG_Z, aim.normalize_or_zero()),
+            // CTerrorGun::FireBullet aims through the punch earlier shots left.
+            Quat::from_rotation_arc(Vec3::NEG_Z, crate::ballistics::punched(aim, self.0[index].punch)),
             serial ^ ((index as u64).wrapping_mul(0x9e3779b97f4a7c15)),
             cone,
             laser,
         )
     }
-    pub fn fired(&mut self, index: usize, weapon: &Weapon) {
+    /// After a shot: SpreadPerShot, then this shot's kick (DoViewPunch runs
+    /// after FireBullet). Bots fire standing on the ground.
+    pub fn fired(&mut self, index: usize, weapon: &Weapon, moving: bool) {
         let t = &mut self.0[index];
         t.bloom = weapon.accuracy.after_shot(t.bloom, false);
+        t.punch += crate::ballistics::kick(weapon.punch, true, false, moving);
     }
+}
+#[cfg(test)]
+#[test]
+fn bot_shots_climb_with_their_own_punch_and_it_decays() {
+    let mut weapon = crate::game_state::tests_weapon();
+    weapon.punch = 2.;
+    let mut aim = Aim::default();
+    aim.advance(0, 0., &weapon);
+    aim.advance(1, 0., &weapon);
+    let level = Vec3::NEG_Z;
+    let before = aim.rays(0, &weapon, level, 1, 0., false)[0];
+    aim.fired(0, &weapon, false);
+    assert_eq!(aim.0[0].punch, 2.);
+    aim.fired(0, &weapon, true);
+    assert_eq!(aim.0[0].punch, 4.5);
+    // Same seed, same spread: the second bot is unaffected, the first one's
+    // shot is raised by its 4.5 degrees of punch.
+    let after = aim.rays(0, &weapon, level, 1, 0., false)[0];
+    let lift = after.y.asin().to_degrees() - before.y.asin().to_degrees();
+    assert!((lift - 4.5).abs() < 0.05, "{lift}");
+    assert_eq!(aim.0[1].punch, 0.);
+    // Decays like the player's: -(2.25 + 20) x 0.1.
+    aim.advance(0, 0.1, &weapon);
+    assert!((aim.0[0].punch - (4.5 - 2.225)).abs() < 1e-5);
 }
 #[cfg(test)]
 #[test]

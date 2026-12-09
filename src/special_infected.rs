@@ -1070,7 +1070,7 @@ pub fn tick(
                         damage += weapon.damage_at(distance);
                     }
                 }
-                bot_aim.fired(index, weapon);
+                bot_aim.fired(index, weapon, false);
                 if damage > 0. {
                     state.damage_short = true;
                     state.damage(damage);

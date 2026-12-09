@@ -694,8 +694,18 @@ pub(crate) fn prepare(
         "weapon_propanetank",
         "weapon_upgradepack_incendiary",
         "weapon_upgradepack_explosive",
+        "weapon_chainsaw",
     ] {
         if let Ok(mut weapon) = Weapon::load(&mut assets, class) {
+            if class == "weapon_chainsaw" {
+                // CChainsaw impulses: chainsaw_damage 100 out to
+                // chainsaw_attack_distance 50, one target, no falloff (the
+                // script's Damage 36 is not used by the impulses).
+                weapon.damage = crate::chainsaw::DAMAGE;
+                weapon.range = crate::chainsaw::ATTACK_DISTANCE * UNIT;
+                weapon.range_modifier = 1.;
+                weapon.pellets = 1;
+            }
             if class == "weapon_gascan" {
                 weapon.view_model.clear();
             }
@@ -1594,6 +1604,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     .init_resource::<crate::l4d2r_cinematic::PlatformRiders>()
     .init_resource::<crate::ledge_hang::Tracker>()
     .init_resource::<crate::rescue_closet::Closets>()
+    .add_systems(Update, crate::chainsaw::audio)
     .add_systems(
         FixedUpdate,
         (
@@ -3114,6 +3125,17 @@ fn timers(
 }
 // Select the item under the player's aim, within Source's short use reach.
 // The tolerance accounts for origins at the bottom of pickup world models.
+/// CCSPlayer::CSWeaponDrop (TERROR): weapons are tossed 48 units behind
+/// WorldSpaceCenter "so they don't clutter the weapon caches", stopped by
+/// walls.
+fn secondary_toss(collision: &Collision, body: &Body) -> Vec3 {
+    let center = body.feet + Vec3::Y * HEIGHT * 0.5;
+    let forward = Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.) * Vec3::NEG_Z;
+    let back = -(forward * Vec3::new(1., 0., 1.)).normalize_or_zero();
+    let end = center + back * 48. * UNIT;
+    let trace = collision.trace(center, end, Vec3::splat(0.05));
+    center + (end - center) * trace.fraction
+}
 pub(crate) fn pickup_aim_score(eye: Vec3, forward: Vec3, origin: Vec3) -> Option<f32> {
     let delta = origin + Vec3::Y * 0.12 - eye;
     let distance = delta.length();
@@ -3149,9 +3171,10 @@ fn interact(
         Option<ResMut<crate::game_audio::Queue>>,
         Option<Res<crate::l4d2r_navigation::Navigation>>,
         Query<&crate::loot::PickupInside>,
+        Query<(Entity, &Pickup, &crate::loot::PickupMapEntity), With<crate::loot::Stock>>,
     ),
 ) {
-    let (mut audio, navigation, inside) = cabinet;
+    let (mut audio, navigation, inside, spawns) = cabinet;
     let _timing = crate::performance::scope("game::interact");
     // Script-spawned scavenge item spawners (c14m2's finale gas cans): their
     // SpawnItem creates a gas can bound to the spawner, whose pickup fires
@@ -3472,8 +3495,11 @@ fn interact(
                                 gun.upgraded_rounds = old.upgraded_rounds;
                             }
                         }
-                        if !weapon.melee() && !weapon.infinite() {
-                            if let Some(old) = s.primary.as_ref().filter(|g| g.class != p.class) {
+                        if !weapon.melee() && !weapon.infinite() && !weapon.chainsaw() {
+                            let center = body.feet + Vec3::Y * HEIGHT * 0.5;
+                            if let Some(old) = s.primary.as_ref().filter(|g| g.class != p.class).filter(|old| {
+                                !crate::loot::absorb(&mut commands, &old.class, Some(old), center, &spawns, &mut stocks, cinematic.as_deref(), &rendered)
+                            }) {
                                 crate::loot::drop_item(
                                     &mut commands,
                                     models.as_deref(),
@@ -3486,9 +3512,29 @@ fn interact(
                                 );
                             }
                         }
-                        if weapon.infinite() || weapon.melee() {
+                        if weapon.infinite() || weapon.melee() || weapon.chainsaw() {
+                            // CTerrorPlayer::BumpWeapon: a second pistol completes
+                            // the pair; anything else drops what holds the slot
+                            // (DropWeaponInSlot -> CSWeaponDrop), and dual pistols
+                            // drop as two (CPistol::Drop).
+                            let old = s.pistol.clone();
+                            let pairs = gun.class == "weapon_pistol" && old.class == "weapon_pistol";
                             if !s.pickup_secondary(gun) {
                                 return;
+                            }
+                            if !pairs {
+                                let toss = secondary_toss(&collision, &body);
+                                let center = body.feet + Vec3::Y * HEIGHT * 0.5;
+                                let (class, count, gun) = if old.class == "weapon_pistol_dual" {
+                                    ("weapon_pistol".to_string(), 2, None)
+                                } else {
+                                    (old.class.clone(), 1, Some(old))
+                                };
+                                for _ in 0..count {
+                                    if !crate::loot::absorb(&mut commands, &class, gun.as_ref(), center, &spawns, &mut stocks, cinematic.as_deref(), &rendered) {
+                                        crate::loot::drop_item(&mut commands, models.as_deref(), mesh_assets.as_deref(), &rules, &collision, &class, toss, gun.clone());
+                                    }
+                                }
                             }
                         } else {
                             s.primary = Some(gun);
@@ -3584,10 +3630,45 @@ pub(crate) fn combat(
         Option<ResMut<Squad>>,
         Option<Res<viewer::RenderModels>>,
         Query<(Entity, &Pickup, &crate::loot::DropHull, &mut crate::loot::DroppedCanister), Without<Taken>>,
+        Res<Time<Fixed>>,
     ),
 ) {
-    let (mut squad, models, mut canisters) = targets;
+    let (mut squad, models, mut canisters, time) = targets;
     let _timing = crate::performance::scope("game::combat");
+    // CChainsaw::ItemPostFrame. Buttons count only where combat below
+    // would act on them.
+    let chainsaw_impulses = {
+        let drawn = s.slot == 2 && s.pistol.class == "weapon_chainsaw" && !s.infected && !s.dead && !s.incap;
+        let able = !s.paused
+            && !(s.pinned && !s.pin_allows_fire)
+            && !s.reviving_teammate()
+            && !cinematic.as_ref().is_some_and(|c| c.active);
+        let infinite = crate::game_modes::infinite_primary_ammo();
+        let mut clip = s.pistol.ammo;
+        let frame = s.chainsaw.frame(drawn, &mut clip, able && input.fire_held, able && input.shove, infinite, time.delta_secs());
+        if drawn {
+            s.pistol.ammo = clip;
+        }
+        if let Some(queue) = sounds.as_mut() {
+            for name in &frame.sounds {
+                queue.play(*name, None);
+            }
+        }
+        if frame.empty {
+            // Dropped (it fades out), a pistol given, next best weapon.
+            s.pistol = crate::game_state::Gun {
+                laser: false,
+                ammo_upgrade: None,
+                upgraded_rounds: 0,
+                class: "weapon_pistol".into(),
+                ammo: rules.pistol.clip,
+                reserve: 0,
+            };
+            s.chainsaw = Default::default();
+            s.slot = if s.primary.is_some() { 1 } else { 2 };
+        }
+        frame.impulses
+    };
     if s.infected
         || s.paused
         || s.dead
@@ -3614,6 +3695,7 @@ pub(crate) fn combat(
     if reload
         && s.slot <= 2
         && !weapon.melee()
+        && !weapon.chainsaw()
         && s.reload <= 0.
         && s.gun().ammo < weapon.clip
         && (weapon.infinite() || s.gun().reserve > 0)
@@ -3662,8 +3744,13 @@ pub(crate) fn combat(
         }
         target.is_some() || (fixed && s.elapsed < std::env::var("L4D2R_AUTOFIRE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) + 1.5)
     };
-    let fire = autofire && s.cooldown <= 0. || std::mem::take(&mut input.fire)
-        || (weapon.automatic() && input.fire_held)
+    let chainsaw = weapon.chainsaw();
+    if chainsaw {
+        input.fire = false;
+    }
+    let fire = chainsaw_impulses > 0
+        || !chainsaw && autofire && s.cooldown <= 0. || !chainsaw && std::mem::take(&mut input.fire)
+        || (!chainsaw && weapon.automatic() && input.fire_held)
         || s.burst_left > 0
         || (std::env::args().any(|a| a == "--capture-muzzle") && s.elapsed > 0.5);
     if fire && weapon.shell_reload() && s.reload > 0. && s.gun().ammo > 0 {
@@ -3695,7 +3782,7 @@ pub(crate) fn combat(
                 crate::special_infected::ai::shove_victim(crate::special_infected::ai::Victim::Bot(i));
             }
         }
-    } else {
+    } else if !chainsaw {
         if !weapon.melee() {
             s.gun_mut().ammo -= 1;
         }
@@ -3825,13 +3912,26 @@ pub(crate) fn combat(
     let laser = s.gun().laser;
     // The shot uses the current spread, then SpreadPerShot is added
     // (CTerrorGun 103e9370 / 103e7090).
-    let cone = if weapon.melee() { 0. } else { s.accuracy_bloom };
-    if !weapon.melee() {
+    let cone = if weapon.melee() || chainsaw { 0. } else { s.accuracy_bloom };
+    if !weapon.melee() && !chainsaw {
         s.accuracy_bloom = weapon.accuracy.after_shot(s.accuracy_bloom, laser);
     }
-    for direction in
-        crate::ballistics::directions_with_upgrade(weapon, rotation, s.shot_serial, cone, laser)
-    {
+    // CTerrorGun::FireBullet aims at eye angles + spread + the punch angle
+    // left by earlier shots; this shot's kick (DoViewPunch) comes after.
+    let aim = gun_aim(&body, s.view_punch);
+    // Chainsaw impulses: GetSwingForward with RandomFloat(-15, 15) of yaw.
+    let directions = if chainsaw && !shove {
+        let seed = s.shot_serial ^ 0x5a17;
+        (0..chainsaw_impulses)
+            .map(|_| {
+                let yaw = s.chainsaw.impulse_yaw(seed).to_radians();
+                Quat::from_euler(EulerRot::YXZ, body.yaw + yaw, body.pitch, 0.) * Vec3::NEG_Z
+            })
+            .collect()
+    } else {
+        crate::ballistics::directions_with_upgrade(weapon, aim, s.shot_serial, cone, laser)
+    };
+    for direction in directions {
         let trace = c.trace(origin, origin + direction * range, Vec3::ZERO);
         if !weapon.melee() {
             // Carried props lose their map body when picked up; a drop now has
@@ -3909,12 +4009,20 @@ pub(crate) fn combat(
         } else {
             weapon.penetration
         };
-        let path = crate::bullet_penetration::walk(
+        let mut path = crate::bullet_penetration::walk(
             penetration,
             range,
             candidates,
             crate::bullet_penetration::world_wall(&c, origin, direction, range),
         );
+        if chainsaw {
+            // One hull trace: the first thing touched, no bullet decals.
+            path.hits.truncate(1);
+            if !path.hits.is_empty() || trace.fraction < 1. {
+                s.chainsaw.cut();
+            }
+            path.marks.clear();
+        }
         let nearest = path.hits.first().map_or(path.end, |h| h.0);
         let target = path.hits.first().map(|h| h.1);
         // Friendly fire: a survivor in front of the first infected or wall takes
@@ -3928,7 +4036,7 @@ pub(crate) fn combat(
                 Some(Difficulty::Advanced) => 0.3,
                 Some(Difficulty::Expert) => 0.5,
                 _ => 0.1,
-            };
+            } * if chainsaw { crate::chainsaw::FRIENDLY_FIRE_SCALE } else { 1. };
             let struck = |p: Vec3, height: f32| {
                 crate::ray_box(origin, direction, p + Vec3::new(-0.35, 0., -0.35), p + Vec3::new(0.35, height, 0.35))
                     .filter(|d| *d > 0.3 && *d < nearest)
@@ -4029,25 +4137,41 @@ pub(crate) fn combat(
                                 crate::infected_gore::Hit::bullet_type(&weapon.class, Some(hit.group as i32))
                             },
                             sniper: crate::infected_gore::Hit::is_sniper(&weapon.class),
-                            swing: None, back: false, decapitates: false, seed: s.shot_serial,
+                            swing: None, back: false, decapitates: false,
+                            seed: if chainsaw { s.chainsaw.impulses } else { s.shot_serial },
                             cause: if special_round == Some(crate::upgrades::Kind::Explosive) { crate::infected_death::Cause::Explosion }
-                                else if weapon.melee() && weapon.damage_flags & 4 != 0 { crate::infected_death::Cause::Slash }
+                                else if chainsaw || weapon.melee() && weapon.damage_flags & 4 != 0 { crate::infected_death::Cause::Slash }
                                 else if weapon.melee() { crate::infected_death::Cause::Blunt }
                                 else if weapon.pellets > 1 { crate::infected_death::Cause::Shotgun }
                                 else { crate::infected_death::Cause::Bullet },
                         });
                     }
                 }
-                let multiplier = if !weapon.melee() && hit_group.is_some_and(|group| group != 1) {
-                    damage_session.as_ref().map_or(1., |s| {
-                        crate::studio_hitboxes::body_damage_factor(s.difficulty)
-                    })
-                } else {
-                    1.
+                // Infected::TraceAttack; no hitgroup is HITGROUP_GENERIC (body).
+                let hit = crate::studio_hitboxes::CommonHit {
+                    head: hit_group == Some(1),
+                    melee: weapon.melee(),
+                    buckshot: weapon.buckshot(),
+                    range: transform.translation.distance(body.feet) / UNIT,
+                    one_shot: crate::studio_hitboxes::OneShot::of(&weapon.class),
+                    kind: crate::infected_population::Kind::model(&enemy.model),
+                    realism: crate::game_modes::realism(),
                 };
-                enemy.health -= weapon.damage_at(nearest) * multiplier;
+                let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
+                enemy.health -= if chainsaw {
+                    // Infected::OnTakeDamage: DMG_CHAINSAW kills any common
+                    // outright; others take the raw impulse.
+                    if enemy.model.contains("/common_") { enemy.health.max(hit.kind.max_health()) } else { crate::chainsaw::DAMAGE }
+                } else {
+                    crate::studio_hitboxes::common_hit_damage(weapon.damage_at(nearest), hit, difficulty)
+                };
+                if chainsaw && s.chainsaw.gore_due() {
+                    if let Some(queue) = sounds.as_mut() {
+                        queue.play("Chainsaw.Gore", Some(origin + direction * nearest));
+                    }
+                }
                 crate::game_ui::kill_feed::hit(entity, crate::game_ui::kill_feed::Killer::Player);
-                if !weapon.melee() && hit_group == Some(1) {
+                if !weapon.melee() && !chainsaw && hit_group == Some(1) {
                     crate::special_infected::witch::head_shot(entity, weapon.damage_at(nearest));
                 }
                 if special_round == Some(crate::upgrades::Kind::Incendiary)
@@ -4085,6 +4209,8 @@ pub(crate) fn combat(
                 if enemy.health <= 0. {
                     let cause = if special_round == Some(crate::upgrades::Kind::Explosive) {
                         crate::infected_death::Cause::Explosion
+                    } else if chainsaw {
+                        crate::infected_death::Cause::Slash
                     } else if weapon.melee() {
                         if weapon.damage_flags & 4 != 0 {
                             crate::infected_death::Cause::Slash
@@ -4120,7 +4246,8 @@ pub(crate) fn combat(
             }
         }
     }
-    if !shove {
+    // CChainsaw is not a CTerrorGun: no DoViewPunch.
+    if !shove && !chainsaw {
         s.view_punch += gun_punch(weapon.punch, &body);
         if s.discard_depleted_m60(weapon) {
             crate::loot::spawn_empty_m60(&mut commands, models.as_deref(), weapon, origin, body.yaw);
@@ -4133,18 +4260,16 @@ pub(crate) fn combat(
 /// x0.9 moving (moving: over 5 units/s).
 pub(crate) fn gun_punch(vertical: f32, body: &Body) -> f32 {
     let moving = body.velocity.xz().length() / UNIT > 5.;
-    vertical
-        * if !body.grounded {
-            2.
-        } else if body.crouched {
-            if moving { 0.9 } else { 0.5 }
-        } else if moving {
-            1.25
-        } else {
-            1.
-        }
+    crate::ballistics::kick(vertical, body.grounded, body.crouched, moving)
 }
-/// Retail punch decay (server 10239310): the punch shrinks by
+/// The rotation a hitscan gun fires along: the eye plus `m_vecPunchAngle`
+/// (`angles += GetPunchAngle()` in CTerrorGun::FireBullet). The grenade
+/// launcher and shoves use the plain eye angles.
+pub(crate) fn gun_aim(body: &Body, view_punch: f32) -> Quat {
+    Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch + view_punch.to_radians(), 0.)
+}
+/// Retail punch decay (CTerrorGameMovement::DecayPunchAngle ->
+/// CCSGameMovement::DecayPunchAngle; server 10239310): the punch shrinks by
 /// (length * 0.5 + punch_angle_decay_rate 20) degrees per second.
 pub(crate) fn decay_punch(punch: f32, dt: f32) -> f32 {
     let length = punch.abs() - (punch.abs() * 0.5 + 20.) * dt;
@@ -5865,7 +5990,7 @@ fn squad_ai(
                     impacts.hits.extend(marks.into_iter().filter(|(p, _, _)| !decal_on_movable(cinematic.as_deref(), *p)));
                 }
                 member.state.gun_mut().ammo -= 1;
-                animation_state.5.fired(index, weapon);
+                animation_state.5.fired(index, weapon, wish.length() / UNIT > 5.);
                 // Bot bullets also hit thrown Tank rocks (z_tank_throw_health).
                 for (ray, reach) in rock_shots {
                     crate::special_infected::tank::shot_at_rocks(origin, ray, reach, weapon.damage_at(reach));
@@ -5908,15 +6033,18 @@ fn squad_ai(
                                 else { crate::infected_death::Cause::Bullet },
                         });
                     }
-                    let multiplier = if group == 1 {
-                        1.
-                    } else {
-                        animation_state.2.as_ref().map_or(1., |s| {
-                            crate::studio_hitboxes::body_damage_factor(s.difficulty)
-                        })
+                    let common = crate::studio_hitboxes::CommonHit {
+                        head: group == 1,
+                        melee: false,
+                        buckshot: weapon.buckshot(),
+                        range: transform.translation.distance(member.position) / UNIT,
+                        one_shot: crate::studio_hitboxes::OneShot::of(&weapon.class),
+                        kind,
+                        realism: crate::game_modes::realism(),
                     };
+                    let difficulty = animation_state.2.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
                     let hit = damage.entry(id).or_insert((0., point, ray, false));
-                    hit.0 += weapon.damage_at(distance) * multiplier;
+                    hit.0 += crate::studio_hitboxes::common_hit_damage(weapon.damage_at(distance), common, difficulty);
                     hit.3 |= group == 1;
                 }
                 for (id, (damage, point, ray, head)) in damage {
@@ -6361,11 +6489,18 @@ fn enemy_ai(
             .map(|(i, m)| (i, m.position));
         // Boomer-vomited (IT) survivors within z_notice_it_range draw commons.
         // A vomited survivor player draws commons the same way.
+        // A running chainsaw (IDLE or ACTIVE) calls RushVictim every second:
+        // the same NextBotAttackTheIT, within chainsaw_attract_distance.
+        let chainsaw_rush = matches!(
+            s.chainsaw.state,
+            crate::chainsaw::State::Idle | crate::chainsaw::State::Active
+        ) && body.feet.distance(transform.translation) < crate::chainsaw::ATTRACT_DISTANCE * UNIT;
         let player_it = !s.infected
             && !s.dead
-            && s.vomited > 0.
-            && body.feet.distance(transform.translation)
-                <= crate::special_infected::boomer::NOTICE_IT_RANGE * UNIT;
+            && (s.vomited > 0.
+                && body.feet.distance(transform.translation)
+                    <= crate::special_infected::boomer::NOTICE_IT_RANGE * UNIT
+                || chainsaw_rush);
         let bot = if player_it {
             None
         } else {
@@ -6600,12 +6735,15 @@ fn enemy_ai(
             let origin = transform.translation + Vec3::Y;
             let end = target + Vec3::Y;
             if blow && c.trace(origin, end, Vec3::ZERO).fraction >= 1. {
+                let difficulty = session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
                 if let Some((index, _)) = bot {
-                    squad.0[index]
-                        .state
-                        .common_claw_damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
+                    let member = &mut squad.0[index];
+                    let amount = difficulty.common_hit(member.state.incap, member.state.chainsaw.attacking(), member.aim, transform.translation - member.position);
+                    member.state.common_claw_damage(amount);
                 } else if !s.infected && !s.dead {
-                    s.common_claw_damage(session.as_ref().map_or(2., |s| crate::game_modes::damage_difficulty(s.difficulty).claw()));
+                    let facing = Vec3::new(-body.yaw.sin(), 0., -body.yaw.cos());
+                    let amount = difficulty.common_hit(s.incap, s.chainsaw.attacking(), facing, transform.translation - body.feet);
+                    s.common_claw_damage(amount);
                     if kind == crate::infected_population::Kind::Mud {
                         s.mud_serial = s.mud_serial.wrapping_add(1);
                     }
@@ -7938,6 +8076,241 @@ mod tests {
         input.sample_primary(true, false);
         assert!(!input.fire && input.fire_held, "normal held abilities must still work after the new press");
     }
+    /// Turn the player toward the closest untaken pickup, as a player
+    /// does before pressing use: retail only offers items inside
+    /// z_use_tolerance 0.82 of the view (`pickup_aim_score`).
+    fn face_nearest_pickup(app: &mut App) {
+        let eye = {
+            let mut q = app.world_mut().query::<&Body>();
+            q.single(app.world()).unwrap().feet + Vec3::Y * EYE
+        };
+        let target = {
+            let mut q = app.world_mut().query_filtered::<&Pickup, Without<Taken>>();
+            q.iter(app.world())
+                .map(|p| p.origin + Vec3::Y * 0.12)
+                .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)))
+        };
+        let Some(target) = target else { return };
+        let to = (target - eye).normalize();
+        let mut q = app.world_mut().query::<&mut Body>();
+        let mut body = q.single_mut(app.world_mut()).unwrap();
+        body.yaw = (-to.x).atan2(-to.z);
+        body.pitch = to.y.asin();
+    }
+    #[test]
+    fn chainsaw_starts_up_then_cuts_down_a_common_in_reach_and_burns_fuel() {
+        let (mut app, enemy) = game_app();
+        app.world_mut().get_mut::<Transform>(enemy).unwrap().translation = Vec3::new(0., 0., -0.9);
+        let mut saw = pistol();
+        saw.class = "weapon_chainsaw".into();
+        saw.clip = 30;
+        saw.damage = crate::chainsaw::DAMAGE;
+        saw.range = crate::chainsaw::ATTACK_DISTANCE * UNIT;
+        saw.range_modifier = 1.;
+        app.world_mut().resource_mut::<Rules>().weapons.insert(saw.class.clone(), saw);
+        {
+            let mut s = app.world_mut().resource_mut::<Match>();
+            s.pistol.class = "weapon_chainsaw".into();
+            s.pistol.ammo = 30;
+            s.slot = 2;
+        }
+        app.world_mut().resource_mut::<Input>().fire_held = true;
+        // Start-up (about 2.06 s): no damage, though the trigger is held.
+        for _ in 0..120 {
+            tick(&mut app);
+        }
+        assert_eq!(app.world().get::<Enemy>(enemy).unwrap().health, 50.);
+        assert_eq!(app.world().resource::<Match>().chainsaw.state, crate::chainsaw::State::Startup);
+        for _ in 0..30 {
+            tick(&mut app);
+        }
+        let s = app.world().resource::<Match>();
+        assert!(s.chainsaw.attacking());
+        assert!(app.world().get::<Enemy>(enemy).unwrap().health <= 0., "common in reach not cut down");
+        // Chainsaw impulses are not gunshots: no muzzle/tracer serial, no punch.
+        assert_eq!(s.shot_serial, 0);
+        assert_eq!(s.view_punch, 0.);
+        for _ in 0..120 {
+            tick(&mut app);
+        }
+        assert_eq!(app.world().resource::<Match>().pistol.ammo, 28);
+        app.world_mut().resource_mut::<Input>().fire_held = false;
+        tick(&mut app);
+        assert_eq!(app.world().resource::<Match>().chainsaw.state, crate::chainsaw::State::Idle);
+    }
+    #[test]
+    fn running_chainsaw_draws_wandering_commons_within_500_units() {
+        let (mut app, enemy) = game_app();
+        app.world_mut().get_mut::<Transform>(enemy).unwrap().translation = Vec3::new(0., 0., -400. * UNIT);
+        app.world_mut().entity_mut(enemy).insert(mind::Mind::wanderer(3, None));
+        {
+            let mut s = app.world_mut().resource_mut::<Match>();
+            s.pistol.class = "weapon_chainsaw".into();
+            s.pistol.ammo = 30;
+            s.slot = 2;
+        }
+        for _ in 0..60 {
+            tick(&mut app);
+        }
+        assert!(!app.world().get::<mind::Mind>(enemy).unwrap().attacking(), "start-up does not call RushVictim");
+        for _ in 0..120 {
+            tick(&mut app);
+        }
+        assert!(app.world().get::<mind::Mind>(enemy).unwrap().attacking(), "idling chainsaw should rush the common");
+    }
+    #[test]
+    fn secondary_pickup_drops_the_held_secondary_and_splits_dual_pistols() {
+        for (held, expected) in [
+            ("weapon_pistol_dual", vec!["weapon_pistol", "weapon_pistol"]),
+            ("weapon_pistol", vec!["weapon_pistol"]),
+        ] {
+            let (mut app, enemy) = game_app();
+            app.world_mut().despawn(enemy);
+            let mut axe = pistol();
+            axe.class = "weapon_melee_fireaxe".into();
+            app.world_mut().resource_mut::<Rules>().weapons.insert(axe.class.clone(), axe);
+            app.world_mut().resource_mut::<Match>().pistol.class = held.into();
+            app.world_mut().spawn((
+                Pickup { class: "weapon_melee_fireaxe".into(), origin: Vec3::new(0., 0., -1.2) },
+                Visibility::Inherited,
+            ));
+            face_nearest_pickup(&mut app);
+            app.world_mut().resource_mut::<Input>().use_item = true;
+            tick(&mut app);
+            assert_eq!(app.world().resource::<Match>().pistol.class, "weapon_melee_fireaxe");
+            let drops: Vec<(String, Vec3)> = app
+                .world_mut()
+                .query_filtered::<&Pickup, With<crate::loot::Dropped>>()
+                .iter(app.world())
+                .map(|p| (p.class.clone(), p.origin))
+                .collect();
+            assert_eq!(drops.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), expected, "{held}");
+            // Tossed behind the player (who faces the axe at -Z).
+            assert!(drops.iter().all(|d| d.1.z > 0.5), "{drops:?}");
+        }
+        // A second pistol completes the pair instead of dropping one.
+        let (mut app, enemy) = game_app();
+        app.world_mut().despawn(enemy);
+        app.world_mut().spawn((
+            Pickup { class: "weapon_pistol".into(), origin: Vec3::new(0., 0., -1.2) },
+            Visibility::Inherited,
+        ));
+        face_nearest_pickup(&mut app);
+        app.world_mut().resource_mut::<Input>().use_item = true;
+        tick(&mut app);
+        assert_eq!(app.world().resource::<Match>().pistol.class, "weapon_pistol_dual");
+        assert_eq!(app.world_mut().query_filtered::<&Pickup, With<crate::loot::Dropped>>().iter(app.world()).count(), 0);
+    }
+    /// A lab map logic with one runtime weapon spawn (absorption reads its
+    /// classname and spawnflags; the pickup carries the position).
+    fn logic_with_spawn(classname: &str, flags: i32) -> (crate::l4d2r_cinematic::MapLogic, usize) {
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(
+            std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2"),
+            std::path::Path::new("maps/rewrite_lab.bsp"),
+            false,
+        )
+        .expect("maps/rewrite_lab.bsp fixture");
+        let index = logic.world.ents.len();
+        logic.world.add_runtime_entity(l4d2r_game_core::entities::Ent {
+            me: l4d2r_game_core::mapents::MapEnt {
+                index,
+                classname: classname.into(),
+                targetname: String::new(),
+                origin: l4d2r_math::Vec3::ZERO,
+                angles: l4d2r_math::Vec3::ZERO,
+                mdl: None,
+                brush: None,
+                ent: l4d2_formats::bsp::Entity(vec![
+                    ("classname".into(), classname.into()),
+                    ("spawnflags".into(), flags.to_string()),
+                ]),
+            },
+            conns: vec![],
+            kind: l4d2r_game_core::entities::Kind::None,
+            alive: true,
+            templated: false,
+            parent: None,
+        });
+        (logic, index)
+    }
+    #[test]
+    fn dropped_weapons_are_absorbed_by_a_nearby_spawn_of_their_type() {
+        let rifle_at = Vec3::new(2., 0.5, 0.);
+        for (held, upgraded, spawn_class, flags, absorbed) in [
+            ("weapon_rifle", false, "weapon_rifle_spawn", 0, true),
+            ("weapon_rifle", true, "weapon_rifle_spawn", 0, false),
+            ("weapon_rifle", true, "weapon_spawn", 4, true),
+            ("weapon_rifle_ak47", false, "weapon_rifle_spawn", 0, false),
+        ] {
+            let (mut app, enemy) = game_app();
+            app.world_mut().despawn(enemy);
+            let (logic, map_id) = logic_with_spawn(spawn_class, flags);
+            app.insert_resource(logic);
+            for class in ["weapon_rifle", "weapon_rifle_ak47", "weapon_smg"] {
+                let mut w = pistol();
+                w.class = class.into();
+                w.clip = 50;
+                app.world_mut().resource_mut::<Rules>().weapons.insert(class.into(), w);
+            }
+            // An emptied spawn (taken and hidden).
+            let spawn = app
+                .world_mut()
+                .spawn((
+                    Pickup { class: "weapon_rifle".into(), origin: rifle_at },
+                    crate::loot::PickupMapEntity(map_id),
+                    crate::loot::Stock { initial: 1, remaining: 0 },
+                    Taken,
+                    Visibility::Hidden,
+                ))
+                .id();
+            {
+                let mut s = app.world_mut().resource_mut::<Match>();
+                s.primary = Some(crate::game_state::Gun {
+                    laser: upgraded,
+                    ammo_upgrade: None,
+                    upgraded_rounds: 0,
+                    class: held.into(),
+                    ammo: 10,
+                    reserve: 0,
+                });
+                s.slot = 1;
+            }
+            app.world_mut().spawn((
+                Pickup { class: "weapon_smg".into(), origin: Vec3::new(0., 0., -1.2) },
+                Visibility::Inherited,
+            ));
+            face_nearest_pickup(&mut app);
+            app.world_mut().resource_mut::<Input>().use_item = true;
+            tick(&mut app);
+            assert_eq!(app.world().resource::<Match>().primary.as_ref().unwrap().class, "weapon_smg");
+            let dropped = app
+                .world_mut()
+                .query_filtered::<&Pickup, With<crate::loot::Dropped>>()
+                .iter(app.world())
+                .count();
+            let stock = app.world().get::<crate::loot::Stock>(spawn).unwrap().remaining;
+            let case = format!("{held} upgraded={upgraded} {spawn_class}");
+            assert_eq!(dropped == 0, absorbed, "{case}");
+            assert_eq!(stock, if absorbed { 1 } else { 0 }, "{case}");
+            assert_eq!(app.world().get::<Taken>(spawn).is_none(), absorbed, "{case}");
+        }
+    }
+    #[test]
+    fn empty_chainsaw_is_swapped_for_a_pistol() {
+        let (mut app, enemy) = game_app();
+        app.world_mut().despawn(enemy);
+        {
+            let mut s = app.world_mut().resource_mut::<Match>();
+            s.pistol.class = "weapon_chainsaw".into();
+            s.pistol.ammo = 0;
+            s.slot = 2;
+        }
+        tick(&mut app);
+        let s = app.world().resource::<Match>();
+        assert_eq!(s.pistol.class, "weapon_pistol");
+        assert!(s.pistol.ammo > 0);
+        assert_eq!(s.slot, 2);
+    }
     fn game_app() -> (App, Entity) {
         let mut app = App::new();
         let weapon = pistol();
@@ -8991,6 +9364,7 @@ mod tests {
                 let mut s = app.world_mut().resource_mut::<Match>();
                 s.medkit = false;
             }
+            face_nearest_pickup(&mut app);
             app.world_mut().resource_mut::<Input>().use_item = true;
             tick(&mut app);
             assert!(app.world().resource::<Match>().medkit);
@@ -9009,6 +9383,7 @@ mod tests {
             },
             crate::loot::stock(1),
         ));
+        face_nearest_pickup(&mut app);
         app.world_mut().resource_mut::<Input>().use_item = true;
         tick(&mut app);
         assert!(app.world().resource::<Match>().defibrillator);
@@ -9075,6 +9450,9 @@ mod tests {
         {
             let mut s = app.world_mut().resource_mut::<Match>();
             s.cooldown = 0.;
+            // As if the first shot's kick had decayed; the next shot aims
+            // through any punch still left (CTerrorGun::FireBullet).
+            s.view_punch = 0.;
         }
         app.world_mut().resource_mut::<Input>().fire = true;
         tick(&mut app);
@@ -9317,6 +9695,7 @@ mod tests {
                 Visibility::Inherited,
             ))
             .id();
+        face_nearest_pickup(&mut app);
         app.world_mut().resource_mut::<Input>().use_item = true;
         tick(&mut app);
         assert_eq!(
@@ -9384,6 +9763,7 @@ mod tests {
                 Visibility::Inherited,
             ))
             .id();
+        face_nearest_pickup(&mut app);
         app.world_mut().resource_mut::<Input>().use_item = true;
         tick(&mut app);
         assert!(app.world().resource::<Match>().medkit);
@@ -10465,6 +10845,15 @@ mod tests {
 #[cfg(test)]
 mod punch_tests {
     use super::*;
+    #[test]
+    fn hitscan_aim_includes_the_punch_left_by_earlier_shots() {
+        let mut body = Body::at(Vec3::ZERO);
+        body.pitch = 0.1;
+        let aim = gun_aim(&body, 3.) * Vec3::NEG_Z;
+        let pitch = aim.y.asin();
+        assert!((pitch - (0.1 + 3f32.to_radians())).abs() < 1e-5);
+        assert_eq!(gun_aim(&body, 0.), Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.));
+    }
     #[test]
     fn retail_gun_punch_scales_by_stance_and_decays() {
         let mut body = Body::at(Vec3::ZERO);

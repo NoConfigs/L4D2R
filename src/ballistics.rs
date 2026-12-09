@@ -1,4 +1,4 @@
-//! Authored pellet counts/scatter and distance attenuation; retail spread shape (deterministic local seed).
+//! Authored pellet counts/scatter and distance attenuation; retail spread with Source shared random numbers.
 use crate::game_state::Weapon;
 use bevy::prelude::*;
 #[derive(Clone, Copy, Default)]
@@ -51,6 +51,31 @@ impl Accuracy {
         (spread + self.per_shot * if laser { 0.4 } else { 1. }).min(self.maximum)
     }
 }
+/// `CTerrorGun::DoViewPunch` (z_gun_vertical_punch 1, z_gun_horiz_punch 0):
+/// the pitch kick in degrees, VerticalPunch x2 in the air, x0.5 crouched and
+/// still, x0.9 crouched, x1.25 moving (over 5 units/s), else x1.
+pub fn kick(vertical: f32, grounded: bool, crouched: bool, moving: bool) -> f32 {
+    vertical
+        * if !grounded {
+            2.
+        } else if crouched {
+            if moving { 0.9 } else { 0.5 }
+        } else if moving {
+            1.25
+        } else {
+            1.
+        }
+}
+/// `aim` raised by `punch` degrees of pitch (punch positive kicks up).
+pub fn punched(aim: Vec3, punch: f32) -> Vec3 {
+    let aim = aim.normalize_or_zero();
+    if punch == 0. || aim == Vec3::ZERO {
+        return aim;
+    }
+    let yaw = aim.x.atan2(-aim.z);
+    let pitch = aim.y.clamp(-1., 1.).asin() + punch.to_radians();
+    Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos())
+}
 /// Conditions that raise or lower a gun's spread.
 #[derive(Clone, Copy, Default)]
 pub struct Penalties {
@@ -73,39 +98,57 @@ pub fn directions_with_upgrade(
 ) -> Vec<Vec3> {
     directions_with_spread(weapon, rotation, shot, cone)
 }
-/// Retail shot directions. CTerrorGun (server 103e9370) offsets the aim by
-/// a uniform random pitch and yaw within the current spread; every pellet
-/// shares that aim. In FireBullet (103c7470) the first pellet flies exactly
-/// there and each later one adds a polar offset: a radius uniform in
-/// +-PelletScatterYaw at a uniform angle, with the pitch part scaled by
-/// PelletScatterPitch / PelletScatterYaw.
+/// Retail shot directions, with Source's shared random numbers.
+/// `CTerrorGun::FireBullet` adds `SharedRandomFloat("CTerrorGun::FireBullet
+/// HorizSpread", -spread, spread)` to the eye pitch and the "VertSpread"
+/// draw to the eye yaw (the names are swapped in the original). Every pellet
+/// starts from those angles. In `CTerrorPlayer::FireBullet` the first pellet
+/// flies exactly there; pellet n (additional seed n+1) adds a polar offset:
+/// radius "Spread" in +-PelletScatterYaw at angle "SpreadDir" x 2, the pitch
+/// part scaled by PelletScatterPitch / PelletScatterYaw. Offsets are added to
+/// the absolute angles before `AngleVectors`, so yaw spread narrows when
+/// looking up or down. `shot` stands in for the user command number whose
+/// `random_seed` retail uses (`MD5_PseudoRandom(command) & 0x7fffffff`).
 pub fn directions_with_spread(weapon: &Weapon, rotation: Quat, shot: u64, cone: f32) -> Vec<Vec3> {
-    let mut seed = (shot as u32).wrapping_mul(747796405).wrapping_add(2891336453);
-    let mut random = |lo: f32, hi: f32| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        lo + (seed as f32 / u32::MAX as f32) * (hi - lo)
-    };
-    let (mut pitch, mut yaw) = (0., 0.);
-    if cone > 0. {
-        yaw = random(-cone, cone);
-        pitch = random(-cone, cone);
-    }
+    use crate::shared_random::{command_seed, shared_float};
+    let seed = command_seed(shot as u32);
+    let (eye_pitch, eye_yaw) = source_angles(rotation * Vec3::NEG_Z);
+    let pitch = eye_pitch + shared_float(seed, "CTerrorGun::FireBullet HorizSpread", -cone, cone, 0);
+    let yaw = eye_yaw + shared_float(seed, "CTerrorGun::FireBullet VertSpread", -cone, cone, 0);
     let (scatter_pitch, scatter_yaw) = (weapon.scatter.x, weapon.scatter.y);
-    let ratio = if scatter_pitch != 0. && scatter_yaw != 0. { scatter_pitch / scatter_yaw } else { 1. };
-    (0..weapon.pellets.max(1))
+    let pitch_scale = if scatter_pitch != 0. && scatter_yaw != 0. { scatter_pitch / scatter_yaw } else { 1. };
+    (0..weapon.pellets.max(1) as i32)
         .map(|pellet| {
+            let additional = pellet + 1;
             let (mut p, mut y) = (pitch, yaw);
-            if pellet > 0 && scatter_yaw != 0. {
-                let radius = random(-scatter_yaw, scatter_yaw);
-                let angle = random(0., 180.) * 2. * std::f32::consts::PI / 180.;
-                p += angle.sin() * radius * ratio;
-                y += angle.cos() * radius;
+            if scatter_yaw != 0. && pellet > 0 {
+                let amount = shared_float(seed, "CTerrorPlayer::FireBullet Spread", -scatter_yaw, scatter_yaw, additional);
+                let direction = shared_float(seed, "CTerrorPlayer::FireBullet SpreadDir", 0., 180., additional)
+                    * 2.
+                    * std::f32::consts::PI
+                    / 180.;
+                let (sin, cos) = direction.sin_cos();
+                p += amount * sin * pitch_scale;
+                y += amount * cos;
             }
-            rotation * Quat::from_euler(EulerRot::YXZ, y.to_radians(), p.to_radians(), 0.) * Vec3::NEG_Z
+            source_forward(p, y)
         })
         .collect()
+}
+/// Source pitch/yaw (degrees; pitch positive down) of a world direction.
+/// World axes: Source (x, y, z) = (x, -z, y).
+fn source_angles(forward: Vec3) -> (f32, f32) {
+    let (x, y, z) = (forward.x, -forward.z, forward.y);
+    let yaw = y.atan2(x).to_degrees();
+    let pitch = (-z).atan2((x * x + y * y).sqrt()).to_degrees();
+    (pitch, yaw)
+}
+/// `AngleVectors` forward, back in world axes.
+fn source_forward(pitch: f32, yaw: f32) -> Vec3 {
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (x, y, z) = (cp * cy, cp * sy, -sp);
+    Vec3::new(x, z, -y)
 }
 #[cfg(test)]
 mod tests {
@@ -127,6 +170,35 @@ mod tests {
         assert!((a.after_shot(0., true) - 0.4).abs() < 1e-6);
         // Easing: SpreadDecay x dt of the gap per tick.
         assert!((a.ease(10., 0.4, 0.1) - (10. - 0.5 * 9.6)).abs() < 1e-5);
+    }
+    #[test]
+    fn aim_spread_adds_to_absolute_angles_like_retail() {
+        let w = crate::game_state::tests_weapon();
+        // Looking 60 degrees up, a yaw offset moves the shot by yaw x cos(60).
+        let up = Quat::from_rotation_x(60f32.to_radians());
+        for shot in 0..20 {
+            let ray = directions_with_spread(&w, up, shot, 4.)[0];
+            let (pitch, yaw) = source_angles(ray);
+            let seed = crate::shared_random::command_seed(shot as u32);
+            let h = crate::shared_random::shared_float(seed, "CTerrorGun::FireBullet HorizSpread", -4., 4., 0);
+            let v = crate::shared_random::shared_float(seed, "CTerrorGun::FireBullet VertSpread", -4., 4., 0);
+            assert!((pitch - (-60. + h)).abs() < 1e-3, "{pitch} {h}");
+            assert!((yaw - (90. + v)).abs() < 1e-3, "{yaw} {v}");
+        }
+    }
+    #[test]
+    fn pellets_use_retail_seed_order() {
+        let mut w = crate::game_state::tests_weapon();
+        w.pellets = 3;
+        w.scatter = Vec2::new(2.5, 5.);
+        let rays = directions_with_spread(&w, Quat::IDENTITY, 7, 0.);
+        let seed = crate::shared_random::command_seed(7);
+        let amount = crate::shared_random::shared_float(seed, "CTerrorPlayer::FireBullet Spread", -5., 5., 3);
+        let dir = crate::shared_random::shared_float(seed, "CTerrorPlayer::FireBullet SpreadDir", 0., 180., 3)
+            * 2. * std::f32::consts::PI / 180.;
+        let (pitch, yaw) = source_angles(rays[2]);
+        assert!((pitch - amount * dir.sin() * 0.5).abs() < 1e-3);
+        assert!((yaw - (90. + amount * dir.cos())).abs() < 1e-3);
     }
     #[test]
     fn laser_leaves_the_pellet_pattern_alone() {
@@ -159,7 +231,7 @@ mod tests {
         w.scatter = Vec2::new(5., 10.);
         for shot in 0..50 {
             let rays = directions(&w, Quat::IDENTITY, shot);
-            assert_eq!(rays[0], Vec3::NEG_Z);
+            assert!(rays[0].distance(Vec3::NEG_Z) < 1e-6);
             for r in &rays[1..] {
                 // Yaw within the yaw scatter, pitch within half of it.
                 let yaw = r.x.atan2(-r.z).to_degrees().abs();

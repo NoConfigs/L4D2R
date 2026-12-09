@@ -26,6 +26,77 @@ pub fn body_damage_factor(difficulty: crate::campaign_settings::Difficulty) -> f
     // z_non_head_damage_factor_multiplier (Realism 0.5).
     factor * crate::game_modes::non_head_damage_multiplier()
 }
+/// Ammo flags that guarantee a body shot kills a common (terrorammodef.cpp).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OneShot {
+    None,
+    /// AMMO_ONE_SHOT_COMMON_ALWAYS: AMMO_TYPE_PISTOL_MAGNUM.
+    Always,
+    /// AMMO_ONE_SHOT_COMMON_EXCEPT_REALISM: hunting rifle and
+    /// AMMO_TYPE_SNIPERRIFLE (military, Scout, AWP).
+    ExceptRealism,
+}
+impl OneShot {
+    pub fn of(class: &str) -> Self {
+        match class {
+            "weapon_pistol_magnum" => Self::Always,
+            "weapon_hunting_rifle" | "weapon_sniper_military" | "weapon_sniper_scout"
+            | "weapon_sniper_awp" => Self::ExceptRealism,
+            _ => Self::None,
+        }
+    }
+}
+/// One bullet or pellet hitting a common infected.
+#[derive(Clone, Copy, Debug)]
+pub struct CommonHit {
+    pub head: bool,
+    pub melee: bool,
+    /// DMG_BUCKSHOT: AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN.
+    pub buckshot: bool,
+    /// Infected to attacker, origin to origin, in Source units.
+    pub range: f32,
+    pub one_shot: OneShot,
+    pub kind: crate::infected_population::Kind,
+    pub realism: bool,
+}
+/// The damage `Infected::TraceAttack` passes on for a common:
+/// 1. buckshot within z_shotgun_bonus_damage_range 100 gains
+///    (1 - range/100)^2 x (z_shotgun_bonus_damage_multiplier 5 - 1) x damage;
+/// 2. a non-head, non-melee hit is scaled by z_non_head_damage_factor_<difficulty>
+///    (difficulty +1 under z_use_next_difficulty_damage_factor) and by
+///    z_non_head_damage_factor_multiplier;
+/// 3. then one-shot ammo sets a Fallen Survivor's hit to half its max health
+///    and raises anyone else's to at least their max health.
+pub fn common_hit_damage(
+    damage: f32,
+    hit: CommonHit,
+    difficulty: crate::campaign_settings::Difficulty,
+) -> f32 {
+    const BONUS_RANGE: f32 = 100.;
+    const BONUS_MULTIPLIER: f32 = 5.;
+    let mut damage = damage;
+    if hit.buckshot && hit.range <= BONUS_RANGE {
+        let factor = (1. - hit.range / BONUS_RANGE).powi(2);
+        damage += factor * (damage * (BONUS_MULTIPLIER - 1.));
+    }
+    if !hit.head && !hit.melee {
+        damage *= body_damage_factor(crate::game_modes::damage_difficulty(difficulty));
+        let one_shot = match hit.one_shot {
+            OneShot::Always => true,
+            OneShot::ExceptRealism => !hit.realism,
+            OneShot::None => false,
+        };
+        if one_shot {
+            let max = hit.kind.max_health();
+            if hit.kind == crate::infected_population::Kind::Fallen {
+                damage = ((max as i32) >> 1) as f32;
+            } else if damage < max {
+                damage = max;
+            }
+        }
+    }
+    damage
+}
 impl Boxes {
     pub fn from_pose(sk: &Skeleton, pose: &[XMat], root: &Transform) -> Self {
         let root = XMat::from_cols_array(&root.to_matrix().to_cols_array());
@@ -113,5 +184,52 @@ mod tests {
                 assert!(boxes.trace(origin + Vec3::Y * 3., direction, 10.).is_none());
             }
         }
+    }
+}
+#[cfg(test)]
+mod common_hit_tests {
+    use super::*;
+    use crate::campaign_settings::Difficulty::*;
+    use crate::infected_population::Kind;
+    fn hit() -> CommonHit {
+        CommonHit { head: false, melee: false, buckshot: false, range: 500., one_shot: OneShot::None, kind: Kind::Common, realism: false }
+    }
+    #[test]
+    fn body_shots_use_the_difficulty_factor_and_heads_do_not() {
+        assert_eq!(common_hit_damage(20., hit(), Easy), 40.);
+        assert_eq!(common_hit_damage(20., hit(), Normal), 20.);
+        assert_eq!(common_hit_damage(20., hit(), Advanced), 15.);
+        assert_eq!(common_hit_damage(20., hit(), Expert), 10.);
+        assert_eq!(common_hit_damage(20., CommonHit { head: true, ..hit() }, Expert), 20.);
+        assert_eq!(common_hit_damage(20., CommonHit { melee: true, ..hit() }, Expert), 20.);
+    }
+    #[test]
+    fn point_blank_buckshot_gets_the_quadratic_bonus() {
+        let pellet = CommonHit { buckshot: true, ..hit() };
+        // 0 units: x5. 50 units: +0.25 x 4 = x2. 100 and beyond: none.
+        assert_eq!(common_hit_damage(25., CommonHit { range: 0., ..pellet }, Normal), 125.);
+        assert_eq!(common_hit_damage(25., CommonHit { range: 50., ..pellet }, Normal), 50.);
+        assert_eq!(common_hit_damage(25., CommonHit { range: 100., ..pellet }, Normal), 25.);
+        assert_eq!(common_hit_damage(25., CommonHit { range: 150., ..pellet }, Normal), 25.);
+        // The bonus comes before the body factor (and applies to heads too).
+        assert_eq!(common_hit_damage(25., CommonHit { range: 50., ..pellet }, Expert), 25.);
+        assert_eq!(common_hit_damage(25., CommonHit { range: 50., head: true, ..pellet }, Expert), 50.);
+    }
+    #[test]
+    fn one_shot_ammo_kills_commons_and_halves_the_fallen() {
+        let magnum = CommonHit { one_shot: OneShot::Always, ..hit() };
+        assert_eq!(common_hit_damage(30., magnum, Expert), 50.);
+        assert_eq!(common_hit_damage(80., magnum, Normal), 80.);
+        assert_eq!(common_hit_damage(80., CommonHit { kind: Kind::Fallen, ..magnum }, Normal), 500.);
+        assert_eq!(common_hit_damage(30., CommonHit { kind: Kind::Jimmy, ..magnum }, Normal), 1000.);
+        let sniper = CommonHit { one_shot: OneShot::ExceptRealism, ..hit() };
+        assert_eq!(common_hit_damage(30., sniper, Expert), 50.);
+        assert_eq!(common_hit_damage(30., CommonHit { realism: true, ..sniper }, Expert), 15.);
+        assert_eq!(common_hit_damage(30., CommonHit { realism: true, ..magnum }, Expert), 50.);
+        // Headshots skip the rule entirely.
+        assert_eq!(common_hit_damage(30., CommonHit { head: true, ..magnum }, Expert), 30.);
+        assert_eq!(OneShot::of("weapon_sniper_awp"), OneShot::ExceptRealism);
+        assert_eq!(OneShot::of("weapon_pistol_magnum"), OneShot::Always);
+        assert_eq!(OneShot::of("weapon_rifle"), OneShot::None);
     }
 }

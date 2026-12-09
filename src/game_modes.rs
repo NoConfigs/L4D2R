@@ -434,6 +434,11 @@ pub fn survivor_glows_disabled() -> bool {
 pub fn rescue_disabled() -> bool {
     flag("sv_rescue_disabled")
 }
+/// IsRealismMode: the mode's base is realism (Realism Versus, mutation12,
+/// is based on versus and does not count).
+pub fn realism() -> bool {
+    current().base == Base::Realism
+}
 /// z_non_head_damage_factor_multiplier: body shots on commons.
 pub fn non_head_damage_multiplier() -> f32 {
     value("z_non_head_damage_factor_multiplier").filter(|v| v.is_finite() && *v >= 0.).unwrap_or(1.)
@@ -446,8 +451,8 @@ pub fn head_damage_causes_wounds() -> bool {
 pub fn witch_always_kills() -> bool {
     flag("z_witch_always_kills")
 }
-/// z_use_next_difficulty_damage_factor: infected hit as on the next
-/// difficulty up.
+/// z_use_next_difficulty_damage_factor: body shots on infected are factored
+/// as on the next difficulty up (read only in Infected::TraceAttack).
 pub fn damage_difficulty(d: crate::campaign_settings::Difficulty) -> crate::campaign_settings::Difficulty {
     use crate::campaign_settings::Difficulty::*;
     if !flag("z_use_next_difficulty_damage_factor") {

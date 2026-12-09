@@ -104,7 +104,23 @@ impl Difficulty {
             .into_iter()
             .find(|x| x.name().eq_ignore_ascii_case(s))
     }
-    // Common-infected standing claw damage; complete difficulty rules remain unfinished.
+    // CDirector::GetZombieAttackDamage: 1 point x1/x2/x5/x20 by difficulty
+    // (plain difficulty; z_use_next_difficulty_damage_factor is not read).
+    /// A common's hit on a survivor after CTerrorPlayer::OnTakeDamage_Alive:
+    /// incapacitated, z_attack_incapacitated_damage 10 x
+    /// z_hit_incap_factor_<difficulty> (0.1 on Easy, else 1); standing,
+    /// `claw` x z_hit_from_behind_factor 0.5 when the attacker is behind
+    /// (flat facing . flat direction to attacker < z_hit_from_behind_cosine 0),
+    /// then x z_hit_chainsawer_factor 0.5 while a chainsaw attack is active.
+    /// `facing` and `to_attacker` are world vectors; only x/z count.
+    pub fn common_hit(self, incapacitated: bool, chainsawing: bool, facing: bevy::math::Vec3, to_attacker: bevy::math::Vec3) -> f32 {
+        if incapacitated {
+            return 10. * if self == Self::Easy { 0.1 } else { 1. };
+        }
+        let flat = |v: bevy::math::Vec3| bevy::math::Vec2::new(v.x, v.z).normalize_or_zero();
+        let behind = flat(facing).dot(flat(to_attacker)) < 0.;
+        self.claw() * if behind { 0.5 } else { 1. } * if chainsawing { 0.5 } else { 1. }
+    }
     pub fn claw(self) -> f32 {
         match self {
             Self::Easy => 1.,
@@ -326,5 +342,29 @@ mod tests {
         assert_eq!((s.campaign, s.chapter), (0, 0));
         assert_eq!(s.survivor, Survivor::Coach);
         assert_eq!(s.difficulty, Difficulty::Expert);
+    }
+}
+#[cfg(test)]
+mod common_hit_tests {
+    use super::Difficulty::*;
+    use bevy::math::Vec3;
+    #[test]
+    fn commons_hit_by_difficulty_half_from_behind_and_flat_when_incapacitated() {
+        let ahead = Vec3::NEG_Z;
+        assert_eq!(Easy.common_hit(false, false, Vec3::NEG_Z, ahead), 1.);
+        assert_eq!(Normal.common_hit(false, false, Vec3::NEG_Z, ahead), 2.);
+        assert_eq!(Advanced.common_hit(false, false, Vec3::NEG_Z, ahead), 5.);
+        assert_eq!(Expert.common_hit(false, false, Vec3::NEG_Z, ahead), 20.);
+        assert_eq!(Expert.common_hit(false, false, Vec3::NEG_Z, Vec3::Z), 10.);
+        // Exactly to the side is not "behind" (dot 0 is not below 0).
+        assert_eq!(Expert.common_hit(false, false, Vec3::NEG_Z, Vec3::X), 20.);
+        // Height does not count.
+        assert_eq!(Normal.common_hit(false, false, Vec3::NEG_Z, Vec3::new(0., 5., 0.1)), 1.);
+        assert_eq!(Easy.common_hit(true, false, Vec3::NEG_Z, Vec3::Z), 1.);
+        assert_eq!(Expert.common_hit(true, false, Vec3::NEG_Z, Vec3::Z), 10.);
+        // Chainsawing halves it again, behind or not, but not when down.
+        assert_eq!(Expert.common_hit(false, true, Vec3::NEG_Z, Vec3::NEG_Z), 10.);
+        assert_eq!(Expert.common_hit(false, true, Vec3::NEG_Z, Vec3::Z), 5.);
+        assert_eq!(Normal.common_hit(true, true, Vec3::NEG_Z, Vec3::Z), 10.);
     }
 }

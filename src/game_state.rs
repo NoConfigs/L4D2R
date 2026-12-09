@@ -198,7 +198,8 @@ impl Weapon {
             range: number("Range", if melee.is_some() { 70. } else { 2500. })
                 * crate::collision::UNIT,
             speed: number("MaxPlayerSpeed", 250.) * crate::collision::UNIT,
-            punch: number("VerticalPunch", if melee.is_some() { 0. } else { 2. }),
+            // CTerrorWeaponInfo default m_verticalPunch 1.0 (terrorweapon.cpp).
+            punch: number("VerticalPunch", if melee.is_some() { 0. } else { 1. }),
             model,
             reload_times: [1.7, 0.5, 0.5],
             reload_empty_time: 0.,
@@ -253,6 +254,10 @@ impl Weapon {
     }
     pub fn melee(&self) -> bool {
         self.class.starts_with("weapon_melee_")
+    }
+    /// CChainsaw: a secondary (bucket 1) with its own attack state machine.
+    pub fn chainsaw(&self) -> bool {
+        self.class == "weapon_chainsaw"
     }
     pub fn shell_reload(&self) -> bool {
         self.class.contains("shotgun")
@@ -315,6 +320,13 @@ impl Weapon {
             * self
                 .range_modifier
                 .powf((distance / crate::collision::UNIT / 500.).max(0.))
+    }
+    /// DMG_BUCKSHOT: the weapons on AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN.
+    pub fn buckshot(&self) -> bool {
+        matches!(
+            self.class.as_str(),
+            "weapon_pumpshotgun" | "weapon_shotgun_chrome" | "weapon_autoshotgun" | "weapon_shotgun_spas"
+        )
     }
     pub fn medical(&self) -> bool {
         matches!(
@@ -518,6 +530,8 @@ pub struct Match {
     pub mud_serial: u64,
     /// Seconds left as Boomer "IT" (vomited/biled); see special_infected::boomer.
     pub vomited: f32,
+    /// CChainsaw state (crate::chainsaw).
+    pub chainsaw: crate::chainsaw::Chainsaw,
     /// Seconds left of the client's post-process pills timer (2 s from
     /// pills_used) and healed timer (3 s from heal_success): engine_post.
     pub post_pills: f32,
@@ -607,6 +621,7 @@ impl Match {
             damage_flash: 0.,
             mud_serial: 0,
             vomited: 0.,
+            chainsaw: Default::default(),
             post_pills: 0.,
             post_healed: 0.,
             walk_flag: false,

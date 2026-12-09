@@ -1784,7 +1784,6 @@ unsafe fn public_window_callback_inner(
             use crate::event::WindowEvent::MouseInput;
 
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
-
             update_modifiers(window, userdata);
 
             userdata.send_event(Event::WindowEvent {

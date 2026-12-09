@@ -25,7 +25,10 @@ pub fn run(i:Input<'_>)->Result<Outcome,&'static str>{
         }
     }
     #[cfg(test)]
-    if base.now>8.39&&base.now<8.44{if let Some(path)=std::env::var_os("L4D2R_TRACE_EDGE_SEARCHES"){
+    if let Some(path)=std::env::var_os("L4D2R_TRACE_EDGE_SEARCHES"){
+        let start=std::env::var("L4D2R_TRACE_TIME_MIN").ok().and_then(|v|v.parse::<f64>().ok()).unwrap_or(8.39);
+        let end=std::env::var("L4D2R_TRACE_TIME_MAX").ok().and_then(|v|v.parse::<f64>().ok()).unwrap_or(8.44);
+        if base.now>start&&base.now<end{
         use std::io::Write;
         let row=serde_json::json!({"input":super::describe(&base),"kind":kind,"candidate":(kind!=0).then(||candidate.to_bits()),"searches":searches.iter().map(|s|serde_json::json!({"evaluator":s.evaluator,"target":s.target.to_bits(),"start":s.start.to_bits(),"deadline":s.deadline.to_bits(),"index":s.index,"inverse":s.inverse_bound.to_bits(),"initial":s.initial.to_bits()})).collect::<Vec<_>>()});
         writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap(),"{row}").unwrap();

@@ -16,6 +16,8 @@ mod ivp_joint;
 mod ivp_hinge;
 mod ivp_playtest;
 mod ballistics;
+mod shared_random;
+mod chainsaw;
 mod bot_recovery;
 mod bot_retreat;
 mod bsp;

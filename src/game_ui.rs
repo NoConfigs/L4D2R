@@ -796,13 +796,15 @@ pub fn setup(
     ));
     let bar = commands
         .spawn((
+            // LocalPlayerPanel.res Health 44,56 111x17: HealthPanel::PaintHealthBar
+            // stretches the whole bar texture over the panel.
             Node {
                 overflow: Overflow::clip(),
-                ..hud_rect(44., 55.8, 111., 14.9)
+                ..hud_rect(44., 56., 111., 17.)
             },
             // LocalPlayerPanel_Incap.res Health: 11,54 113x12.
             LocalPart(TeamPartKind::Bar(
-                Node { overflow: Overflow::clip(), ..hud_rect(44., 55.8, 111., 14.9) },
+                Node { overflow: Overflow::clip(), ..hud_rect(44., 56., 111., 17.) },
                 Node { overflow: Overflow::clip(), ..hud_rect(11., 54., 113., 12.) },
             )),
             ChildOf(player),
@@ -1218,13 +1220,20 @@ fn weapon_slot_top(slot: u8, aspect: f32) -> f32 {
         n => secondary + PISTOL_BOX_TALL + xres(2., aspect) + (ITEM_BOX + xres(2., aspect)) * (n - 3) as f32,
     }
 }
-fn window_aspect(windows: &Query<&Window>) -> f32 {
-    windows
+/// The HUD's render target, which is the window in play and an offscreen
+/// image in `--capture-game` runs (where the window has another size).
+type HudTarget<'w, 's> = Query<'w, 's, &'static bevy::ui::ComputedUiRenderTargetInfo>;
+fn hud_size(targets: &HudTarget) -> Vec2 {
+    targets
         .iter()
-        .next()
-        .map(|w| w.width() / w.height())
-        .filter(|a| a.is_finite() && *a > 0.)
-        .unwrap_or(DEFAULT_ASPECT)
+        .map(|t| t.physical_size().as_vec2())
+        .find(|s| s.x > 0. && s.y > 0.)
+        .unwrap_or(Vec2::new(1280., 720.))
+}
+fn window_aspect(targets: &HudTarget) -> f32 {
+    let size = hud_size(targets);
+    let aspect = size.x / size.y;
+    if aspect.is_finite() && aspect > 0. { aspect } else { DEFAULT_ASPECT }
 }
 /// Ammo numbers as `CHudWeaponSelection::Paint` places them: a primary's
 /// clip right-aligned at PrimaryAmmoXPos 22 (the M60 at 26, 7 lower), its
@@ -1233,10 +1242,10 @@ fn window_aspect(windows: &Query<&Window>) -> f32 {
 /// shrink with more digits.
 pub fn weapon_text_layout(
     s: Res<Match>,
-    windows: Query<&Window>,
+    targets: HudTarget,
     mut labels: Query<(&Label, &mut Node, &mut TextFont)>,
 ) {
-    let aspect = window_aspect(&windows);
+    let aspect = window_aspect(&targets);
     let pistol_right = PISTOL_BOX_TALL + xres(1., aspect) + xres(2., aspect);
     let pistol_top = (PISTOL_BOX_TALL - 18.) * 0.5;
     let m60 = s.primary.as_ref().is_some_and(|g| g.class == "weapon_rifle_m60");
@@ -1259,11 +1268,11 @@ pub fn weapon_text_layout(
 pub fn update_frames(
     s: Res<Match>,
     handles: Res<HudImages>,
-    windows: Query<&Window>,
+    targets: HudTarget,
     mut frames: Query<(&InventoryFrame, &mut ImageNode, &mut Node)>,
 ) {
-    let aspect = window_aspect(&windows);
-    let width_px = windows.iter().next().map_or(1280., |w| w.width());
+    let aspect = window_aspect(&targets);
+    let width_px = hud_size(&targets).x;
     for (frame, mut image, mut node) in &mut frames {
         let slot = if frame.0 == 0 {
             if s.primary.is_some() { 1 } else { 2 }
@@ -1376,10 +1385,10 @@ pub fn update(
         ),
     >,
     image_assets: Option<Res<Assets<Image>>>,
-    windows: Query<&Window>,
+    targets: HudTarget,
 ) {
     let _timing = crate::performance::scope("game_ui::update");
-    let aspect = window_aspect(&windows);
+    let aspect = window_aspect(&targets);
     let rows = weapon_rows(&s);
     let shown = displayed_gun(&s);
     let held = rules.weapons.get(&shown.class).unwrap_or(&rules.pistol);

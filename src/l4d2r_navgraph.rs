@@ -118,6 +118,13 @@ impl NavGraph {
             if dz < -64.0 {
                 continue; // area is well above us
             }
+            // CNavMesh::GetNavArea beneathLimit 120: an area on a floor far
+            // below is not "under" an agent standing off a landing's edge
+            // (it searched from the ground floor of a stairwell and found no
+            // route); such positions are off-mesh and use `nearest_areas`.
+            if dz > 120.0 {
+                continue;
+            }
             let score = if dz >= 0.0 { dz } else { -dz * 4.0 };
             if best.map(|b| score < b.0).unwrap_or(true) {
                 best = Some((score, i));

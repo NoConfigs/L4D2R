@@ -31,6 +31,10 @@ pub enum Kind {
     Jimmy,
 }
 impl Kind {
+    /// GetMaxHealth: z_health 50, x20 for Fallen Survivors and Jimmy Gibbs.
+    pub fn max_health(self) -> f32 {
+        if matches!(self, Kind::Fallen | Kind::Jimmy) { 50. * 20. } else { 50. }
+    }
     pub fn model(path: &str) -> Self {
         if path.contains("_ceda") {
             Self::Ceda
@@ -238,11 +242,7 @@ impl Population {
         (self.rng.random_float(0., 1.) < probability).then(|| item.into())
     }
     pub fn health(&self, model: &str) -> f32 {
-        if matches!(Kind::model(model), Kind::Fallen | Kind::Jimmy) {
-            50. * 20.
-        } else {
-            50.
-        }
+        Kind::model(model).max_health()
     }
     pub fn restart(&mut self) {
         self.fallen_after = 0.;
