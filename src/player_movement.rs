@@ -54,21 +54,50 @@ impl Stance {
         (62. - 18. * f) * UNIT
     }
 }
-/// Upright survivor run speed in Source units/sec (server 102c9940):
-/// adrenaline 260, else 220, 150 below survivor_limp_health (40, temporary
-/// health included), 85 on the last point of health of the last life.
+/// Upright survivor run speed in Source units/sec, in the order of
+/// `CTerrorPlayer::GetRunTopSpeed` (sharedterrorplayer.cpp; server 102c9940):
+/// adrenaline 260; on fumes (last point of health of the last life) 85;
+/// wading: the lower of the limp and wade speeds when limping, else the wade
+/// speed; 150 below survivor_limp_health (40, temporary health included);
+/// else 220. `wade` is `Some(wade_speed(..))` while water reaches the feet.
 /// `weapon` is the held weapon's own limit. `server` is an Xbox host's word
-/// for it (it knows things we do not), which replaces the health rules.
-pub fn survivor_run_speed(weapon: f32, health: f32, dying: bool, adrenaline: bool, server: Option<f32>) -> f32 {
-    match server {
+/// for it (it knows things we do not), which replaces these rules.
+pub fn survivor_run_speed(
+    weapon: f32,
+    health: f32,
+    dying: bool,
+    adrenaline: bool,
+    wade: Option<f32>,
+    server: Option<f32>,
+) -> f32 {
+    let limping = health < 40.;
+    match (server, wade) {
         // Only adrenaline runs faster than the weapon allows.
-        Some(speed) if speed > 220. => speed,
-        Some(speed) => weapon.min(speed),
-        None if adrenaline => 260.,
-        None if dying => weapon.min(85.),
-        None if health < 40. => weapon.min(150.),
-        None => weapon.min(220.),
+        (Some(speed), _) if speed > 220. => speed,
+        (Some(speed), _) => weapon.min(speed),
+        (None, _) if adrenaline => 260.,
+        (None, _) if dying => weapon.min(85.),
+        (None, Some(wade)) if limping => weapon.min(wade.min(150.)),
+        (None, Some(wade)) => weapon.min(wade),
+        (None, None) if limping => weapon.min(150.),
+        (None, None) => weapon.min(220.),
     }
+}
+/// SURVIVOR_WADE_SPEED (115), or SURVIVOR_WADE_SPEED_VS (170) when infected
+/// are played by people (terrorshared.h).
+pub fn wade_speed(player_zombies: bool) -> f32 {
+    if player_zombies { 170. } else { 115. }
+}
+/// `CGameMovement::CheckWater` at WL_Feet: water or slime one unit above the
+/// feet at the hull's centre (the same point when incapacitated).
+pub(crate) fn feet_in_water(collision: &crate::collision::Collision, feet: Vec3) -> bool {
+    const MASK_WATER: u32 = 0x10 | 0x20; // CONTENTS_SLIME | CONTENTS_WATER
+    let point = [feet.x / UNIT, -feet.z / UNIT, feet.y / UNIT + 1.];
+    collision.source_point_contents(point, MASK_WATER) & MASK_WATER != 0
+}
+/// The wade speed for a survivor standing at `feet`, if water reaches them.
+pub(crate) fn wading(collision: &crate::collision::Collision, feet: Vec3) -> Option<f32> {
+    feet_in_water(collision, feet).then(|| wade_speed(crate::game_modes::current().player_zombies))
 }
 pub fn horizontal(velocity: Vec3, wish: Vec3, speed: f32, ground: bool, dt: f32) -> Vec3 {
     horizontal_with_acceleration(velocity, wish, speed, speed, ground, dt)
@@ -102,20 +131,37 @@ mod tests {
     use super::*;
     #[test]
     fn survivors_limp_at_150_and_follow_an_xbox_hosts_speed() {
-        let run = |health, dying, adrenaline, server| survivor_run_speed(220., health, dying, adrenaline, server);
+        let run = |health, dying, adrenaline, server| survivor_run_speed(220., health, dying, adrenaline, None, server);
         assert_eq!(run(100., false, false, None), 220.);
         assert_eq!(run(40., false, false, None), 220.);
         assert_eq!(run(39.9, false, false, None), 150.);
         assert_eq!(run(1., true, false, None), 85.);
         assert_eq!(run(1., true, true, None), 260.);
         // A slow weapon stays slow.
-        assert_eq!(survivor_run_speed(100., 100., false, false, None), 100.);
-        assert_eq!(survivor_run_speed(100., 100., false, false, Some(220.)), 100.);
+        assert_eq!(survivor_run_speed(100., 100., false, false, None, None), 100.);
+        assert_eq!(survivor_run_speed(100., 100., false, false, None, Some(220.)), 100.);
         // The host's value replaces ours in both directions.
         assert_eq!(run(100., false, false, Some(150.)), 150.);
         assert_eq!(run(10., false, false, Some(220.)), 220.);
         assert_eq!(run(10., false, false, Some(260.)), 260.);
         assert_eq!(run(100., false, true, Some(220.)), 220.);
+    }
+    #[test]
+    fn wading_survivors_follow_get_run_top_speed_order() {
+        let (coop, versus) = (Some(wade_speed(false)), Some(wade_speed(true)));
+        let run = |health, dying, adrenaline, wade| survivor_run_speed(220., health, dying, adrenaline, wade, None);
+        assert_eq!(run(100., false, false, coop), 115.);
+        assert_eq!(run(100., false, false, versus), 170.);
+        // Limping through water never beats limping on land.
+        assert_eq!(run(30., false, false, coop), 115.);
+        assert_eq!(run(30., false, false, versus), 150.);
+        // Adrenaline and the last point of health come first.
+        assert_eq!(run(30., false, true, coop), 260.);
+        assert_eq!(run(1., true, false, versus), 85.);
+        // A slower weapon still caps the wade.
+        assert_eq!(survivor_run_speed(100., 100., false, false, versus, None), 100.);
+        // An Xbox host's speed replaces the water rule too.
+        assert_eq!(survivor_run_speed(220., 100., false, false, coop, Some(220.)), 220.);
     }
     #[test]
     fn stairs_ease_both_directions_and_reset_for_air_crouch_platforms_and_teleports() {

@@ -1566,6 +1566,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             (
                 game_ui::update,
                 game_ui::update_frames,
+                game_ui::weapon_text_layout,
                 (timed_button::update, crate::progress_bar::update).chain(),
             )
                 .chain(),
@@ -2634,6 +2635,7 @@ pub(crate) fn move_player(
             s.health + s.temporary,
             s.black_white && s.temporary <= 0. && s.health < 2.,
             s.adrenaline_time > 0.,
+            crate::player_movement::wading(&c, body.feet),
             xbox.and_then(|(run, _)| run),
         ) * UNIT;
     }
@@ -4911,16 +4913,21 @@ pub(crate) fn decal_on_movable(logic: Option<&crate::l4d2r_cinematic::MapLogic>,
             && l.bounds(i).is_some_and(|(lo, hi)| (p.cmpge(lo - Vec3::splat(0.02)) & p.cmple(hi + Vec3::splat(0.02))).all())
     })
 }
-fn bot_speed(state: &Match) -> f32 {
-    if state.health + state.temporary < 40. { 150. * UNIT } else { 220. * UNIT }
+/// The human survivor's `CTerrorPlayer::GetRunTopSpeed` rules (bots are
+/// players): adrenaline, fumes, wading and the limp.
+fn bot_speed(state: &Match, wade: Option<f32>) -> f32 {
+    let dying = state.black_white && state.temporary <= 0. && state.health < 2.;
+    crate::player_movement::survivor_run_speed(
+        220., state.health + state.temporary, dying, state.adrenaline_time > 0., wade, None,
+    ) * UNIT
 }
 /// Retail bot movement type (server 1038ed10), the human-following part:
 /// beyond sb_separation_danger_min_range (200) of the human a bot runs;
 /// within sb_separation_range (200) it walks (z_walk_speed 85) while the
 /// human's walk flag is set. Not reproduced: walking when moving away from
 /// its view out of combat, and the threat-exposure walk of a leading bot.
-fn bot_move_speed(state: &Match, human_walking: bool, human_distance: f32) -> f32 {
-    let run = bot_speed(state);
+fn bot_move_speed(state: &Match, wade: Option<f32>, human_walking: bool, human_distance: f32) -> f32 {
+    let run = bot_speed(state, wade);
     if human_walking && human_distance < BOT_WALK_RANGE { run.min(85. * UNIT) } else { run }
 }
 /// Retail 1038ed10: a bot that is not "still" (its still timer, 0x319c,
@@ -5238,6 +5245,8 @@ fn squad_ai(
     // lower indices, which are decided first, the last tick's for the rest.
     intent.resize(squad.0.len(), Vec3::ZERO);
     for (index, member) in squad.0.iter_mut().enumerate() {
+        // CGameMovement::CheckWater before this tick's movement.
+        let bot_wade = crate::player_movement::wading(&c, member.position);
         // Played by someone else (multiplayer): no bot thinking at all.
         if crate::game_state::remote(index) {
             recovery.reset(index);
@@ -5492,7 +5501,7 @@ fn squad_ai(
                         time.elapsed_secs(),
                     )
                 },
-            ) * bot_move_speed(&member.state, s.walk_flag, member.position.distance(body.feet))
+            ) * bot_move_speed(&member.state, bot_wade, s.walk_flag, member.position.distance(body.feet))
         } else {
             Vec3::ZERO
         };
@@ -5515,7 +5524,7 @@ fn squad_ai(
                     .map(|(_, p)| p)
                     .collect();
                 let away = crate::bot_retreat::around(away, member.position, &mates);
-                c.steer(member.position, away, HEIGHT) * bot_move_speed(&member.state, s.walk_flag, member.position.distance(body.feet))
+                c.steer(member.position, away, HEIGHT) * bot_move_speed(&member.state, bot_wade, s.walk_flag, member.position.distance(body.feet))
             }
             None => wish,
         };
@@ -5554,7 +5563,7 @@ fn squad_ai(
                 (travel + crowd).normalize_or(travel) * speed
             } else {
                 let away = survivor_spacing(index, member.position, &ahead).normalize_or_zero();
-                clear_direction(&c, member.position, away) * bot_move_speed(&member.state, s.walk_flag, member.position.distance(body.feet)) * 0.5
+                clear_direction(&c, member.position, away) * bot_move_speed(&member.state, bot_wade, s.walk_flag, member.position.distance(body.feet)) * 0.5
             }
         } else if crowd.length() > 0.25 {
             // Standing in a moving teammate's way: step out of its line
@@ -5570,7 +5579,7 @@ fn squad_ai(
                 let side = side.try_normalize().unwrap_or_else(|| pair_direction(index, *k));
                 away += side - t * crowd.dot(t).max(0.);
             }
-            clear_direction(&c, member.position, away.normalize_or(crowd.normalize())) * bot_move_speed(&member.state, s.walk_flag, member.position.distance(body.feet)) * 0.5
+            clear_direction(&c, member.position, away.normalize_or(crowd.normalize())) * bot_move_speed(&member.state, bot_wade, s.walk_flag, member.position.distance(body.feet)) * 0.5
         } else {
             wish
         };
@@ -5780,7 +5789,7 @@ fn squad_ai(
                 let mut hits = Vec::new();
                 let mut rock_shots = Vec::new();
                 let mut obstructed_by_survivor = false;
-                for ray in animation_state.5.rays(index, weapon, incoming, serial, wish.length() / bot_speed(&member.state), member.state.gun().laser) {
+                for ray in animation_state.5.rays(index, weapon, incoming, serial, wish.length() / bot_speed(&member.state, bot_wade), member.state.gun().laser) {
                     // Retail penetration (bullet_penetration).
                     let candidates: Vec<_> = targets
                         .iter()
@@ -8403,13 +8412,13 @@ mod tests {
         state.health = 100.;
         let near = 150. * UNIT;
         let far = 260. * UNIT;
-        assert!((bot_move_speed(&state, true, near) - 85. * UNIT).abs() < 1e-6);
-        assert!((bot_move_speed(&state, true, far) - 220. * UNIT).abs() < 1e-6);
-        assert!((bot_move_speed(&state, false, near) - 220. * UNIT).abs() < 1e-6);
+        assert!((bot_move_speed(&state, None, true, near) - 85. * UNIT).abs() < 1e-6);
+        assert!((bot_move_speed(&state, None, true, far) - 220. * UNIT).abs() < 1e-6);
+        assert!((bot_move_speed(&state, None, false, near) - 220. * UNIT).abs() < 1e-6);
         state.health = 30.;
         state.temporary = 0.;
-        assert!((bot_move_speed(&state, true, near) - 85. * UNIT).abs() < 1e-6);
-        assert!((bot_move_speed(&state, false, far) - 150. * UNIT).abs() < 1e-6);
+        assert!((bot_move_speed(&state, None, true, near) - 85. * UNIT).abs() < 1e-6);
+        assert!((bot_move_speed(&state, None, false, far) - 150. * UNIT).abs() < 1e-6);
         // Backpedalling once moving walks; from a standstill the first step
         // is not capped; moving toward the view is not capped.
         let back = Vec3::new(0., 0., 220. * UNIT);

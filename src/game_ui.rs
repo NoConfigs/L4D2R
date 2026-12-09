@@ -364,12 +364,35 @@ fn hud_font(handle: &Handle<Font>, size: f32) -> TextFont {
         ..default()
     }
 }
-fn ammo_font_size(digits: usize) -> f32 {
-    match digits {
-        0..=2 => 16.,
-        3 => 12.,
-        _ => 9.,
+/// vgui "tall" is the Windows cell height (usWinAscent + usWinDescent);
+/// Bevy sizes the em. stubble-bold: 1000 units per em, 889 + 265.
+const STUBBLE_EM_PER_TALL: f32 = 1000. / 1154.;
+/// clientscheme.res HudAmmo (18) and HudAmmoSmall (12), PC values.
+const HUD_AMMO_EM: f32 = 18. * STUBBLE_EM_PER_TALL;
+const HUD_AMMO_SMALL_EM: f32 = 12. * STUBBLE_EM_PER_TALL;
+/// Valve draws the weapon-selection frames with DrawSelfScalableCorners: 16
+/// source pixels per corner at a fixed XRES(4)/XRES(8) on screen, however
+/// small the box. Bevy limits a sliced corner to the box/texture ratio (16 of
+/// 128 is 1/8 of the box), which shrank the corners on these boxes and pushed
+/// the outline outside them. Keep the 16-pixel corners and one pixel of each
+/// side (the edges are uniform along their length), so the 34x34 copy is
+/// never larger than a box and the corners draw at their requested size.
+fn compact_scalable_panel(width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    const KEEP: u32 = 17;
+    if width < 2 * KEEP || height < 2 * KEEP || rgba.len() != (width * height * 4) as usize {
+        return (width, height, rgba);
     }
+    let source = |v: u32, size: u32| if v < KEEP { v } else { size - 2 * KEEP + v };
+    let side = 2 * KEEP;
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        let sy = source(y, height);
+        for x in 0..side {
+            let i = ((sy * width + source(x, width)) * 4) as usize;
+            out.extend_from_slice(&rgba[i..i + 4]);
+        }
+    }
+    (side, side, out)
 }
 pub fn setup(
     mut commands: Commands,
@@ -426,6 +449,7 @@ pub fn setup(
         "hud/healthbar_ticks_withglow_white",
         "hud/scalablepanel_bgmidgrey_outlinegreen_glow",
         "hud/scalablepanel_bgblack50_outlinewhite",
+        "hud/scalablepanel_bgmidgrey_outlinegrey",
         "hud/scalablepanel_bgblack_outlinegrey",
         "hud/icon_first_aid_kit",
         "hud/icon_painpills",
@@ -440,16 +464,21 @@ pub fn setup(
             .and_then(|b| vtf::decode(&b, 1024))
         {
             Ok(t) => {
+                let (width, height, rgba) = if path.starts_with("hud/scalablepanel_bgmidgrey_outline") {
+                    compact_scalable_panel(t.width, t.height, t.rgba)
+                } else {
+                    (t.width, t.height, t.rgba)
+                };
                 handles.insert(
                     path.to_string(),
                     images.add(Image::new(
                         Extent3d {
-                            width: t.width,
-                            height: t.height,
+                            width,
+                            height,
                             depth_or_array_layers: 1,
                         },
                         TextureDimension::D2,
-                        t.rgba,
+                        rgba,
                         TextureFormat::Rgba8UnormSrgb,
                         RenderAssetUsages::RENDER_WORLD,
                     )),
@@ -701,10 +730,12 @@ pub fn setup(
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
+                // hudlayout.res CHudLocalPlayerDisplay xpos r160, ypos r91;
+                // LocalPlayerDisplay.res LocalPlayer 160x85.
                 right: vh(0.),
-                bottom: vh(12. / 4.8),
+                bottom: vh(6. / 4.8),
                 width: vh(160. / 4.8),
-                height: vh(80. / 4.8),
+                height: vh(85. / 4.8),
                 ..default()
             },
             BackgroundColor(Color::NONE),
@@ -742,7 +773,8 @@ pub fn setup(
     // .res ypos) in the incap layout (HealthIcon 12,60; HealthNumber 23,60).
     commands.spawn((
         Text::new(","),
-        hud_font(&toolbox, 15.5),
+        // L4D_Icons: ToolBox tall 16 (985 + 144 per 1000 em).
+        hud_font(&toolbox, 16. * 1000. / 1129.),
         TextColor(Color::srgb(57. / 255., 189. / 255., 78. / 255.)),
         hud_rect(46., 34.6, 15., 26.),
         HealthTint,
@@ -752,7 +784,8 @@ pub fn setup(
     ));
     commands.spawn((
         Text::new("100"),
-        hud_font(&native, 14.5),
+        // HUDHealth: stubble-bold tall 18 (localplayerpanel.res HealthNumber).
+        hud_font(&native, 18. * STUBBLE_EM_PER_TALL),
         TextColor(Color::srgb(57. / 255., 189. / 255., 78. / 255.)),
         hud_rect(56., 36., 92., 25.),
         Label::Health,
@@ -869,10 +902,10 @@ pub fn setup(
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: vh(7.8 / 4.8),
-                top: vh(160. / 4.8),
-                width: vh(53.4 / 4.8),
-                height: vh(24.6 / 4.8),
+                right: vh(WEAPON_RIGHT / 4.8),
+                top: vh(WEAPONS_TOP / 4.8),
+                width: vh(WEAPON_BOX_WIDE / 4.8),
+                height: vh(PISTOL_BOX_TALL / 4.8),
                 ..default()
             },
             WeaponPanel,
@@ -961,9 +994,9 @@ pub fn setup(
             .spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    right: vh(7.5 / 4.8),
-                    top: vh(217.33 / 4.8),
-                    width: vh(23.7 / 4.8),
+                    right: vh(WEAPON_RIGHT / 4.8),
+                    top: vh(weapon_slot_top(slot, DEFAULT_ASPECT) / 4.8),
+                    width: vh(ITEM_BOX / 4.8),
                     height: vh(24. / 4.8),
                     ..default()
                 },
@@ -981,12 +1014,12 @@ pub fn setup(
                     sides_scale_mode: bevy::sprite::SliceScaleMode::Stretch,
                     max_corner_scale: 0.7,
                 }),
-                ..ImageNode::new(handles["hud/scalablepanel_bgblack50_outlinewhite"].clone())
+                ..ImageNode::new(handles["hud/scalablepanel_bgmidgrey_outlinegrey"].clone())
             },
             Node {
                 width: percent(100.),
                 height: percent(100.),
-                ..hud_rect(0., 0., 23.7, 24.)
+                ..hud_rect(0., 0., ITEM_BOX, ITEM_BOX)
             },
             InventoryFrame(slot),
             ChildOf(icon),
@@ -1158,15 +1191,69 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Node {
         ..default()
     }
 }
-// Avoid invalidating Bevy's layout/image sizing when the HUD value is unchanged.
-const INVENTORY_GLOW_PAD: f32 = 8. * 0.85 / 1.5;
-// Leave two native HUD units between the selected glow and its neighbour.
-fn inventory_top(slot: u8) -> f32 {
-    let secondary = 160. + 28. + INVENTORY_GLOW_PAD + 2.;
-    if slot <= 2 {
-        secondary
-    } else {
-        secondary + (24. + INVENTORY_GLOW_PAD + 2.) * (slot - 2) as f32
+/// `CHudWeaponSelection::Paint` geometry (game/client/terror/hud/
+/// terrorweaponselection.cpp) with the PC values of scripts/hudlayout.res, in
+/// 480-line HUD units: panel ypos c-90 plus PrimaryWeaponsYPos 10; box right
+/// edges at xpos r98 + wide 100 - RightSideIndent 10; PrimaryWeaponBoxTall 28,
+/// PistolBoxWide/Tall 53x24, IconSize 24. Each box advances by its height plus
+/// XRES(2), which follows the screen width (see `xres`).
+const WEAPONS_TOP: f32 = 160.;
+const WEAPON_RIGHT: f32 = 8.;
+const WEAPON_BOX_WIDE: f32 = 53.;
+const PRIMARY_BOX_TALL: f32 = 28.;
+const PISTOL_BOX_TALL: f32 = 24.;
+const ITEM_BOX: f32 = 24.;
+const DEFAULT_ASPECT: f32 = 16. / 9.;
+/// Valve's XRES(n) (n x width / 640 pixels) in 480-line HUD units.
+fn xres(n: f32, aspect: f32) -> f32 {
+    n * 0.75 * aspect
+}
+/// Top of a weapon selection row: 0/1 primary, 2 secondary, 3 grenade,
+/// 4 first aid, 5 pills. The primary's space is kept when none is carried.
+fn weapon_slot_top(slot: u8, aspect: f32) -> f32 {
+    let secondary = WEAPONS_TOP + PRIMARY_BOX_TALL + xres(2., aspect);
+    match slot {
+        0 | 1 => WEAPONS_TOP,
+        2 => secondary,
+        n => secondary + PISTOL_BOX_TALL + xres(2., aspect) + (ITEM_BOX + xres(2., aspect)) * (n - 3) as f32,
+    }
+}
+fn window_aspect(windows: &Query<&Window>) -> f32 {
+    windows
+        .iter()
+        .next()
+        .map(|w| w.width() / w.height())
+        .filter(|a| a.is_finite() && *a > 0.)
+        .unwrap_or(DEFAULT_ASPECT)
+}
+/// Ammo numbers as `CHudWeaponSelection::Paint` places them: a primary's
+/// clip right-aligned at PrimaryAmmoXPos 22 (the M60 at 26, 7 lower), its
+/// reserve at ReserveAmmoXPos 22 / YPos 14 in HudAmmoSmall; a pistol's
+/// clip ends XRES(2) left of its icon, centred in the box. Fonts never
+/// shrink with more digits.
+pub fn weapon_text_layout(
+    s: Res<Match>,
+    windows: Query<&Window>,
+    mut labels: Query<(&Label, &mut Node, &mut TextFont)>,
+) {
+    let aspect = window_aspect(&windows);
+    let pistol_right = PISTOL_BOX_TALL + xres(1., aspect) + xres(2., aspect);
+    let pistol_top = (PISTOL_BOX_TALL - 18.) * 0.5;
+    let m60 = s.primary.as_ref().is_some_and(|g| g.class == "weapon_rifle_m60");
+    for (label, mut node, mut font) in &mut labels {
+        let (right, top, em) = match label {
+            Label::Ammo if s.primary.is_some() => {
+                if m60 { (WEAPON_BOX_WIDE - 26., 7., HUD_AMMO_EM) } else { (WEAPON_BOX_WIDE - 22., 0., HUD_AMMO_EM) }
+            }
+            Label::Ammo | Label::SlotAmmo(_) => (pistol_right, pistol_top, HUD_AMMO_EM),
+            Label::Reserve => (WEAPON_BOX_WIDE - 22., 14., HUD_AMMO_SMALL_EM),
+            _ => continue,
+        };
+        set_field(&mut node, |v| &mut v.right, vh(right / 4.8));
+        set_field(&mut node, |v| &mut v.top, vh(top / 4.8));
+        set_field(&mut node, |v| &mut v.max_width, Val::Auto);
+        set_field(&mut node, |v| &mut v.overflow, Overflow::visible());
+        set_field(&mut font, |v| &mut v.font_size, FontSize::Vh(em / 4.8));
     }
 }
 pub fn update_frames(
@@ -1175,7 +1262,8 @@ pub fn update_frames(
     windows: Query<&Window>,
     mut frames: Query<(&InventoryFrame, &mut ImageNode, &mut Node)>,
 ) {
-    let scale = windows.iter().next().map_or(1., |w| w.height() / 720.);
+    let aspect = window_aspect(&windows);
+    let width_px = windows.iter().next().map_or(1280., |w| w.width());
     for (frame, mut image, mut node) in &mut frames {
         let slot = if frame.0 == 0 {
             if s.primary.is_some() { 1 } else { 2 }
@@ -1186,7 +1274,7 @@ pub fn update_frames(
         let path = if selected {
             "hud/scalablepanel_bgmidgrey_outlinegreen_glow"
         } else {
-            "hud/scalablepanel_bgblack50_outlinewhite"
+            "hud/scalablepanel_bgmidgrey_outlinegrey"
         };
         if let Some(handle) = handles.0.get(path) {
             set_field(&mut image, |v| &mut v.image, handle.clone());
@@ -1195,21 +1283,18 @@ pub fn update_frames(
             &mut image,
             |v| &mut v.image_mode,
             bevy::ui::widget::NodeImageMode::Sliced(bevy::sprite::TextureSlicer {
-                border: bevy::sprite::BorderRect::all(if selected { 16. } else { 8. }),
+                // DrawSelfScalableCorners: 16 source pixels drawn XRES(8)
+                // (selected) or XRES(4) wide.
+                border: bevy::sprite::BorderRect::all(16.),
                 center_scale_mode: bevy::sprite::SliceScaleMode::Stretch,
                 sides_scale_mode: bevy::sprite::SliceScaleMode::Stretch,
-                max_corner_scale: if selected { 0.85 } else { 0.25 } * scale,
+                max_corner_scale: if selected { 8. } else { 4. } * width_px / 640. / 16.,
             }),
         );
-        // The green texture includes eight source pixels of outer glow.
-        // Expand around the box instead of shrinking its border into it.
-        let pad = if selected { INVENTORY_GLOW_PAD } else { 0. };
-        let width = if frame.0 <= 2 { 53.4 } else { 23.7 };
-        let height = if frame.0 == 0 {
-            if s.primary.is_some() { 28. } else { 24.6 }
-        } else {
-            24.
-        };
+        // DrawBackgroundBox(_Selected) expands the box by XRES(2) / XRES(4).
+        let pad = xres(if selected { 4. } else { 2. }, aspect);
+        let width = if frame.0 <= 2 { WEAPON_BOX_WIDE } else { ITEM_BOX };
+        let height = if frame.0 == 0 && s.primary.is_some() { PRIMARY_BOX_TALL } else { PISTOL_BOX_TALL };
         set_field(&mut node, |v| &mut v.left, vh(-pad / 4.8));
         set_field(&mut node, |v| &mut v.top, vh(-pad / 4.8));
         set_field(&mut node, |v| &mut v.width, vh((width + 2. * pad) / 4.8));
@@ -1217,11 +1302,8 @@ pub fn update_frames(
         set_field(
             &mut image,
             |v| &mut v.color,
-            if selected {
-                Color::WHITE
-            } else {
-                Color::srgba(1., 1., 1., 0.35)
-            },
+            // Color(255, 255, 255, 180) for both boxes.
+            Color::srgba(1., 1., 1., 180. / 255.),
         );
     }
 }
@@ -1294,8 +1376,10 @@ pub fn update(
         ),
     >,
     image_assets: Option<Res<Assets<Image>>>,
+    windows: Query<&Window>,
 ) {
     let _timing = crate::performance::scope("game_ui::update");
+    let aspect = window_aspect(&windows);
     let rows = weapon_rows(&s);
     let shown = displayed_gun(&s);
     let held = rules.weapons.get(&shown.class).unwrap_or(&rules.pistol);
@@ -1306,7 +1390,7 @@ pub fn update(
         set_field(
             &mut panel,
             |v| &mut v.top,
-            vh(if s.primary.is_some() { 160. } else { 189. } / 4.8),
+            vh(weapon_slot_top(if s.primary.is_some() { 1 } else { 2 }, aspect) / 4.8),
         );
         let display = if s.dead || s.infected {
             Display::None
@@ -1316,14 +1400,14 @@ pub fn update(
         if panel.display != display {
             panel.display = display;
         }
-        let width = vh(53.4 / 4.8);
+        let width = vh(WEAPON_BOX_WIDE / 4.8);
         if panel.width != width {
             set_field(&mut panel, |v| &mut v.width, width);
         }
         set_field(
             &mut panel,
             |v| &mut v.height,
-            vh(if reserve_visible { 28. } else { 24.6 } / 4.8),
+            vh(if s.primary.is_some() { PRIMARY_BOX_TALL } else { PISTOL_BOX_TALL } / 4.8),
         );
     }
     let mut lesson = None;
@@ -1519,11 +1603,8 @@ pub fn update(
             Label::Team(_) => String::new(),
         };
         if let Some(mut font) = font {
-            let size = match label {
-                Label::Ammo | Label::SlotAmmo(_) => Some(ammo_font_size(value.len())),
-                Label::Reserve => Some(if value.len() > 3 { 8. } else { 10. }),
-                _ => None,
-            };
+            // Ammo fonts and positions: weapon_text_layout.
+            let size: Option<f32> = None;
             if let Some(size) = size {
                 set_field(&mut font, |v| &mut v.font_size, FontSize::Vh(size / 4.8));
             }
@@ -1704,33 +1785,35 @@ pub fn update(
                 set_field(&mut node, |v| &mut v.image, image.clone());
                 set_field(&mut node, |v| &mut v.rect, Some(weapon.icon_rect));
                 set_field(&mut node, |v| &mut v.color, selected_color(panel_selected));
-                let (w, h) = if reserve_visible {
-                    (60., 20.)
+                // Paint: a primary is PrimaryWeaponTall (20) high at its own
+                // aspect, right-aligned and centred on the box's top edge; a
+                // pistol fills a PistolBoxTall square XRES(1) from the right.
+                let size = weapon.icon_rect.size();
+                let (w, h) = if s.primary.is_some() {
+                    (size.x * 20. / size.y.max(1.), 20.)
+                } else if ammo_visible {
+                    (PISTOL_BOX_TALL, PISTOL_BOX_TALL)
                 } else {
-                    fit_icon(
-                        weapon.icon_rect,
-                        if ammo_visible { 24. } else { 43. },
-                        if ammo_visible { 24. } else { 18. },
-                    )
+                    fit_icon(weapon.icon_rect, 43., 18.)
                 };
                 set_field(
                     &mut layout,
                     |v| &mut v.left,
-                    vh(if reserve_visible {
-                        53.4 - w
+                    vh(if s.primary.is_some() {
+                        WEAPON_BOX_WIDE - w
                     } else if ammo_visible {
-                        29.
+                        WEAPON_BOX_WIDE - PISTOL_BOX_TALL - xres(1., aspect)
                     } else {
-                        (53.4 - w) * 0.5
+                        (WEAPON_BOX_WIDE - w) * 0.5
                     } / 4.8),
                 );
                 set_field(
                     &mut layout,
                     |v| &mut v.top,
-                    vh(if reserve_visible {
-                        -10.
+                    vh(if s.primary.is_some() {
+                        -h * 0.5
                     } else {
-                        (24.6 - h) * 0.5
+                        (PISTOL_BOX_TALL - h) * 0.5
                     } / 4.8),
                 );
                 set_field(&mut layout, |v| &mut v.width, vh(w / 4.8));
@@ -1762,7 +1845,15 @@ pub fn update(
                     "weapon_pain_pills"
                 }
             };
-            if let (Some(weapon), Some(image)) = (rules.weapons.get(class), handles.0.get(class)) {
+            if !owned {
+                // Empty slot: icon_equip_medkit / icon_equip_pills
+                // (scripts/mod_textures.txt, vgui/hud/iconsheet).
+                if let Some(image) = handles.0.get("hud/iconsheet") {
+                    let x = if icon.0 == 4 { 128. } else { 64. };
+                    set_field(&mut node, |v| &mut v.image, image.clone());
+                    set_field(&mut node, |v| &mut v.rect, Some(Rect::new(x, 320., x + 64., 384.)));
+                }
+            } else if let (Some(weapon), Some(image)) = (rules.weapons.get(class), handles.0.get(class)) {
                 set_field(&mut node, |v| &mut v.image, image.clone());
                 set_field(&mut node, |v| &mut v.rect, Some(weapon.icon_rect));
             }
@@ -1775,51 +1866,48 @@ pub fn update(
                     set_field(&mut node, |v| &mut v.image, image.clone());
                     set_field(&mut node, |v| &mut v.rect, Some(weapon.icon_rect));
                 }
-            } else if let Some(image) = handles.0.get("hud/icon_molotov") {
+            } else if let Some(image) = handles.0.get("hud/iconsheet") {
+                // icon_equip_molotov: iconsheet 0,320 64x64.
                 set_field(&mut node, |v| &mut v.image, image.clone());
-                set_field(
-                    &mut node,
-                    |v| &mut v.rect,
-                    Some(Rect::from_corners(Vec2::ZERO, Vec2::splat(64.))),
-                );
+                set_field(&mut node, |v| &mut v.rect, Some(Rect::new(0., 320., 64., 384.)));
             }
         }
         set_field(
             &mut node,
             |v| &mut v.color,
-            if s.slot == icon.0 {
+            // DrawTextureForSlot: an empty slot is InactiveItemColor
+            // (90 90 90 on PC) even when selected.
+            if !owned {
+                Color::srgb(90. / 255., 90. / 255., 90. / 255.)
+            } else if s.slot == icon.0 {
                 selected_color(true)
             } else {
-                if owned {
-                    Color::WHITE
-                } else {
-                    Color::srgb(90. / 255., 90. / 255., 90. / 255.)
-                }
+                Color::WHITE
             },
         );
-        if let Some(rect) = node.rect {
+        if icon.0 >= 3 {
+            // DrawTextureForSlot draws the texture over the whole IconSize box.
+            set_field(&mut layout, |v| &mut v.left, vh(0.));
+            set_field(&mut layout, |v| &mut v.top, vh(0.));
+            set_field(&mut layout, |v| &mut v.width, vh(ITEM_BOX / 4.8));
+            set_field(&mut layout, |v| &mut v.height, vh(ITEM_BOX / 4.8));
+        } else if let Some(rect) = node.rect {
             let melee = icon.0 == 2
                 && rules
                     .weapons
                     .get(&s.pistol.class)
                     .is_some_and(|w| w.melee());
-            let (w, h) = fit_icon(
-                rect,
-                if melee {
-                    43.
-                } else if icon.0 <= 2 {
-                    27.
-                } else {
-                    18.
-                },
-                if icon.0 <= 2 { 24. } else { 20. },
-            );
-            let box_width = if icon.0 <= 2 { 53.4 } else { 23.7 };
+            let (w, h) = if melee {
+                fit_icon(rect, 43., 24.)
+            } else {
+                (PISTOL_BOX_TALL, PISTOL_BOX_TALL)
+            };
+            let box_width = WEAPON_BOX_WIDE;
             set_field(
                 &mut layout,
                 |v| &mut v.left,
-                vh(if icon.0 <= 2 && !melee {
-                    box_width - w
+                vh(if !melee {
+                    box_width - PISTOL_BOX_TALL - xres(1., aspect)
                 } else {
                     (box_width - w) * 0.5
                 } / 4.8),
@@ -1853,12 +1941,12 @@ pub fn update(
         if node.display != display {
             node.display = display;
         }
-        let top = inventory_top(icon.0);
+        let top = weapon_slot_top(icon.0, aspect);
         set_field(&mut node, |v| &mut v.top, vh(top / 4.8));
         set_field(
             &mut node,
             |v| &mut v.width,
-            vh(if icon.0 <= 2 { 53.4 } else { 23.7 } / 4.8),
+            vh(if icon.0 <= 2 { WEAPON_BOX_WIDE } else { ITEM_BOX } / 4.8),
         );
         set_field(&mut color, |v| &mut v.0, Color::NONE);
         set_field(&mut node, |v| &mut v.border, UiRect::ZERO);
@@ -2120,26 +2208,33 @@ mod slot_tests {
         }
     }
     #[test]
-    fn selected_frame_has_clearance_above_and_below_at_all_hud_scales() {
-        // Primary can be taller when reserve ammo is displayed. Either neighbour
-        // may be selected; the outer glow must not cross the other frame.
-        for scale in [0.5, 1., 1.5, 2., 3.] {
-            let mut previous_top = 160.;
-            let mut previous_height = 28.;
-            for slot in 2..=5 {
-                let top = inventory_top(slot);
-                assert!(
-                    (top - INVENTORY_GLOW_PAD - previous_top - previous_height) * scale
-                        >= 1.99 * scale
-                );
-                assert!(
-                    (top - previous_top - previous_height - INVENTORY_GLOW_PAD) * scale
-                        >= 1.99 * scale
-                );
-                previous_top = top;
-                previous_height = 24.;
-            }
+    fn compact_scalable_panel_keeps_corners_and_edges() {
+        let (w, h) = (128u32, 128u32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, 0, 255]).collect();
+        let (cw, ch, out) = compact_scalable_panel(w, h, rgba);
+        assert_eq!((cw, ch), (34, 34));
+        let at = |x: usize, y: usize| (out[(y * 34 + x) * 4], out[(y * 34 + x) * 4 + 1]);
+        assert_eq!(at(0, 0), (0, 0));
+        assert_eq!(at(16, 16), (16, 16));
+        assert_eq!(at(17, 17), (111, 111));
+        assert_eq!(at(33, 33), (127, 127));
+    }
+    #[test]
+    fn weapon_selection_rows_follow_retail_paint_at_720p_and_ultrawide() {
+        // 1280x720, measured on PC retail c1m1 (local-research/hud-parity):
+        // pistol box 286 px, grenade 326, first aid 366, pills 406; right
+        // edge 1268 px.
+        let px = |units: f32| units * 1.5;
+        let aspect = 16. / 9.;
+        assert!((px(weapon_slot_top(1, aspect)) - 240.).abs() < 0.01);
+        for (slot, top) in [(2, 286.), (3, 326.), (4, 366.), (5, 406.)] {
+            assert!((px(weapon_slot_top(slot, aspect)) - top).abs() < 0.01, "slot {slot}");
         }
+        assert!((1280. - px(WEAPON_RIGHT) - 1268.).abs() < 0.01);
+        // XRES follows the width: 2560x1080 gaps are 8 px, 1080/480 = 2.25.
+        let wide = 2560. / 1080.;
+        let gap = (weapon_slot_top(4, wide) - weapon_slot_top(3, wide) - ITEM_BOX) * 2.25;
+        assert!((gap - 8.).abs() < 0.01);
     }
     #[derive(Resource, Default)]
     struct Invalidations(usize, usize);
@@ -2159,7 +2254,7 @@ mod slot_tests {
                 green.clone(),
             ),
             (
-                "hud/scalablepanel_bgblack50_outlinewhite".into(),
+                "hud/scalablepanel_bgmidgrey_outlinegrey".into(),
                 white.clone(),
             ),
         ])));
@@ -2286,7 +2381,9 @@ mod slot_tests {
         );
         assert_eq!(app.world().get::<Text>(ammo).unwrap().0, "50");
         assert_eq!(app.world().get::<Text>(reserve).unwrap().0, "360");
-        for (count, size) in [(100, 12.), (150, 12.), (50, 16.), (8, 16.)] {
+        // Retail keeps HudAmmo at one size for any digit count.
+        let size = app.world().get::<TextFont>(ammo).unwrap().font_size;
+        for count in [100, 150, 50, 8] {
             app.world_mut()
                 .resource_mut::<Match>()
                 .primary
@@ -2295,10 +2392,7 @@ mod slot_tests {
                 .ammo = count;
             app.update();
             assert_eq!(app.world().get::<Text>(ammo).unwrap().0, count.to_string());
-            assert_eq!(
-                app.world().get::<TextFont>(ammo).unwrap().font_size,
-                FontSize::Vh(size / 4.8)
-            );
+            assert_eq!(app.world().get::<TextFont>(ammo).unwrap().font_size, size);
         }
         app.world_mut()
             .resource_mut::<Match>()
@@ -2406,7 +2500,10 @@ mod slot_tests {
         app.world_mut().resource_mut::<Match>().primary = None;
         app.world_mut().resource_mut::<Match>().slot = 2;
         app.update();
-        assert_eq!(app.world().get::<Node>(parent).unwrap().top, vh(189. / 4.8));
+        assert_eq!(
+            app.world().get::<Node>(parent).unwrap().top,
+            vh(weapon_slot_top(2, DEFAULT_ASPECT) / 4.8)
+        );
         for (i, entity) in items.iter().enumerate() {
             assert_eq!(
                 app.world().get::<Node>(*entity).unwrap().top,
