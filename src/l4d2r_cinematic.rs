@@ -1294,7 +1294,7 @@ pub fn tick(
     mut navigation: Option<ResMut<crate::l4d2r_navigation::Navigation>>,
     native_audio: Res<crate::native_movement_audio::NativeAudio>,
     mut unlocked: Local<(usize, std::collections::HashSet<usize>)>,
-    mut riders_on: Option<ResMut<PlatformRiders>>,
+    (mut riders_on, director): (Option<ResMut<PlatformRiders>>, Option<Res<crate::source_director::Director>>),
 ) {
     let _timing = crate::performance::scope("l4d2r_cinematic::tick");
     // Checkpoint doors already opened on this map (entity ids are per map).
@@ -1460,7 +1460,8 @@ pub fn tick(
         survivors.extend(squad.0.iter().enumerate().filter(|(_, m)| !m.state.dead).map(|(i, m)| (i + 1, m.position)));
         let mut hits = vec![];
         let punch = crate::special_infected::tank::punch_damage(false, crate::special_infected::ai::difficulty_index(session.difficulty), false);
-        crate::prop_impact::apply(time.elapsed_secs(), punch, &logic, &survivors, |i, d| hits.push((i, d)));
+        let gauntlet = director.as_ref().is_some_and(|d| d.gauntlet_finale());
+        crate::prop_impact::apply(time.elapsed_secs(), punch, gauntlet, &logic, &survivors, |i, d| hits.push((i, d)));
         for (i, d) in hits {
             println!("Prop impact: survivor {i} takes {d} crush damage");
             if i == 0 {

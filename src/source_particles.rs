@@ -1342,6 +1342,7 @@ pub fn setup(
                         dual: Vec4::from_array(dual),
                         additive: material.alpha == 3,
                         sizes: Vec4::from_array(sizes),
+                        ignorez: false,
                     });
                     let handle = materials.add(crate::particle_pull::ParticleMaterial {
                         base: StandardMaterial {

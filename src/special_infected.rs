@@ -639,13 +639,42 @@ pub(crate) fn switch_team(
         hunter.rescue_point = None;
     }
 }
-pub(crate) fn can_spawn(c: &Collision, position: Vec3, squad: &Squad) -> bool {
+/// GhostProximityScan's inputs: the safety range (z_spawn_safety_range
+/// 550, or z_finale_spawn_safety_range 300 in standard/custom finales) and
+/// NavAreaTravelDistance between two points (None = no path, retail -1).
+pub(crate) struct GhostRange<'a> {
+    pub min_range: f32,
+    pub travel: &'a dyn Fn(Vec3, Vec3) -> Option<f32>,
+}
+/// z_ghost_travel_distance (retail server.dll default 1000).
+const GHOST_TRAVEL_DISTANCE: f32 = 1000.;
+/// GhostProximityScan::operator(): a survivor makes the ghost too close
+/// when it is within (range - |dz|) in 2D, not more than twice that apart
+/// vertically, and under z_ghost_travel_distance along the NAV (an
+/// unreachable survivor counts as close, like retail's -1).
+pub(crate) fn ghost_too_close(survivor: Vec3, ghost: Vec3, range: &GhostRange) -> bool {
+    let unit = crate::collision::UNIT;
+    let adjust = (survivor.y - ghost.y).abs() / unit;
+    let limit = range.min_range - adjust;
+    if (survivor - ghost).xz().length() / unit > limit {
+        return false;
+    }
+    if adjust > limit * 2. {
+        return false;
+    }
+    (range.travel)(survivor, ghost).is_none_or(|d| d < GHOST_TRAVEL_DISTANCE)
+}
+/// Director ghost safety range for GhostProximityScan.
+pub(crate) fn ghost_safety_range(director: Option<&crate::source_director::Director>) -> f32 {
+    director.map_or(550., |d| d.ghost_safety_range())
+}
+pub(crate) fn can_spawn(c: &Collision, position: Vec3, squad: &Squad, range: &GhostRange) -> bool {
     let c = c.for_actor(true, false);
     c.infected_spawn_allowed(position)
         && c.clear_hull(position, HEIGHT)
         && c.grounded(position, HEIGHT)
         && squad.0.iter().filter(|m| !m.state.dead).all(|m| {
-            m.position.distance(position) > 1.5
+            !ghost_too_close(m.position, position, range)
                 && c.trace(
                     m.position + Vec3::Y * 1.55,
                     position + Vec3::Y * 1.55,
@@ -785,6 +814,10 @@ pub fn tick(
     mut actors: Query<(&CompanionActor, &mut Transform)>,
     mut logic: Option<ResMut<crate::l4d2r_cinematic::MapLogic>>,
     mut bot_aim: Local<crate::bot_combat::Aim>,
+    (navigation, director): (
+        Option<Res<crate::l4d2r_navigation::Navigation>>,
+        Option<Res<crate::source_director::Director>>,
+    ),
 ) {
     if !state.infected || state.paused || logic.as_ref().is_some_and(|l| l.active) {
         if !state.infected { bot_aim.reset(); }
@@ -816,7 +849,9 @@ pub fn tick(
         // Spawn consumes primary attack so the same click cannot fire an ability.
         input.fire = false;
         input.fire_held = false;
-        if spawn && can_spawn(&collision, body.feet, &squad) {
+        let travel = |a: Vec3, b: Vec3| navigation.as_ref().and_then(|n| n.travel_distance(a, b));
+        let range = GhostRange { min_range: ghost_safety_range(director.as_deref()), travel: &travel };
+        if spawn && can_spawn(&collision, body.feet, &squad, &range) {
             input.consume_spawn_attack();
             // BecomeReal and other lifecycle voices: see `voice`.
             hunter.ghost = false;
@@ -1233,9 +1268,24 @@ mod tests {
         member.state.dead = false;
         squad.0.push(member);
         let p = Vec3::Y * 0.004;
-        assert!(!can_spawn(&c, p, &squad));
+        let far = |_: Vec3, _: Vec3| Some(2000.);
+        let near = |_: Vec3, _: Vec3| Some(400.);
+        let unreachable = |_: Vec3, _: Vec3| None;
+        let (far, near, unreachable) = (
+            GhostRange { min_range: 550., travel: &far },
+            GhostRange { min_range: 550., travel: &near },
+            GhostRange { min_range: 550., travel: &unreachable },
+        );
+        assert!(!can_spawn(&c, p, &squad, &far), "in sight");
         c.test_add_box(Vec3::new(1.5, 0., -2.), Vec3::new(2., 3., 2.));
-        assert!(can_spawn(&c, p, &squad));
+        assert!(can_spawn(&c, p, &squad, &far), "hidden and 2000 units away by NAV");
+        // 4 m (157 units) is inside z_spawn_safety_range 550: a short or
+        // missing NAV path makes it too close.
+        assert!(!can_spawn(&c, p, &squad, &near));
+        assert!(!can_spawn(&c, p, &squad, &unreachable));
+        // Very high or low ghosts may spawn (|dz| > 2 x (range - |dz|)).
+        assert!(ghost_too_close(Vec3::ZERO, Vec3::Y * 300. * crate::collision::UNIT, &near));
+        assert!(!ghost_too_close(Vec3::ZERO, Vec3::Y * 400. * crate::collision::UNIT, &near));
         let mut state = Match::new(&crate::game_state::tests_weapon());
         state.infected = true;
         state.special_phase = 5;

@@ -2997,6 +2997,8 @@ mod tests {
             muzzle_effect: String::new(),
             class: "weapon_pistol".into(),
             clip: 15,
+            tier: 0,
+            weapon_type: "pistol".into(),
             damage: 36.,
             cycle: 0.175,
             range: 63.5,

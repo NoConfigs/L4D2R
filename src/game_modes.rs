@@ -439,6 +439,12 @@ pub fn rescue_disabled() -> bool {
 pub fn realism() -> bool {
     current().base == Base::Realism
 }
+/// Infected::TraceAttack: no shotgun proximity bonus on the Witch in
+/// Realism, mutation12 (Realism Versus) or mutation8 (Iron Man).
+pub fn witch_shotgun_bonus() -> bool {
+    let mode = current();
+    !(mode.base == Base::Realism || mode.name == "mutation12" || mode.name == "mutation8")
+}
 /// z_non_head_damage_factor_multiplier: body shots on commons.
 pub fn non_head_damage_multiplier() -> f32 {
     value("z_non_head_damage_factor_multiplier").filter(|v| v.is_finite() && *v >= 0.).unwrap_or(1.)

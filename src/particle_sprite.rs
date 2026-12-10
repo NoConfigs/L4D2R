@@ -15,6 +15,7 @@ pub const SECOND_UV: MeshVertexAttribute =
     MeshVertexAttribute::new("SourceSecondUV", 91232, VertexFormat::Float32x4);
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[bind_group_data(SpriteKey)]
 pub struct SpriteMaterial {
     #[texture(0)]
     #[sampler(1)]
@@ -27,6 +28,17 @@ pub struct SpriteMaterial {
     pub dual: Vec4,
     pub additive: bool,
     pub sizes: Vec4,
+    /// SpriteCard $ignorez: no depth test (the laser sight's dot).
+    pub ignorez: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpriteKey {
+    ignorez: bool,
+}
+impl From<&SpriteMaterial> for SpriteKey {
+    fn from(value: &SpriteMaterial) -> Self {
+        Self { ignorez: value.ignorez }
+    }
 }
 impl Material for SpriteMaterial {
     fn vertex_shader() -> ShaderRef {
@@ -54,8 +66,14 @@ impl Material for SpriteMaterial {
         _: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         layout: &MeshVertexBufferLayoutRef,
-        _: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.ignorez {
+            if let Some(depth) = descriptor.depth_stencil.as_mut() {
+                depth.depth_write_enabled = Some(false);
+                depth.depth_compare = Some(bevy::render::render_resource::CompareFunction::Always);
+            }
+        }
         descriptor.vertex.buffers = vec![layout.0.get_layout(&[
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),

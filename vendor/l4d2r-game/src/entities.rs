@@ -2543,6 +2543,7 @@ impl EntityWorld {
                 next_at,
                 disabled,
                 used,
+                ftype,
                 ..
             } => match inp.as_str() {
                 "use" if *disabled || *started => {}
@@ -2567,7 +2568,10 @@ impl EntityWorld {
                     }
                 }
                 "__beginfinale" => {
-                    self.cine.director_commands.push(("BeginFinale".into(), String::new()));
+                    // CDirector::OnFinaleStarted((FinaleType_t)m_type): the
+                    // Director keeps the type (1 = FT_GAUNTLET).
+                    let kind = ftype.to_string();
+                    self.cine.director_commands.push(("BeginFinale".into(), kind));
                 }
                 "enable" => *disabled = false,
                 "disable" => *disabled = true,

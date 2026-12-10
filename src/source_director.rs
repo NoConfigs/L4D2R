@@ -188,12 +188,23 @@ pub struct Director {
     special_convars: HashMap<String, f32>,
     /// Custom finale stage machine (A_CustomFinale<N>).
     finale: Option<FinaleState>,
+    /// CDirectorScriptedEventManager::m_finaleType: the started
+    /// trigger_finale's `type` (1 FT_GAUNTLET); None is FT_NONE (round start).
+    finale_type: Option<i32>,
     /// trigger_finale outputs the host must fire (FinaleEscapeStarted).
     finale_events: Vec<String>,
     /// Tanks requested by finale TANK stages, spawned by the host.
     tank_requests: usize,
     /// Host report: a Tank is alive.
     tank_alive: bool,
+    /// m_tankFlowAnchor: the lead survivor's flow when a Tank became active.
+    tank_anchor: Option<f32>,
+    /// Survivor NAV areas (SurvivorsInBattlefieldScan, SurvivorsInFinaleScan,
+    /// IsAnySurvivorInBattlefieldOrFinaleArea): all in BATTLEFIELD|FINALE,
+    /// all in FINALE, any in BATTLEFIELD|FINALE.
+    survivor_areas: (bool, bool, bool),
+    /// m_hasBattlefieldBeenUsed: a crescendo panic "ate" the battlefield.
+    battlefield_used: bool,
     /// Director clock when the survivors last left the safe area.
     outside_since: Option<f32>,
     /// Latched once survivors leave the start area (retail
@@ -294,9 +305,13 @@ impl Default for Director {
             threat_index: 0,
             threat_tank_allowed: true,
             finale: None,
+            finale_type: None,
             finale_events: vec![],
             tank_requests: 0,
             tank_alive: false,
+            tank_anchor: None,
+            survivor_areas: (false, false, false),
+            battlefield_used: false,
             survival: None,
         }
     }
@@ -491,6 +506,11 @@ impl Director {
         self.last_think_time = None;
         self.temporary_decay = 0.27;
         self.fall_damage = Default::default();
+        // OnRoundStartNonVirtual: m_finaleType = FT_NONE.
+        self.finale_type = None;
+        self.tank_anchor = None;
+        self.battlefield_used = false;
+        self.survivor_areas = (false, false, false);
         if !self.vm_sources.is_empty() {
             if let Err(e) = self.initialize_vm() {
                 self.report_script_error("reset", e);
@@ -1142,6 +1162,11 @@ impl Director {
             Err(e) => self.report_script_error("DirectorOptions", e),
         }
     }
+    /// CDirectorChallengeMode::InfiniteFuel: cm_InfiniteFuel (chainsaws
+    /// never burn fuel).
+    pub fn infinite_fuel(&self) -> bool {
+        self.option("cm_InfiniteFuel", 0.) != 0.
+    }
     pub fn allow_fallen_item(&mut self, class: &str) -> bool {
         if class == "weapon_first_aid_kit" && self.option("cm_TempHealthOnly", 0.) != 0. {
             return false;
@@ -1353,6 +1378,8 @@ impl Director {
         }
         let room = maximum.saturating_sub(live.iter().sum::<usize>() + self.slot_reopen.len());
         if room == 0
+            || self.tank_blocks_specials()
+            || self.area_blocks_specials()
             || self.special_at.is_some_and(|t| clock < t)
             || (matches!(self.pace, Pace::Relax | Pace::PeakFade)
                 && self.pending == 0
@@ -1422,6 +1449,10 @@ impl Director {
     }
     pub fn finale(&self) -> Option<&FinaleState> {
         self.finale.as_ref()
+    }
+    /// IsGauntletFinale(): the running finale is FT_GAUNTLET (c5m5, c13m4).
+    pub fn gauntlet_finale(&self) -> bool {
+        self.finale_type == Some(1)
     }
     pub fn take_finale_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.finale_events)
@@ -1534,7 +1565,68 @@ impl Director {
         self.survivor_intensity.values().map(|s| s.value).reduce(f32::max)
     }
     pub fn set_tank_alive(&mut self, alive: bool) {
+        // "Tank became active - track where the lead survivor was".
+        if alive && !self.tank_alive {
+            self.tank_anchor = Some(self.flow);
+        }
         self.tank_alive = alive;
+    }
+    /// CDirector::IsAnySurvivorBypassingTank: a Tank is in play and the
+    /// lead survivor is more than director_tank_bypass_max_flow_travel
+    /// (1500) past where the lead was when it appeared.
+    pub fn survivor_bypassing_tank(&self) -> bool {
+        self.tank_alive
+            && self
+                .tank_anchor
+                .is_some_and(|anchor| self.flow > anchor + self.special_cvar("director_tank_bypass_max_flow_travel", 1500.))
+    }
+    /// Each living survivor's NAV spawn attributes (0 off the mesh).
+    pub fn set_survivor_areas(&mut self, attributes: &[u32]) {
+        const FINALE: u32 = 0x40;
+        const BATTLEFIELD: u32 = 0x100;
+        self.survivor_areas = (
+            !attributes.is_empty() && attributes.iter().all(|a| a & (BATTLEFIELD | FINALE) != 0),
+            attributes.iter().all(|a| a & FINALE != 0),
+            attributes.iter().any(|a| a & (BATTLEFIELD | FINALE) != 0),
+        );
+    }
+    /// ShouldAllowSpecialSpawns' area rules: every survivor in the
+    /// battlefield with no panic, custom stage or gauntlet ("give the team a
+    /// break"; the battlefield is gone once a crescendo used it), or every
+    /// survivor in the finale area before the finale ("let the team set up").
+    fn area_blocks_specials(&self) -> bool {
+        let (all_battlefield, all_finale, _) = self.survivor_areas;
+        let custom_stage = self.finale.as_ref().is_some_and(|f| f.scripted);
+        (all_battlefield && !self.battlefield_used && !self.forced_mob && !custom_stage && !self.gauntlet_finale())
+            || (all_finale && self.finale.is_none())
+    }
+    /// GhostProximityScan's range: in a running finale that is not custom
+    /// panic (3), gauntlet (1) or scavenge (4), z_finale_spawn_safety_range
+    /// (300; z_finale_spawn_safety_range_override when > 0), else
+    /// z_spawn_safety_range (550). Retail server.dll defaults.
+    pub fn ghost_safety_range(&self) -> f32 {
+        match self.finale_type {
+            Some(t) if !matches!(t, 1 | 3 | 4) => {
+                let o = self.special_cvar("z_finale_spawn_safety_range_override", 0.);
+                if o > 0. { o } else { self.special_cvar("z_finale_spawn_safety_range", 300.) }
+            }
+            _ => self.special_cvar("z_spawn_safety_range", 550.),
+        }
+    }
+    /// IsGauntletFinaleEscape: a gauntlet finale in its escape stage.
+    pub fn gauntlet_finale_escape(&self) -> bool {
+        self.gauntlet_finale() && self.finale.as_ref().is_some_and(|f| f.escape)
+    }
+    /// ShouldAllowSpecialSpawns' Tank rule (co-op, no player-controlled
+    /// infected): a live Tank stops special spawns unless a survivor is
+    /// running past it, a gauntlet finale is in its escape, or the script
+    /// sets ShouldAllowSpecialsWithTank.
+    fn tank_blocks_specials(&self) -> bool {
+        self.tank_alive
+            && !crate::game_modes::current().player_zombies
+            && !self.survivor_bypassing_tank()
+            && !self.gauntlet_finale_escape()
+            && self.option("ShouldAllowSpecialsWithTank", 0.) == 0.
     }
     /// A string-valued DirectorOptions entry (e.g. an onslaught stage's
     /// script name), read through the VM: LocalScript, MapScript, then root.
@@ -1809,6 +1901,10 @@ impl Director {
     pub fn command(&mut self, input: &str, param: &str) {
         match input.to_ascii_lowercase().as_str() {
             "beginfinale" => {
+                // OnFinaleStarted ignores a second start.
+                if self.finale_type.is_none() {
+                    self.finale_type = param.parse().ok().or(Some(0));
+                }
                 let script=format!("{}_finale",self.map_script);
                 if self.vm_sources.contains_key(&script) { self.command("BeginScript",&script); }
                 self.begin_finale();
@@ -1906,6 +2002,11 @@ impl Director {
                         self.game_event("survival_round_start", &[]);
                         return;
                     }
+                }
+                // IsACrecendoEvent: a survivor in the battlefield or the
+                // finale area (challenge AllowCrescendoEvents defaults on).
+                if self.survivor_areas.2 {
+                    self.battlefield_used = true;
                 }
                 self.pace = Pace::BuildUp;
                 self.pace_until = self.clock + 15.;
@@ -2158,6 +2259,26 @@ mod tests {
         assert!(after < alarm / 4, "switching the alarm off stops them ({after})");
     }
 
+    #[test]
+    fn begin_finale_keeps_the_trigger_type_until_round_start() {
+        let mut d = Director::default();
+        assert!(!d.gauntlet_finale());
+        d.command("BeginFinale", "1");
+        assert!(d.gauntlet_finale(), "c5m5/c13m4 trigger_finale type 1 is FT_GAUNTLET");
+        // A second start is ignored (OnFinaleStarted: "Finale already started").
+        d.command("BeginFinale", "2");
+        assert!(d.gauntlet_finale());
+        d.reset();
+        assert!(!d.gauntlet_finale());
+        d.command("BeginFinale", "2");
+        assert!(!d.gauntlet_finale());
+        // Ghost safety range: 300 in a custom (2) finale, 550 otherwise.
+        assert_eq!(d.ghost_safety_range(), 300.);
+        d.reset();
+        assert_eq!(d.ghost_safety_range(), 550.);
+        d.command("BeginFinale", "1");
+        assert_eq!(d.ghost_safety_range(), 550.);
+    }
     #[test]
     fn c1m4_onslaught_stages_run_their_script_in_the_finale_scope() {
         let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
@@ -2686,6 +2807,9 @@ mod tests {
         assert!(!d.allow_fallen_item("weapon_first_aid_kit"));
         d.active.insert("cm_TempHealthOnly".into(), 1.);
         assert!(!d.allow_fallen_item("weapon_first_aid_kit"));
+        assert!(!d.infinite_fuel());
+        d.active.insert("cm_InfiniteFuel".into(), 1.);
+        assert!(d.infinite_fuel());
     }
     #[test]
     fn quiet_and_restore_limit_and_disable_panic() {
@@ -2761,6 +2885,59 @@ mod tests {
         d.set_tank_alive(false);
         d.tick(0.1, 100., 25, 0, Vec3::ZERO);
         assert_eq!(d.pace, Pace::Relax, "infected nearby do not hold PEAK_FADE in retail");
+    }
+    #[test]
+    fn battlefield_and_finale_areas_hold_specials_like_retail() {
+        let mut d = Director::default();
+        d.clock = 0.;
+        let _ = d.special_wave([0; 6], true);
+        d.clock = 61.;
+        // Every survivor in the finale area before the finale: held.
+        d.set_survivor_areas(&[0x40, 0x40 | 0x100]);
+        assert!(d.area_blocks_specials());
+        // One survivor outside both: allowed.
+        d.set_survivor_areas(&[0x100, 0]);
+        assert!(!d.area_blocks_specials());
+        // All in the battlefield with no panic: held.
+        d.set_survivor_areas(&[0x100, 0x100]);
+        assert!(d.area_blocks_specials());
+        assert!(d.special_wave([0; 6], true).is_empty());
+        // A crescendo panic there uses the battlefield up for good.
+        d.command("forcepanicevent", "");
+        assert!(d.battlefield_used);
+        d.forced_mob = false;
+        assert!(!d.area_blocks_specials());
+        d.reset();
+        assert!(!d.battlefield_used);
+    }
+    #[test]
+    fn a_live_tank_holds_specials_unless_bypassed_or_in_a_gauntlet_escape() {
+        // CDirector::ShouldAllowSpecialSpawns.
+        let mut d = Director::default();
+        d.clock = 0.;
+        assert!(d.special_wave([0; 6], true).is_empty(), "class timers start at 30-60 s");
+        d.clock = 61.;
+        d.flow = 1000.;
+        d.set_tank_alive(true);
+        assert!(d.special_wave([0; 6], true).is_empty(), "Tank in play");
+        // Lead survivor more than 1500 flow past the anchor: bypassing.
+        d.flow = 2501.;
+        assert!(d.survivor_bypassing_tank());
+        assert_eq!(d.special_wave([0; 6], true).len(), 1);
+        // A new Tank re-anchors at the current lead.
+        d.set_tank_alive(false);
+        d.set_tank_alive(true);
+        assert!(!d.survivor_bypassing_tank());
+        assert!(d.tank_blocks_specials());
+        // Gauntlet escape lets them spawn with the Tank alive.
+        d.command("BeginFinale", "1");
+        if let Some(f) = d.finale.as_mut() {
+            f.escape = true;
+        } else {
+            d.finale = Some(FinaleState { escape: true, ..Default::default() });
+        }
+        assert!(d.gauntlet_finale_escape());
+        assert!(!d.tank_blocks_specials());
     }
     #[test]
     fn specials_spawn_one_at_a_time_and_slots_reopen_after_deaths() {

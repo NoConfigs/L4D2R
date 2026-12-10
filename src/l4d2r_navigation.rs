@@ -319,6 +319,34 @@ impl Navigation {
         let graph = self.graph.as_ref()?.lock().ok()?;
         graph.find_area(source(position + Vec3::Y * 0.4))
     }
+    /// NavAreaTravelDistance with ShortestPathCost, in Source units: the
+    /// summed area-centre distances along the route between the areas at
+    /// two points (None when there is no path; retail returns -1).
+    pub fn travel_distance(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let graph = self.graph.as_ref()?.lock().ok()?;
+        let a = graph.find_area(source(from + Vec3::Y * 0.4)).or_else(|| graph.nearest_area(source(from + Vec3::Y * 0.4)))?;
+        let b = graph.find_area(source(to + Vec3::Y * 0.4)).or_else(|| graph.nearest_area(source(to + Vec3::Y * 0.4)))?;
+        if a == b {
+            return Some(0.);
+        }
+        let route = graph.route(a, b)?;
+        let mut length = 0.;
+        let mut previous = graph.area_center(a);
+        for area in route.into_iter().skip_while(|x| *x == a) {
+            let c = graph.area_center(area);
+            length += c.distance(previous);
+            previous = c;
+        }
+        Some(length)
+    }
+    /// The spawn attributes of the NAV area under (or nearest) a survivor,
+    /// standing in for retail's GetLastKnownArea().
+    pub fn spawn_attributes_near(&self, position: Vec3) -> Option<u32> {
+        let graph = self.graph.as_ref()?.lock().ok()?;
+        let p = source(position + Vec3::Y * 0.4);
+        let area = graph.find_area(p).or_else(|| graph.nearest_area(p))?;
+        Some(graph.mesh.areas[area].spawn_attributes as u32)
+    }
     /// Like `checkpoint_at`, but an off-mesh point (an item on a table by a
     /// wall) uses the nearest NAV area.
     pub fn checkpoint_near(&self, position: Vec3) -> Option<bool> {

@@ -365,6 +365,18 @@ fn vault(c: &crate::collision::Collision, start: Vec3, direction: Vec3, face: f3
     }
     None
 }
+/// Commons that are ILocomotion::IsScrambling (off the ground, climbing a
+/// ledge or on a ladder) as of the last enemy AI tick; survivor bots aim
+/// at their "Head" attachment (SurvivorBehavior::SelectTargetPoint).
+static SCRAMBLING: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn publish_scrambling(ids: Vec<u64>) {
+    if let Ok(mut v) = SCRAMBLING.lock() {
+        *v = ids;
+    }
+}
+pub(crate) fn scrambling(id: u64) -> bool {
+    SCRAMBLING.lock().is_ok_and(|v| v.contains(&id))
+}
 #[derive(Default)]
 pub struct Crowd {
     cells: HashMap<(i32, i32), Vec<(u64, Vec3)>>,
@@ -572,6 +584,10 @@ impl Crowd {
     /// No movement at all for a moment (see `stalled`), early in a blocked
     /// spell: one sidestep per blocked spell, so a wedged actor does
     /// not zig-zag along the wall, and waits for its reroute instead.
+    /// ClimbUpToLedge in progress.
+    pub fn climbing(&self, id: u64) -> bool {
+        self.climbs.contains_key(&id)
+    }
     pub fn pinned(&self, id: u64) -> bool {
         self.stall.get(&id).is_some_and(|s| s.1 > 0.3 && s.2 < 0.5)
     }

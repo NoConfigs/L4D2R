@@ -208,6 +208,8 @@ fn update(
         Res<crate::collision::Collision>,
         Single<&crate::game::Body>,
         Res<crate::game_state::Squad>,
+        Option<Res<crate::l4d2r_navigation::Navigation>>,
+        Option<Res<crate::source_director::Director>>,
     ),
 ) {
     let (mut images, mut fonts, mut materials) = assets;
@@ -292,9 +294,14 @@ fn update(
             }
         }
     }
+    let travel = |a: Vec3, b: Vec3| spawn_state.3.as_ref().and_then(|n| n.travel_distance(a, b));
+    let range = crate::special_infected::GhostRange {
+        min_range: crate::special_infected::ghost_safety_range(spawn_state.4.as_deref()),
+        travel: &travel,
+    };
     let ready = visible
         && hunter.ghost
-        && crate::special_infected::can_spawn(&spawn_state.0, spawn_state.1.feet, &spawn_state.2);
+        && crate::special_infected::can_spawn(&spawn_state.0, spawn_state.1.feet, &spawn_state.2, &range);
     for (number, ghost, mut text, mut color) in &mut texts {
         let value = if number.is_some() {
             format!("{:.0}", state.health)

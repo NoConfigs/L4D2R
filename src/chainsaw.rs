@@ -69,6 +69,11 @@ pub struct Chainsaw {
     pitch_rate: f32,
     /// m_PitchDownTimer, counted down.
     pitch_hold: f32,
+    /// m_AttractInfectedTimer, counted down (elapsed at <= 0).
+    attract: f32,
+    /// Bumped on every NextBotManager::RushVictim call (within
+    /// chainsaw_attract_distance of the owner).
+    pub rush_serial: u64,
 }
 
 /// What one frame of the chainsaw did.
@@ -149,10 +154,19 @@ impl Chainsaw {
             out.empty = true;
             return out;
         }
+        // CChainsaw::ItemPostFrame: "Every second pulse a new zombie
+        // attract when idle or active".
+        self.attract -= dt;
+        if matches!(self.state, State::Idle | State::Active) && self.attract <= 0. {
+            self.rush_serial = self.rush_serial.wrapping_add(1);
+            self.attract = 1.;
+        }
         match self.state {
             State::Startup => {
                 self.startup += dt;
                 if self.startup > STARTUP {
+                    // STARTUP done: Chainsaw.Idle and a RushVictim.
+                    self.rush_serial = self.rush_serial.wrapping_add(1);
                     self.state = State::Idle;
                 }
             }
@@ -309,6 +323,26 @@ mod tests {
         run(&mut c, &mut clip, true, 0.1);
         assert_eq!(c.state, State::Active);
         assert!((STARTUP - 2.0583).abs() < 1e-3);
+    }
+
+    #[test]
+    fn running_chainsaw_rushes_victims_once_a_second() {
+        let mut c = Chainsaw::default();
+        let mut clip = 30;
+        run(&mut c, &mut clip, false, 2.0);
+        assert_eq!(c.rush_serial, 0, "start-up does not attract");
+        run(&mut c, &mut clip, false, 0.1);
+        // Start-up completion, then the (unstarted, elapsed) timer next frame.
+        assert_eq!(c.rush_serial, 2);
+        run(&mut c, &mut clip, false, 3.0);
+        assert_eq!(c.rush_serial, 5);
+        // Holstered: no pulses.
+        c.frame(false, &mut clip, false, false, false, DT);
+        let before = c.rush_serial;
+        for _ in 0..60 {
+            c.frame(false, &mut clip, false, false, false, DT);
+        }
+        assert_eq!(c.rush_serial, before);
     }
 
     #[test]

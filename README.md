@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Left 4 Dead 2, rebuilt from scratch in Rust, for PC and iPhone.</b><br>
-  <sub>Early testing · about 71% of the way to matching the original game</sub>
+  <sub>Early testing · about 72% of the way to matching the original game</sub>
 </p>
 
 ---
@@ -28,17 +28,17 @@ Because the engine is new, the game also runs where Left 4 Dead 2 never did. The
 
 | Area | Progress | |
 | --- | --- | --- |
-| Director (pacing, hordes, specials, bosses, finales) | 83% | `████████░░` |
+| Director (pacing, hordes, specials, bosses, finales) | 85% | `████████░░` |
 | Audio (sound, reverb, music, dialogue) | 82% | `████████░░` |
 | Engine core (maps, assets, collision, map logic) | 80% | `████████░░` |
-| Survivors (movement, weapons, items, bots) | 75% | `███████░░░` |
+| Survivors (movement, weapons, items, bots) | 77% | `███████░░░` |
 | Menus and HUD | 69% | `██████░░░░` |
 | Rendering (lighting, particles, gore, glows) | 61% | `██████░░░░` |
 | Game modes (campaign, survival, versus, scavenge) | 69% | `███████░░░` |
-| Infected (commons, specials, Tank, Witch) | 55% | `█████░░░░░` |
+| Infected (commons, specials, Tank, Witch) | 56% | `█████░░░░░` |
 | Physics (props, ragdolls) | 50% | `█████░░░░░` |
 | Multiplayer | 50% | `█████░░░░░` |
-| **Overall** | **≈71%** | `███████░░░` |
+| **Overall** | **≈72%** | `███████░░░` |
 
 Each system counts as matched (100%), working but approximate (50%) or missing (0%). The percentage measures closeness to the original, not playability. Most of the game is already playable from start to finish.
 
@@ -59,6 +59,10 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 - Scavenge halves as the survivors: generator, gas cans, clock and overtime.
 - Rescue closets: a survivor bot dead for a minute comes back in a nearby closet, waiting for a teammate to open the door.
 - Weapon spread, recoil and bullet penetration from the weapon scripts, the Witch's headshot stumble, and map colour correction.
+- Laser sights drawn with the original particle effects: the first-person beam and dot, plus the beam on survivor bots' guns.
+- No new special infected while a Tank is alive (unless you run past it), and quiet set-up time in finale areas, as in the original game.
+- Gauntlet finales (The Parish, Cold Stream): bots aren't slowed by common infected hits, and a Tank's car throws survivors rather than downing them.
+- Survivor bots choose guns like the original bots, drop the gun they replace, and pick up laser sights and upgrade ammo.
 - Main menu, options, lobby, chat, scoreboard and HUD.
 - Local and LAN multiplayer, including iPhone ↔ PC.
 - iPhone: touch controls, an adjustable HUD, and in-app Steam sign-in to download your game files.

@@ -185,6 +185,10 @@ pub struct Projectiles {
     pub impacts: u32,
 }
 impl Projectiles {
+    /// CDirector::IsActivePipeBombInPlay.
+    pub fn pipe_bomb_active(&self) -> bool {
+        !self.pipes.is_empty()
+    }
     pub fn attraction(
         &self,
         position: Vec3,
@@ -719,12 +723,23 @@ pub fn tick(
                         .fraction
                         >= 0.99
                 {
-                    enemy.health -= peak * (1. - distance / radius).max(0.)
-                        + if launcher {
-                            (1. - distance / stumble).max(0.)
-                        } else {
-                            0.
-                        };
+                    // GetAdjustedDamage (RadiusDamage dispatches TraceAttack):
+                    // a Tank takes z_tank_grenade_launcher_dmg_scale (3) from
+                    // the launcher's blast.
+                    let tank_scale = if launcher
+                        && crate::studio_hitboxes::Victim::of(&enemy.model) == crate::studio_hitboxes::Victim::Tank
+                    {
+                        crate::studio_hitboxes::TANK_GRENADE_LAUNCHER_SCALE
+                    } else {
+                        1.
+                    };
+                    enemy.health -= tank_scale
+                        * (peak * (1. - distance / radius).max(0.)
+                            + if launcher {
+                                (1. - distance / stumble).max(0.)
+                            } else {
+                                0.
+                            });
                     if launcher && upgraded_round == Some(crate::upgrades::Kind::Incendiary) {
                         commands.entity(id).insert(crate::upgrades::Burn(4.));
                     }

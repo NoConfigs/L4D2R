@@ -1387,6 +1387,66 @@ impl AnimationLibrary {
             .normalize_or_zero();
         Some((root.transform_point(local), direction, up))
     }
+    /// A named attachment of a rendered model (e.g. the view model's
+    /// "flashlight"): world position and its forward (+X) and up (+Z in
+    /// Source) axes, like `muzzle`.
+    pub fn attachment_frame(
+        &self,
+        path: &str,
+        entity: Entity,
+        root: &GlobalTransform,
+        playback: &PlaybackState,
+        name: &str,
+    ) -> Option<(Vec3, Vec3, Vec3)> {
+        let model = self.models.get(path)?;
+        let pose = &playback.0.get(&entity)?.last_pose;
+        let a = model.skeleton.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
+        let matrix = *pose.get(a.bone)? * a.local;
+        let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+        let forward = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::X)).normalize_or_zero();
+        let up = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::Y)).normalize_or_zero();
+        Some((root.transform_point(local), forward, up))
+    }
+    /// `attachment_frame` for a model bone-merged onto `parent` (a
+    /// survivor's world-model gun): the child's bones follow the parent's
+    /// same-named bones on the parent entity's last pose.
+    pub fn merged_attachment_frame(
+        &self,
+        parent: &str,
+        child: &str,
+        entity: Entity,
+        root: &GlobalTransform,
+        playback: &PlaybackState,
+        name: &str,
+    ) -> Option<(Vec3, Vec3, Vec3)> {
+        let parent = self.models.get(parent)?;
+        let model = self.models.get(child)?;
+        let pose = &playback.0.get(&entity)?.last_pose;
+        let a = model.skeleton.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
+        let merged = merge_skeleton_pose(&parent.skeleton, pose, &model.skeleton);
+        let matrix = *merged.get(a.bone)? * a.local;
+        let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+        let forward = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::X)).normalize_or_zero();
+        let up = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::Y)).normalize_or_zero();
+        Some((root.transform_point(local), forward, up))
+    }
+    /// CBaseAnimating::GetAttachment(name) on the last played pose, in
+    /// world space (case-insensitive name).
+    pub fn attachment_position(
+        &self,
+        path: &str,
+        entity: Entity,
+        root: &Transform,
+        playback: Option<&PlaybackState>,
+        name: &str,
+    ) -> Option<Vec3> {
+        let model = self.models.get(path)?;
+        let pose = &playback?.0.get(&entity)?.last_pose;
+        let a = model.skeleton.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
+        let matrix = *pose.get(a.bone)? * a.local;
+        let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+        Some(root.transform_point(local))
+    }
     pub fn hitbox_target(
         &self,
         path: &str,
@@ -4251,6 +4311,39 @@ mod merge_tests {
             }
         }
         std::fs::write("local-research/parity/muzzle-mount-geometry.txt", report).unwrap();
+    }
+    #[test]
+    fn primary_world_models_point_the_flashlight_up_axis_down_the_barrel() {
+        // SimulateLaserSight's third-person beam runs along the world model
+        // "flashlight" attachment's up (Source +Z) axis.
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        assert!(root.exists(), "retail install required for the world-model laser check");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).unwrap());
+        let read = |p: &str| assets.borrow_mut().read(p).ok();
+        let mut report = String::new();
+        for gun_path in [
+            "models/w_models/weapons/w_rifle_m16a2.mdl",
+            "models/w_models/weapons/w_smg_uzi.mdl",
+            "models/w_models/weapons/w_shotgun.mdl",
+            "models/w_models/weapons/w_autoshot_m4super.mdl",
+            "models/w_models/weapons/w_sniper_mini14.mdl",
+        ] {
+            let gun = Skeleton::load_with(gun_path, read).unwrap();
+            let pose = gun.pose_sequence(0, 0., true);
+            let frame = |needle: &str| {
+                gun.attachments
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().contains(needle))
+                    .map(|a| pose[a.bone] * a.local)
+            };
+            let light = frame("flashlight").unwrap_or_else(|| panic!("{gun_path}: no flashlight attachment"));
+            let muzzle = frame("muzzle").unwrap_or_else(|| panic!("{gun_path}: no muzzle attachment"));
+            let up = light.transform_vector3(XVec::Z).normalize();
+            let barrel = muzzle.transform_vector3(XVec::X).normalize();
+            report.push_str(&format!("{gun_path}: up.barrel {:.3}\n", up.dot(barrel)));
+            assert!(up.dot(barrel) > 0.9, "{gun_path}: flashlight up {up:?} vs barrel {barrel:?}");
+        }
+        eprintln!("{report}");
     }
     #[test]
     fn survivor_pistol_bone_merge_keeps_the_barrel_forward_and_grip_near_the_hand() {

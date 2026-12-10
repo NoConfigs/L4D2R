@@ -92,6 +92,14 @@ pub fn reaction(damage: f32, punch_damage: f32) -> Option<bool> {
         None
     }
 }
+/// CTerrorPlayer::OnTakeDamage: "A tank has hit us with a car. Be thrown
+/// rather than incapped during the gauntlet": DMG_CRUSH from a Tank-hit
+/// inflictor in an FT_GAUNTLET finale is scaled by 0.25 and always flings
+/// (Fling with the inflictor's velocity, PLAYERANIMEVENT_TANKPUNCHED, 3 s).
+/// Returns (damage scale, forced fling).
+pub fn gauntlet_car(gauntlet: bool, tank_hit: bool) -> (f32, bool) {
+    if gauntlet && tank_hit { (0.25, true) } else { (1., false) }
+}
 static REACTIONS: std::sync::Mutex<Vec<(usize, Reaction)>> = std::sync::Mutex::new(Vec::new());
 /// Reactions waiting for the AI knock system (survivor index, reaction).
 pub fn take_reactions() -> Vec<(usize, Reaction)> {
@@ -105,6 +113,7 @@ static RECENT: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize),
 pub fn apply(
     now: f32,
     punch_damage: f32,
+    gauntlet: bool,
     logic: &crate::l4d2r_cinematic::MapLogic,
     survivors: &[(usize, Vec3)],
     mut hurt: impl FnMut(usize, f32),
@@ -144,15 +153,18 @@ pub fn apply(
             let centre = (h.0 + h.1) * 0.5;
             let toward = (centre - (lo + hi) * 0.5).normalize_or_zero();
             let lost = velocity.dot(toward).max(0.);
-            let damage = impact_damage(body.mass, velocity, lost);
+            let mut damage = impact_damage(body.mass, velocity, lost);
             recent.insert((id, index), now);
             if damage > 0. {
-                hurt(index, damage);
                 let hit_at = TANK_HIT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).copied());
-                if hit_at.is_some_and(|at| (0. ..TANK_HIT_WINDOW).contains(&(logic.world.time - at))) {
+                let tank_hit = hit_at.is_some_and(|at| (0. ..TANK_HIT_WINDOW).contains(&(logic.world.time - at)));
+                let (scale, fling) = gauntlet_car(gauntlet, tank_hit);
+                damage *= scale;
+                hurt(index, damage);
+                if tank_hit {
                     let bevy = |v: Vec3| Vec3::new(v.x, v.z, -v.y) * crate::collision::UNIT;
                     let from = bevy((lo + hi) * 0.5);
-                    let r = match reaction(damage, punch_damage) {
+                    let r = match if fling { Some(true) } else { reaction(damage, punch_damage) } {
                         Some(true) => Some(Reaction::Fling { from, velocity: bevy(velocity) }),
                         Some(false) => Some(Reaction::Stagger { away: (bevy(centre) - from) * Vec3::new(1., 0., 1.) }),
                         None => None,
@@ -185,6 +197,11 @@ mod tests {
         assert_eq!(reaction(500., 24.), Some(true));
         assert_eq!(reaction(10., 24.), Some(false));
         assert_eq!(reaction(5., 24.), None);
+        // Gauntlet finale (c5m5, c13m4): a Tank's car does a quarter and
+        // always throws; outside a gauntlet or without a Tank, unchanged.
+        assert_eq!(gauntlet_car(true, true), (0.25, true));
+        assert_eq!(gauntlet_car(true, false), (1., false));
+        assert_eq!(gauntlet_car(false, true), (1., false));
         // Barely moving: nothing.
         assert_eq!(impact_damage(1500., Vec3::X * 20., 20.), 0.);
     }

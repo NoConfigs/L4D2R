@@ -12,6 +12,10 @@ pub struct Weapon {
     pub muzzle_effect: String,
     pub class: String,
     pub clip: u32,
+    /// Weapon script "Tier" (CCSWeaponInfo::GetWeaponTier, default 0).
+    pub tier: u8,
+    /// Weapon script "WeaponType" (rifle, shotgun, sniper_rifle, smg, ...).
+    pub weapon_type: String,
     pub damage: f32,
     pub cycle: f32,
     pub range: f32,
@@ -184,6 +188,8 @@ impl Weapon {
             muzzle_effect: get("MuzzleFlashEffect_1stPerson").unwrap_or("").into(),
             class: class.into(),
             clip: number("clip_size", 15.).clamp(1., 200.) as u32,
+            tier: number("Tier", 0.).clamp(0., 255.) as u8,
+            weapon_type: get("WeaponType").unwrap_or("").to_ascii_lowercase(),
             damage: number("Damage", 36.),
             cycle: number(
                 if melee.is_some() {
@@ -495,6 +501,8 @@ pub struct Match {
     /// Retail m_vecPunchAngle pitch in degrees (positive kicks the view up).
     /// View only: shots still follow the eye angles.
     pub view_punch: f32,
+    /// Punch roll in degrees (m_vecPunchAngle.z): survivor_incapacitated_roll.
+    pub view_roll: f32,
     pub throwable: Option<String>,
     pub throw_class: Option<String>,
     pub throw_stage: u8,
@@ -581,6 +589,7 @@ impl Match {
             shot_serial: 0,
             accuracy_bloom: 0.,
             view_punch: 0.,
+            view_roll: 0.,
             throwable: None,
             throw_class: None,
             throw_stage: 0,
@@ -765,15 +774,28 @@ impl Match {
         }
     }
     pub fn common_claw_damage(&mut self, amount: f32) {
+        self.common_claw_damage_as(amount, false);
+    }
+    /// `common_claw_damage` for a survivor bot: `gauntlet_bot` is
+    /// IsBot() && IsGauntletFinale(), which also leaves the speed alone.
+    pub fn common_claw_damage_as(&mut self, amount: f32, gauntlet_bot: bool) {
         let before = self.damage_serial;
+        let previous = self.common_hit_speed;
         self.damage(amount);
-        if self.damage_serial != before && !self.infected && !self.incap && !self.dead
-            && self.adrenaline_time <= 0.
-        {
+        if self.damage_serial == before {
+            return;
+        }
+        // OnTakeDamageInternal: a common's hit does not touch the modifier
+        // while adrenaline runs or a Jockey rides the survivor (bSlowedByHit
+        // false), so undo damage()'s reset.
+        let jockeyed = self.pinned && self.pinned_by == Some(crate::special_infected::SpecialClass::Jockey);
+        if !self.infected && !self.incap && !self.dead && self.adrenaline_time <= 0. && !jockeyed && !gauntlet_bot {
             // Measured on retail 2.2.4.3: the infected's hit sets 0.25, and
             // a subsequent claw restarts from 0.25 instead of stacking.
             self.common_hit_speed = 0.25;
             self.common_hit_serial = self.common_hit_serial.wrapping_add(1);
+        } else {
+            self.common_hit_speed = previous;
         }
     }
 
@@ -796,6 +818,10 @@ impl Match {
             return;
         }
         self.damage_serial = self.damage_serial.wrapping_add(1);
+        // CTerrorPlayer::OnTakeDamageInternal: damage not from a common
+        // ("damage didn't slow us") sets m_flVelocityModifier back to 1;
+        // common_claw_damage applies or restores the common's slow after.
+        self.common_hit_speed = 1.;
         if self.infected {
             self.health = (self.health - amount).max(0.);
             self.dead = self.health <= 0.;
@@ -1144,6 +1170,8 @@ pub(crate) mod tests {
             muzzle_effect: String::new(),
             class: "weapon_pistol".into(),
             clip: 15,
+            tier: 0,
+            weapon_type: "pistol".into(),
             damage: 36.,
             cycle: 0.175,
             range: 63.5,
@@ -1219,6 +1247,16 @@ pub(crate) mod tests {
         assert_eq!(s.gun().reserve, 0);
     }
     #[test]
+    fn gauntlet_finale_bots_are_not_slowed_by_common_hits() {
+        // terrorplayer.cpp OnTakeDamageInternal: bSlowedByHit is false for
+        // IsBot() && IsGauntletFinale().
+        let mut bot = Match::new(&pistol());
+        bot.common_claw_damage_as(1., true);
+        assert_eq!(bot.common_hit_speed, 1.);
+        bot.common_claw_damage_as(1., false);
+        assert_eq!(bot.common_hit_speed, 0.25);
+    }
+    #[test]
     fn common_claw_matches_retail_tag_and_ground_recovery() {
         let mut s = Match::new(&tests_weapon());
         s.damage(2.);
@@ -1246,6 +1284,23 @@ pub(crate) mod tests {
         assert_eq!(s.health, health - 2.);
         assert_eq!(s.common_ground_modifier(true), 1.);
         assert_eq!(s.common_hit_serial, 7);
+        // Any other damage resets the modifier to 1 ("damage didn't slow
+        // us"); a common's hit under adrenaline or while jockeyed leaves the
+        // current slow as it was.
+        s.adrenaline_time = 0.;
+        s.common_claw_damage(1.);
+        s.damage(1.);
+        assert_eq!(s.common_ground_modifier(true), 1.);
+        s.common_claw_damage(1.);
+        s.recover_common_ground_speed(true, 0.3);
+        s.adrenaline_time = 5.;
+        s.common_claw_damage(1.);
+        assert!((s.common_ground_modifier(true) - 0.35).abs() < 1e-6);
+        s.adrenaline_time = 0.;
+        s.pinned = true;
+        s.pinned_by = Some(crate::special_infected::SpecialClass::Jockey);
+        s.common_claw_damage(1.);
+        assert!((s.common_ground_modifier(true) - 0.35).abs() < 1e-6);
     }
 
     #[test]
@@ -1330,6 +1385,33 @@ mod dual_tests {
         assert_eq!(dual.shot_cycle(29, false), 0.075);
         assert_eq!(dual.shot_cycle(0, false), 0.2);
         assert_eq!(dual.shot_cycle(29, true), 0.3);
+    }
+    #[test]
+    fn retail_weapon_scripts_give_bot_tiers_and_types() {
+        let root =
+            std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        assert!(root.exists(), "retail L4D2 install is a required fixture");
+        let mut assets = SourceAssets::new(root, vec![]).unwrap();
+        for (class, tier, kind) in [
+            ("weapon_smg", 1, "smg"),
+            ("weapon_smg_silenced", 1, "smg"),
+            ("weapon_pumpshotgun", 1, "shotgun"),
+            ("weapon_shotgun_chrome", 1, "shotgun"),
+            ("weapon_rifle", 2, "rifle"),
+            ("weapon_rifle_ak47", 2, "rifle"),
+            ("weapon_rifle_desert", 2, "rifle"),
+            ("weapon_autoshotgun", 2, "shotgun"),
+            ("weapon_shotgun_spas", 2, "shotgun"),
+            ("weapon_hunting_rifle", 2, "sniper_rifle"),
+            ("weapon_sniper_military", 2, "sniper_rifle"),
+        ] {
+            let w = Weapon::load(&mut assets, class).unwrap();
+            assert_eq!((w.tier, w.weapon_type.as_str()), (tier, kind), "{class}");
+        }
+        for class in ["weapon_grenade_launcher", "weapon_rifle_m60"] {
+            let w = Weapon::load(&mut assets, class).unwrap();
+            println!("{class}: tier {} type {}", w.tier, w.weapon_type);
+        }
     }
     #[test]
     fn owned_melee_icons_and_impact_sounds_are_valid() {

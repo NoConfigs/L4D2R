@@ -58,6 +58,9 @@ pub struct CommonHit {
     pub one_shot: OneShot,
     pub kind: crate::infected_population::Kind,
     pub realism: bool,
+    /// A Witch (Infected, not ZOMBIE_NORMAL): Some(whether the buckshot
+    /// bonus applies; not in Realism, mutation8 or mutation12).
+    pub witch: Option<bool>,
 }
 /// The damage `Infected::TraceAttack` passes on for a common:
 /// 1. buckshot within z_shotgun_bonus_damage_range 100 gains
@@ -75,13 +78,14 @@ pub fn common_hit_damage(
     const BONUS_RANGE: f32 = 100.;
     const BONUS_MULTIPLIER: f32 = 5.;
     let mut damage = damage;
-    if hit.buckshot && hit.range <= BONUS_RANGE {
+    if hit.buckshot && hit.witch != Some(false) && hit.range <= BONUS_RANGE {
         let factor = (1. - hit.range / BONUS_RANGE).powi(2);
         damage += factor * (damage * (BONUS_MULTIPLIER - 1.));
     }
     if !hit.head && !hit.melee {
         damage *= body_damage_factor(crate::game_modes::damage_difficulty(difficulty));
-        let one_shot = match hit.one_shot {
+        // Only IsA( ZOMBIE_NORMAL ): never the Witch.
+        let one_shot = hit.witch.is_none() && match hit.one_shot {
             OneShot::Always => true,
             OneShot::ExceptRealism => !hit.realism,
             OneShot::None => false,
@@ -96,6 +100,62 @@ pub fn common_hit_damage(
         }
     }
     damage
+}
+/// Who a survivor's bullet hits: commons and the Witch are `Infected`
+/// (Infected::TraceAttack); special infected and the Tank are players
+/// (CCSPlayer::TraceAttack + CTerrorPlayer::GetAdjustedDamage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Victim {
+    Common,
+    Witch,
+    Special,
+    Tank,
+}
+impl Victim {
+    pub fn of(model: &str) -> Self {
+        if model.contains("/common_") {
+            Self::Common
+        } else if model.contains("witch") {
+            Self::Witch
+        } else if model.contains("hulk") {
+            Self::Tank
+        } else {
+            Self::Special
+        }
+    }
+    pub fn player(self) -> bool {
+        matches!(self, Self::Special | Self::Tank)
+    }
+}
+/// z_tank_autoshotgun_dmg_scale: buckshot from a tier-2 shotgun on a Tank.
+pub const TANK_AUTOSHOTGUN_SCALE: f32 = 0.85;
+/// z_tank_grenade_launcher_dmg_scale: launcher blasts on a Tank.
+pub const TANK_GRENADE_LAUNCHER_SCALE: f32 = 3.;
+/// A survivor's bullet on a special infected or Tank:
+/// - CCSPlayer::TraceAttack (not DMG_BLAST): head x4 (buckshot x1.25),
+///   stomach x1.25, legs x0.75, chest/arms/generic x1;
+/// - GetAdjustedDamage: a Tank ignores the hitgroup and takes
+///   z_tank_autoshotgun_dmg_scale from tier-2 shotgun buckshot; any
+///   positive result is at least 1. No difficulty factor and no shotgun
+///   proximity bonus (those are Infected::TraceAttack only).
+pub fn player_hit_damage(damage: f32, group: Option<i32>, buckshot: bool, blast: bool, tank: bool, tier2_shotgun: bool) -> f32 {
+    let mut adjusted = damage;
+    if !blast {
+        adjusted *= match group {
+            Some(1) if buckshot => 1.25,
+            Some(1) => 4.,
+            Some(3) => 1.25,
+            Some(6 | 7) => 0.75,
+            _ => 1.,
+        };
+    }
+    if tank {
+        adjusted = damage;
+        if tier2_shotgun && buckshot {
+            adjusted *= TANK_AUTOSHOTGUN_SCALE;
+        }
+    }
+    if adjusted > 0. { adjusted.max(1.) } else { adjusted }
 }
 impl Boxes {
     pub fn from_pose(sk: &Skeleton, pose: &[XMat], root: &Transform) -> Self {
@@ -192,7 +252,7 @@ mod common_hit_tests {
     use crate::campaign_settings::Difficulty::*;
     use crate::infected_population::Kind;
     fn hit() -> CommonHit {
-        CommonHit { head: false, melee: false, buckshot: false, range: 500., one_shot: OneShot::None, kind: Kind::Common, realism: false }
+        CommonHit { head: false, melee: false, buckshot: false, range: 500., one_shot: OneShot::None, kind: Kind::Common, realism: false, witch: None }
     }
     #[test]
     fn body_shots_use_the_difficulty_factor_and_heads_do_not() {
@@ -231,5 +291,31 @@ mod common_hit_tests {
         assert_eq!(OneShot::of("weapon_sniper_awp"), OneShot::ExceptRealism);
         assert_eq!(OneShot::of("weapon_pistol_magnum"), OneShot::Always);
         assert_eq!(OneShot::of("weapon_rifle"), OneShot::None);
+    }
+    #[test]
+    fn the_witch_skips_one_shots_and_loses_the_buckshot_bonus_in_realism() {
+        let witch = CommonHit { witch: Some(true), ..hit() };
+        let magnum = CommonHit { one_shot: OneShot::Always, ..witch };
+        assert_eq!(common_hit_damage(30., magnum, Expert), 15.);
+        let pellet = CommonHit { buckshot: true, range: 0., ..witch };
+        assert_eq!(common_hit_damage(25., pellet, Normal), 125.);
+        assert_eq!(common_hit_damage(25., CommonHit { witch: Some(false), ..pellet }, Normal), 25.);
+    }
+    #[test]
+    fn specials_take_cs_hitgroup_damage_and_tanks_take_it_raw() {
+        assert_eq!(Victim::of("models/infected/common_male01.mdl"), Victim::Common);
+        assert_eq!(Victim::of("models/infected/witch_bride.mdl"), Victim::Witch);
+        assert_eq!(Victim::of("models/infected/hulk_dlc3.mdl"), Victim::Tank);
+        assert_eq!(Victim::of("models/infected/hunter.mdl"), Victim::Special);
+        assert_eq!(player_hit_damage(33., Some(1), false, false, false, false), 132.);
+        assert_eq!(player_hit_damage(20., Some(1), true, false, false, false), 25.);
+        assert_eq!(player_hit_damage(20., Some(3), false, false, false, false), 25.);
+        assert_eq!(player_hit_damage(20., Some(6), false, false, false, false), 15.);
+        assert_eq!(player_hit_damage(20., Some(2), false, false, false, false), 20.);
+        assert_eq!(player_hit_damage(20., None, false, false, false, false), 20.);
+        assert_eq!(player_hit_damage(20., Some(1), false, true, false, false), 20.);
+        assert_eq!(player_hit_damage(33., Some(1), false, false, true, false), 33.);
+        assert_eq!(player_hit_damage(20., Some(1), true, false, true, true), 17.);
+        assert_eq!(player_hit_damage(0.4, Some(6), false, false, false, false), 1.);
     }
 }

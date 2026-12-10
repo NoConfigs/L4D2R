@@ -483,7 +483,15 @@ pub fn bot_pickups(
     mut stocks: Query<&mut Stock>,
     rendered: Query<(Entity, &Name, &Transform, Option<&PickupOwner>), Without<Pickup>>,
     logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
-    (mut scavenge, inside): (Option<ResMut<scavenge::Scavenge>>, Query<&PickupInside>),
+    (mut scavenge, inside, spawns, models, meshes, dropped, mut claims): (
+        Option<ResMut<scavenge::Scavenge>>,
+        Query<&PickupInside>,
+        Query<(Entity, &Pickup, &PickupMapEntity), With<Stock>>,
+        Option<Res<RenderModels>>,
+        Option<Res<Assets<Mesh>>>,
+        Query<&Dropped>,
+        Query<&mut crate::upgrades::Claims>,
+    ),
 ) {
     let _timing = crate::performance::scope("loot::bot_pickups");
     if state.infected || state.paused || crate::game_state::bots_stopped() {
@@ -524,7 +532,8 @@ pub fn bot_pickups(
                         .fraction
                             > 0.99
                     })
-                    && bot_wants(&member.state, &p.class, &rules)
+                    && bot_wants(&member.state, &member.model, &p.class, dropped.get(*e).ok().and_then(|d| d.0.as_ref()), &rules)
+                    && claims.get(*e).map_or(true, |c| index + 1 >= 4 || !c.0[index + 1])
             })
             .min_by(|a, b| {
                 a.1.origin
@@ -540,6 +549,24 @@ pub fn bot_pickups(
                 "weapon_defibrillator" => member.state.defibrillator = true,
                 "weapon_pain_pills" => member.state.pills = true,
                 "weapon_adrenaline" => member.state.adrenaline = true,
+                "upgrade_laser_sight" => {
+                    // Infinite: the laser box is not used up.
+                    if let Some(g) = member.state.primary.as_mut() {
+                        g.laser = true;
+                    }
+                    continue;
+                }
+                "upgrade_ammo_incendiary" | "upgrade_ammo_explosive" => {
+                    let kind = if p.class.ends_with("incendiary") {
+                        crate::upgrades::Kind::Incendiary
+                    } else {
+                        crate::upgrades::Kind::Explosive
+                    };
+                    if let Ok(mut c) = claims.get_mut(e) {
+                        crate::upgrades::claim(&mut member.state, &rules, &mut c, index + 1, kind);
+                    }
+                    continue;
+                }
                 "weapon_ammo" => {
                     if let Some(g) = &mut member.state.primary {
                         g.reserve = rules
@@ -551,7 +578,9 @@ pub fn bot_pickups(
                 }
                 _ => {
                     if let Some(w) = rules.weapons.get(&p.class) {
-                        member.state.primary = Some(Gun {
+                        // A dropped gun is that weapon entity, with its own
+                        // clip, reserve and upgrades; a spawn gives a new one.
+                        let gun = dropped.get(e).ok().and_then(|d| d.0.clone()).unwrap_or(Gun {
                             laser: false,
                             ammo_upgrade: None,
                             upgraded_rounds: 0,
@@ -559,9 +588,38 @@ pub fn bot_pickups(
                             ammo: w.clip,
                             reserve: w.reserve_capacity(),
                         });
-                        member.state.slot = 1;
-                        member.state.reload = 0.;
-                        member.state.reload_phase = 0;
+                        // CTerrorPlayer::BumpWeapon -> DropWeaponInSlot: the gun
+                        // holding the slot is absorbed by a nearby spawn or
+                        // tossed 48 units behind the bot's eye angles.
+                        let mut dropped = Vec::new();
+                        if matches!(w.class.as_str(), "weapon_pistol" | "weapon_pistol_magnum") {
+                            let old = member.state.pistol.clone();
+                            let pairs = w.class == "weapon_pistol" && old.class == "weapon_pistol";
+                            if !member.state.pickup_secondary(gun) {
+                                continue;
+                            }
+                            if !pairs {
+                                if old.class == "weapon_pistol_dual" {
+                                    dropped.extend([("weapon_pistol".to_string(), None), ("weapon_pistol".to_string(), None)]);
+                                } else {
+                                    dropped.push((old.class.clone(), Some(old)));
+                                }
+                            }
+                        } else {
+                            if let Some(old) = member.state.primary.replace(gun) {
+                                dropped.push((old.class.clone(), Some(old)));
+                            }
+                            member.state.slot = 1;
+                            member.state.reload = 0.;
+                            member.state.reload_phase = 0;
+                        }
+                        let center = member.position + Vec3::Y * crate::collision::HEIGHT * 0.5;
+                        let toss = bot_drop_toss(&collision, center, member.aim);
+                        for (class, old) in dropped {
+                            if !absorb(&mut commands, &class, old.as_ref(), center, &spawns, &mut stocks, logic.as_deref(), &rendered) {
+                                drop_item(&mut commands, models.as_deref(), meshes.as_deref(), &rules, &collision, &class, toss, old);
+                            }
+                        }
                     }
                 }
             }
@@ -571,10 +629,17 @@ pub fn bot_pickups(
         }
     }
 }
+/// CSWeaponDrop for a bot: 48 units behind -AngleVectors(eye angles) from
+/// WorldSpaceCenter, stopped short by world geometry.
+fn bot_drop_toss(collision: &crate::collision::Collision, center: Vec3, aim: Vec3) -> Vec3 {
+    let back = -aim.normalize_or(Vec3::NEG_Z) * 48. * crate::collision::UNIT;
+    let trace = collision.trace(center, center + back, Vec3::ZERO);
+    center + back * trace.fraction
+}
 /// Items a survivor bot collects: a medkit or defibrillator when it has
 /// neither, pills or adrenaline likewise, ammo when its reserve is short,
 /// and a better-ranked primary.
-pub(crate) fn bot_wants(state: &Match, class: &str, rules: &Rules) -> bool {
+pub(crate) fn bot_wants(state: &Match, model: &str, class: &str, ground: Option<&Gun>, rules: &Rules) -> bool {
     match class {
         "weapon_first_aid_kit" | "weapon_defibrillator" => !state.medkit && !state.defibrillator,
         "weapon_pain_pills" | "weapon_adrenaline" => !state.pills && !state.adrenaline,
@@ -584,45 +649,157 @@ pub(crate) fn bot_wants(state: &Match, class: &str, rules: &Rules) -> bool {
                 .get(&g.class)
                 .is_some_and(|w| g.reserve < w.reserve_capacity())
         }),
-        _ => {
-            rules
-                .weapons
-                .get(class)
-                .is_some_and(|w| bot_primary_rank(&w.class).is_some())
-                && bot_wants_primary(state, class)
+        // ChooseItem WEAPON_UPGRADE_ITEM (sb_use_upgrades 1): a primary that
+        // lacks this upgrade. Ammo piles are one use per survivor (the claim
+        // is checked by the caller).
+        "upgrade_laser_sight" => state.primary.as_ref().is_some_and(|g| !g.laser && rules.weapons.get(&g.class).is_some_and(|w| !w.melee())),
+        "upgrade_ammo_incendiary" | "upgrade_ammo_explosive" => {
+            let kind = if class.ends_with("incendiary") {
+                crate::upgrades::Kind::Incendiary
+            } else {
+                crate::upgrades::Kind::Explosive
+            };
+            state.primary.as_ref().is_some_and(|g| {
+                !(g.ammo_upgrade == Some(kind) && g.upgraded_rounds > 0)
+                    && rules.weapons.get(&g.class).is_some_and(|w| !w.melee())
+            })
+        }
+        // ChooseItem: a second pistol while holding one that can be paired;
+        // the Magnum unless the bot is Coach or Ellis, or already has one.
+        "weapon_pistol" => state.pistol.class == "weapon_pistol",
+        "weapon_pistol_magnum" => {
+            let m = model.to_ascii_lowercase();
+            !m.contains("coach") && !m.contains("mechanic") && state.pistol.class != "weapon_pistol_magnum"
+        }
+        _ => rules.weapons.get(class).is_some_and(|w| {
+            let held = state.primary.as_ref().and_then(|g| rules.weapons.get(&g.class).map(|info| (g, info)));
+            let mode = crate::game_modes::current();
+            bot_wants_gun(
+                Character::of(model),
+                held.map(|(g, info)| HeldGun {
+                    class: &g.class,
+                    tier: info.tier,
+                    weapon_type: &info.weapon_type,
+                    ammo: g.ammo + g.reserve,
+                    max_carry: info.reserve_capacity(),
+                }),
+                w,
+                // GetExtraAmmoCount: a dropped gun's own reserve; a weapon
+                // spawn's gun comes with a full one.
+                ground.map_or(w.reserve_capacity(), |g| g.reserve),
+                mode.player_zombies,
+                mode.base == crate::game_modes::Base::Survival,
+            )
+        }),
+    }
+}
+/// The survivor whose preferences IsFavoriteWeapon applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Character {
+    /// Nick, Rochelle, Bill, Louis (the default case).
+    Rifleman,
+    /// Ellis, Zoey.
+    Sniper,
+    Coach,
+    /// Francis.
+    Biker,
+}
+impl Character {
+    pub(crate) fn of(model: &str) -> Self {
+        let m = model.to_ascii_lowercase();
+        if m.contains("mechanic") || m.contains("teenangst") {
+            Self::Sniper
+        } else if m.contains("coach") {
+            Self::Coach
+        } else if m.contains("biker") {
+            Self::Biker
+        } else {
+            Self::Rifleman
         }
     }
 }
-fn bot_primary_rank(class: &str) -> Option<u8> {
-    match class {
-        "weapon_smg"
-        | "weapon_smg_silenced"
-        | "weapon_smg_mp5"
-        | "weapon_pumpshotgun"
-        | "weapon_shotgun_chrome" => Some(1),
-        "weapon_rifle"
-        | "weapon_rifle_ak47"
-        | "weapon_rifle_desert"
-        | "weapon_rifle_sg552"
-        | "weapon_autoshotgun"
-        | "weapon_shotgun_spas"
-        | "weapon_hunting_rifle"
-        | "weapon_sniper_military"
-        | "weapon_sniper_scout"
-        | "weapon_sniper_awp" => Some(2),
-        _ => None,
+pub(crate) struct HeldGun<'a> {
+    pub class: &'a str,
+    pub tier: u8,
+    pub weapon_type: &'a str,
+    /// Clip1 + reserve.
+    pub ammo: u32,
+    /// GetAmmoDef()->MaxCarry for its ammo type.
+    pub max_carry: u32,
+}
+fn is_primary(w: &crate::game_state::Weapon) -> bool {
+    matches!(w.weapon_type.as_str(), "rifle" | "shotgun" | "sniper_rifle" | "smg")
+        || matches!(w.class.as_str(), "weapon_grenade_launcher" | "weapon_rifle_m60")
+}
+/// ScavengeScan (survivorscavenge.cpp) for a primary-slot gun: EnumList's
+/// same-weapon rule, ChooseItem's tier rules with m_bPrimaryWeaponLowOnAmmo
+/// (clip + reserve < MaxCarry / 3) and IsFavoriteWeapon, then "don't pick
+/// up any primary weapon unless it has ample ammo" (>= MaxCarry / 4 extra)
+/// while already holding one. No human spectator is assumed (an idle
+/// human's bot keeps its tier-two gun).
+pub(crate) fn bot_wants_gun(
+    character: Character,
+    held: Option<HeldGun>,
+    candidate: &crate::game_state::Weapon,
+    ground_ammo: u32,
+    player_zombies: bool,
+    survival: bool,
+) -> bool {
+    if !is_primary(candidate) {
+        return false;
+    }
+    let low = held.as_ref().is_some_and(|h| h.ammo < h.max_carry / 3);
+    if held.as_ref().is_some_and(|h| h.class == candidate.class) && !low {
+        return false;
+    }
+    let has_tier = |tier: u8| held.as_ref().is_some_and(|h| h.tier == tier);
+    let has_type = |kind: &str| held.as_ref().is_some_and(|h| h.weapon_type == kind);
+    match candidate.tier {
+        1 => {
+            if (has_tier(1) || has_tier(2)) && !low {
+                return false;
+            }
+        }
+        2 => {
+            if has_tier(2) && !low && !favorite(character, candidate, &has_tier, &has_type, player_zombies, survival) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    held.is_none() || ground_ammo >= candidate.reserve_capacity() / 4
+}
+fn favorite(
+    character: Character,
+    candidate: &crate::game_state::Weapon,
+    has_tier: &dyn Fn(u8) -> bool,
+    has_type: &dyn Fn(&str) -> bool,
+    player_zombies: bool,
+    survival: bool,
+) -> bool {
+    let tier_two = candidate.tier == 2;
+    let kind = candidate.weapon_type.as_str();
+    let wanted = |t: &str| kind == t && (!has_type(t) || !has_tier(2));
+    match character {
+        Character::Sniper => {
+            tier_two
+                && if player_zombies || survival {
+                    wanted("shotgun")
+                } else {
+                    kind == "sniper_rifle" && !has_type("sniper_rifle")
+                }
+        }
+        Character::Coach => {
+            if tier_two {
+                wanted("shotgun")
+            } else {
+                kind == "shotgun" && !has_type("shotgun") && !has_tier(2)
+            }
+        }
+        Character::Biker => tier_two && wanted("shotgun"),
+        Character::Rifleman => tier_two && wanted("rifle"),
     }
 }
-fn bot_wants_primary(state: &Match, class: &str) -> bool {
-    let Some(rank) = bot_primary_rank(class) else {
-        return false;
-    };
-    state
-        .primary
-        .as_ref()
-        .is_none_or(|gun| rank > bot_primary_rank(&gun.class).unwrap_or(0))
-}
-
 /// Retail SurvivorCollectObject ("Scavenging something"), from server.dll
 /// build a93ec916: the decision FUN_1039d480, candidate gathering
 /// FUN_103a4ef0 / FUN_103a4c90, and the SurvivorUseObject base
@@ -798,6 +975,8 @@ pub mod scavenge {
         navigation: Option<Res<crate::l4d2r_navigation::Navigation>>,
         logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
         director: Option<Res<crate::source_director::Director>>,
+        dropped: Query<&Dropped>,
+        claims: Query<&crate::upgrades::Claims>,
     ) {
         let _timing = crate::performance::scope("loot::scavenge");
         if state.infected || state.paused || crate::game_state::bots_stopped() {
@@ -849,10 +1028,11 @@ pub mod scavenge {
             .filter(|(_, e)| e.health > 0.)
             .map(|(t, _)| t.translation)
             .collect();
-        let wanted = |state: &Match, e: Entity, p: &Pickup, binding: Option<&PickupMapEntity>| {
-            pickup_active(binding, logic.as_deref())
+        let wanted = |state: &Match, model: &str, who: usize, e: Entity, p: &Pickup, binding: Option<&PickupMapEntity>| {
+            claims.get(e).map_or(true, |c| who >= 4 || !c.0[who])
+                && pickup_active(binding, logic.as_deref())
                 && stocks.get(e).map_or(true, |s| s.remaining != 0)
-                && bot_wants(state, &p.class, &rules)
+                && bot_wants(state, model, &p.class, dropped.get(e).ok().and_then(|d| d.0.as_ref()), &rules)
         };
         for (index, member) in squad.0.iter().enumerate() {
             if member.state.dead
@@ -872,7 +1052,7 @@ pub mod scavenge {
                 if !pickups
                     .get(e)
                     .is_ok_and(|(e, p, binding)| {
-                        wanted(&member.state, e, p, binding)
+                        wanted(&member.state, &member.model, index + 1, e, p, binding)
                             && roof_floor.is_none_or(|floor| member.position.y >= floor && p.origin.y >= floor)
                     })
                 {
@@ -929,7 +1109,7 @@ pub mod scavenge {
                         && d.y <= ABOVE
                         && d.y >= -BELOW.min(SEARCH)
                         && !taken.contains(e)
-                        && wanted(&member.state, *e, p, *binding)
+                        && wanted(&member.state, &member.model, index + 1, *e, p, *binding)
                         && !infected
                             .iter()
                             .any(|i| i.distance(p.origin) <= INFECTED_CLEARANCE)
@@ -992,8 +1172,63 @@ pub mod scavenge {
     #[cfg(test)]
     mod tests {
         use super::*;
+        fn bot_wants_test(state: &Match, model: &str, class: &str, rules: &Rules) -> bool {
+            bot_wants(state, model, class, None, rules)
+        }
         fn pistol_state() -> Match {
             Match::new(&crate::game_state::tests_weapon())
+        }
+        fn gun(class: &str, tier: u8, kind: &str) -> crate::game_state::Weapon {
+            let mut w = crate::game_state::tests_weapon();
+            w.class = class.into();
+            w.tier = tier;
+            w.weapon_type = kind.into();
+            w
+        }
+        fn held<'a>(w: &'a crate::game_state::Weapon, ammo: u32) -> HeldGun<'a> {
+            HeldGun { class: &w.class, tier: w.tier, weapon_type: &w.weapon_type, ammo, max_carry: w.reserve_capacity() }
+        }
+        #[test]
+        fn bots_choose_guns_like_retail_scavenge_scan() {
+            let smg = gun("weapon_smg", 1, "smg");
+            let pump = gun("weapon_pumpshotgun", 1, "shotgun");
+            let rifle = gun("weapon_rifle", 2, "rifle");
+            let ak = gun("weapon_rifle_ak47", 2, "rifle");
+            let spas = gun("weapon_shotgun_spas", 2, "shotgun");
+            let military = gun("weapon_sniper_military", 2, "sniper_rifle");
+            let gl = gun("weapon_grenade_launcher", 0, "grenade_launcher");
+            use Character::*;
+            let wants = |c, h: Option<HeldGun>, w: &crate::game_state::Weapon| bot_wants_gun(c, h, w, w.reserve_capacity(), false, false);
+            // No primary: any tier-one or tier-two gun.
+            assert!(wants(Rifleman, None, &smg));
+            assert!(wants(Rifleman, None, &rifle));
+            // Tier zero (the grenade launcher here) is not wanted.
+            assert!(!wants(Rifleman, None, &gl));
+            // Tier one held: another tier one only when low on ammo (< 650 / 3).
+            assert!(!wants(Rifleman, Some(held(&smg, 400)), &pump));
+            assert!(wants(Rifleman, Some(held(&smg, 200)), &pump));
+            // Tier one held: tier two always.
+            assert!(wants(Rifleman, Some(held(&smg, 600)), &spas));
+            // The same gun only when low.
+            assert!(!wants(Rifleman, Some(held(&rifle, 300)), &rifle));
+            assert!(wants(Rifleman, Some(held(&rifle, 100)), &rifle));
+            // Tier two held: only a favourite.
+            assert!(!wants(Rifleman, Some(held(&spas, 80)), &military));
+            assert!(wants(Rifleman, Some(held(&spas, 80)), &ak));
+            assert!(!wants(Rifleman, Some(held(&rifle, 300)), &ak), "already has a tier-two rifle");
+            assert!(wants(Biker, Some(held(&rifle, 300)), &spas));
+            assert!(wants(Sniper, Some(held(&rifle, 300)), &military));
+            assert!(!wants(Sniper, Some(held(&military, 150)), &spas));
+            // Versus/Survival: Ellis and Zoey prefer the tier-two shotgun.
+            assert!(bot_wants_gun(Sniper, Some(held(&military, 150)), &spas, 90, true, false));
+            // Tier one held: never a downgrade to tier one even for Coach.
+            assert!(!wants(Coach, Some(held(&rifle, 300)), &pump));
+            // A dropped gun with less than MaxCarry / 4 extra is ignored.
+            assert!(!bot_wants_gun(Rifleman, Some(held(&smg, 600)), &rifle, 50, false, false));
+            assert!(bot_wants_gun(Rifleman, None, &rifle, 0, false, false));
+            assert_eq!(Character::of("models/survivors/survivor_teenangst.mdl"), Sniper);
+            assert_eq!(Character::of("models/survivors/survivor_biker.mdl"), Biker);
+            assert_eq!(Character::of("models/survivors/survivor_gambler.mdl"), Rifleman);
         }
         #[test]
         fn a_bot_waits_two_calm_seconds_and_drops_its_item_to_fight() {
@@ -1013,11 +1248,41 @@ pub mod scavenge {
                 weapons: Default::default(),
             };
             let mut state = pistol_state();
-            assert!(bot_wants(&state, "weapon_pain_pills", &rules));
+            assert!(bot_wants_test(&state, "", "weapon_pain_pills", &rules));
             state.pills = true;
-            assert!(!bot_wants(&state, "weapon_pain_pills", &rules));
-            assert!(!bot_wants(&state, "weapon_adrenaline", &rules));
-            assert!(bot_wants(&state, "weapon_first_aid_kit", &rules));
+            assert!(!bot_wants_test(&state, "", "weapon_pain_pills", &rules));
+            assert!(!bot_wants_test(&state, "", "weapon_adrenaline", &rules));
+            assert!(bot_wants_test(&state, "", "weapon_first_aid_kit", &rules));
+            // Secondaries (ChooseItem pistol / magnum branches).
+            assert!(bot_wants_test(&state, "", "weapon_pistol", &rules));
+            assert!(bot_wants_test(&state, "survivor_gambler", "weapon_pistol_magnum", &rules));
+            assert!(!bot_wants_test(&state, "models/survivors/survivor_coach.mdl", "weapon_pistol_magnum", &rules));
+            assert!(!bot_wants_test(&state, "models/survivors/survivor_mechanic.mdl", "weapon_pistol_magnum", &rules));
+            state.pistol.class = "weapon_pistol_dual".into();
+            assert!(!bot_wants_test(&state, "", "weapon_pistol", &rules));
+            state.pistol.class = "weapon_pistol_magnum".into();
+            assert!(!bot_wants_test(&state, "", "weapon_pistol", &rules), "a magnum cannot be dual wielded");
+            assert!(!bot_wants_test(&state, "", "weapon_pistol_magnum", &rules));
+            // A dropped tier-two rifle needs MaxCarry / 4 (90) extra rounds
+            // while the bot already holds a primary.
+            let mut rifle = crate::game_state::tests_weapon();
+            rifle.class = "weapon_rifle".into();
+            rifle.tier = 2;
+            rifle.weapon_type = "rifle".into();
+            let mut smg = rifle.clone();
+            smg.class = "weapon_smg".into();
+            smg.tier = 1;
+            smg.weapon_type = "smg".into();
+            let rules = Rules {
+                pistol: crate::game_state::tests_weapon(),
+                weapons: std::collections::HashMap::from([(rifle.class.clone(), rifle), (smg.class.clone(), smg)]),
+            };
+            state.primary = Some(Gun { laser: false, ammo_upgrade: None, upgraded_rounds: 0, class: "weapon_smg".into(), ammo: 50, reserve: 600 });
+            let ground = |reserve| Gun { laser: false, ammo_upgrade: None, upgraded_rounds: 0, class: "weapon_rifle".into(), ammo: 50, reserve };
+            assert!(!bot_wants(&state, "", "weapon_rifle", Some(&ground(80)), &rules));
+            assert!(bot_wants(&state, "", "weapon_rifle", Some(&ground(90)), &rules));
+            state.primary = None;
+            assert!(bot_wants(&state, "", "weapon_rifle", Some(&ground(0)), &rules), "no primary: any ammo");
         }
         #[test]
         fn retail_scavenge_ranges() {
@@ -1032,11 +1297,68 @@ pub mod scavenge {
 mod placement_tests {
     use super::*;
     #[test]
+    fn a_bot_drops_the_gun_it_replaces() {
+        let pistol = crate::game_state::tests_weapon();
+        let mut rifle = pistol.clone();
+        rifle.class = "weapon_rifle".into();
+        rifle.tier = 2;
+        rifle.weapon_type = "rifle".into();
+        let mut smg = pistol.clone();
+        smg.class = "weapon_smg".into();
+        smg.tier = 1;
+        smg.weapon_type = "smg".into();
+        let mut member = crate::game_state::Companion {
+            state: Match::new(&pistol),
+            position: Vec3::ZERO,
+            spawn: Vec3::ZERO,
+            model: String::new(),
+            vertical: 0.,
+            cooldown: 0.,
+            revive_time: 0.,
+            aim: Vec3::NEG_Z,
+        };
+        member.state.primary = Some(Gun {
+            laser: true,
+            ammo_upgrade: None,
+            upgraded_rounds: 0,
+            class: "weapon_smg".into(),
+            ammo: 50,
+            reserve: 600,
+        });
+        let mut state = Match::new(&pistol);
+        state.paused = false;
+        let mut app = App::new();
+        app.insert_resource(state)
+            .insert_resource(Rules {
+                pistol: pistol.clone(),
+                weapons: std::collections::HashMap::from([(rifle.class.clone(), rifle), (smg.class.clone(), smg)]),
+            })
+            .insert_resource(Squad(vec![member]))
+            .insert_resource(crate::collision::Collision::default())
+            .add_systems(Update, bot_pickups);
+        app.world_mut().spawn(Pickup { class: "weapon_rifle".into(), origin: Vec3::ZERO });
+        app.update();
+        let held = app.world().resource::<Squad>().0[0].state.primary.clone().unwrap();
+        assert_eq!(held.class, "weapon_rifle");
+        let mut q = app.world_mut().query::<(&Pickup, &Dropped)>();
+        let drops: Vec<_> = q.iter(app.world()).map(|(p, d)| (p.class.clone(), d.0.clone())).collect();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].0, "weapon_smg");
+        // The dropped gun keeps its own ammo and laser.
+        assert!(drops[0].1.as_ref().is_some_and(|g| g.laser && g.ammo == 50 && g.reserve == 600));
+        // Behind the bot (it faces -Z).
+        let mut q = app.world_mut().query::<(&Pickup, &Transform)>();
+        assert!(q.iter(app.world()).any(|(p, t)| p.class == "weapon_smg" && t.translation.z > 0.));
+    }
+    #[test]
     fn bots_share_finite_weapon_stock_and_refill_without_consuming_ammo_piles() {
         let pistol = crate::game_state::tests_weapon();
         let mut rifle = pistol.clone();
         rifle.class = "weapon_rifle".into();
         rifle.clip = 50;
+        // weapon_rifle.txt: "Tier" "2", "WeaponType" "rifle".
+        rifle.tier = 2;
+        rifle.weapon_type = "rifle".into();
         let mut app = App::new();
         let mut state = Match::new(&pistol);
         state.paused = false;

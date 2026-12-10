@@ -1,6 +1,7 @@
 //! Bot visual acquisition and aim reconstructed from the owned retail binary.
-//! Nearby movement and attack cues can orient the bot; full sound events,
-//! shared knowledge and retail threat priorities remain separate gaps.
+//! Nearby movement and attack cues can orient the bot; full sound events
+//! and shared knowledge remain separate gaps. Threat priority follows
+//! SurvivorBehavior::SelectMoreDangerousThreat (`threat`).
 use crate::{collision::UNIT, game_state::Weapon};
 use bevy::prelude::*;
 pub const VISION_RANGE: f32 = 1500. * UNIT;
@@ -398,5 +399,238 @@ mod tests {
             })
             .count();
         assert!(hits > 0 && hits < 80, "all shots must not auto-hit: {hits}");
+    }
+}
+
+/// Retail survivor-bot threat ordering: SurvivorIntention sorts its
+/// recognized set with SurvivorBehavior::SelectMoreDangerousThreat
+/// (survivorbehavior.cpp), whose danger tests are SurvivorIntention::
+/// IsImmediatelyDangerousTo / IsDangerousTo and the per-class
+/// Is<Class>ImmediatelyDangerousTo (survivorintention.cpp). All distances
+/// are Source units, survivor origin to infected origin.
+pub mod threat {
+    /// sb_threat_medium_range: "too close for comfort, even when neutral".
+    pub const MEDIUM_RANGE: f32 = 300.;
+    /// sb_threat_far_range: a threat if near several other threats.
+    pub const FAR_RANGE: f32 = 600.;
+    /// sb_threat_very_far_range: too far even for boss infected.
+    pub const VERY_FAR_RANGE: f32 = 1500.;
+    /// z_exploding_outer_radius, z_vomit_range, tongue_range, z_spit_range,
+    /// z_jockey_leap_range.
+    pub const EXPLODING_OUTER_RADIUS: f32 = 200.;
+    pub const VOMIT_RANGE: f32 = 300.;
+    pub const TONGUE_RANGE: f32 = 750.;
+    pub const SPIT_RANGE: f32 = 900.;
+    pub const JOCKEY_LEAP_RANGE: f32 = 200.;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Class {
+        Common,
+        Witch,
+        Tank,
+        Hunter,
+        Smoker,
+        Boomer,
+        Charger,
+        Spitter,
+        Jockey,
+    }
+    /// IBody arousal: neutral (wandering), alert, intense (attacking).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Arousal {
+        Neutral,
+        Alert,
+        Intense,
+    }
+    /// Who a special is holding (pounce, tongue, pummel or ride).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Hold {
+        Nobody,
+        Me,
+        Other,
+    }
+    /// One recognized infected as seen by one survivor bot.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Threat {
+        pub class: Class,
+        pub distance: f32,
+        /// IsLineOfSightClear( infected, IGNORE_ACTORS ).
+        pub los: bool,
+        pub arousal: Arousal,
+        /// The infected's facing dotted with the direction to the bot.
+        pub looking: f32,
+        pub hold: Hold,
+        /// IsAbilityReadyToFire() || IsActive().
+        pub ability: bool,
+        /// The ability is firing now (a Tank's rock throw).
+        pub active: bool,
+        /// A Hunter's lunge: its velocity direction dotted with the
+        /// direction to the bot.
+        pub lunge: Option<f32>,
+        /// Other recognized threats within 250 units (counted up to 3).
+        pub crowd: usize,
+        /// A riot common's armour (INFECTED_FLAG_CHEST_PROTECTED), not
+        /// stumbling.
+        pub armoured: bool,
+    }
+    /// World state the tests read.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct World {
+        pub tank_in_play: bool,
+        pub pipe_bomb_active: bool,
+        /// The bot is a Smoker's tongue victim.
+        pub tongued: bool,
+    }
+    fn held(t: &Threat) -> Option<bool> {
+        match t.hold {
+            Hold::Me => Some(true),
+            Hold::Other => Some(false),
+            Hold::Nobody => None,
+        }
+    }
+    pub fn immediately_dangerous(t: &Threat, w: &World) -> bool {
+        let d = t.distance;
+        match t.class {
+            Class::Tank => {
+                (t.active && t.los) || d < 300. || t.looking >= 0.7 && d <= 750. && t.los
+            }
+            Class::Witch => match t.arousal {
+                Arousal::Neutral => false,
+                Arousal::Alert => t.looking >= 0.7071,
+                Arousal::Intense => true,
+            },
+            Class::Boomer => {
+                d < 1.2 * EXPLODING_OUTER_RADIUS && t.los
+                    || t.ability && d < 2. * VOMIT_RANGE && t.los
+            }
+            Class::Smoker => {
+                if w.tongued {
+                    return true;
+                }
+                if let Some(me) = held(t) {
+                    return me;
+                }
+                t.ability && d < 1.25 * TONGUE_RANGE && t.los || d < MEDIUM_RANGE && t.los
+            }
+            Class::Hunter => {
+                if let Some(me) = held(t) {
+                    return me;
+                }
+                t.lunge.is_some_and(|dot| dot > 0.8) || d < MEDIUM_RANGE && t.los
+            }
+            Class::Charger => held(t).unwrap_or(d < MEDIUM_RANGE && t.los),
+            Class::Spitter => d < SPIT_RANGE && t.los,
+            Class::Jockey => held(t).unwrap_or(d < JOCKEY_LEAP_RANGE && t.los),
+            Class::Common => {
+                let reach = if w.tank_in_play { 36. } else { 100. };
+                d <= reach && t.arousal == Arousal::Intense && t.looking >= 0.5 && t.los
+            }
+        }
+    }
+    pub fn dangerous(t: &Threat, w: &World) -> bool {
+        match t.class {
+            Class::Tank => true,
+            Class::Common => {
+                if w.pipe_bomb_active {
+                    return false;
+                }
+                // Riot commons with the bot in their field of view
+                // (IsInFieldOfView: BCC_DEFAULT_LOOK_TOWARDS_TOLERANCE 0.9)
+                // are left alone unless close.
+                if t.armoured && t.looking >= 0.9 && t.distance > 48. {
+                    return false;
+                }
+                let danger = t.arousal != Arousal::Neutral
+                    || t.distance < MEDIUM_RANGE
+                    || t.distance < FAR_RANGE && t.crowd >= 3;
+                danger && t.los
+            }
+            _ => t.distance < VERY_FAR_RANGE,
+        }
+    }
+    /// SelectMoreDangerousThreat as a rank (higher first, then closer):
+    /// immediate danger, then a Tank, then danger, then the rest.
+    pub fn rank(t: &Threat, w: &World) -> u8 {
+        if immediately_dangerous(t, w) {
+            3
+        } else if t.class == Class::Tank {
+            2
+        } else if dangerous(t, w) {
+            1
+        } else {
+            0
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn common(distance: f32) -> Threat {
+            Threat {
+                class: Class::Common,
+                distance,
+                los: true,
+                arousal: Arousal::Intense,
+                looking: 1.,
+                hold: Hold::Nobody,
+                ability: false,
+                active: false,
+                lunge: None,
+                crowd: 0,
+                armoured: false,
+            }
+        }
+        #[test]
+        fn a_common_in_my_face_outranks_a_distant_tank_which_outranks_other_commons() {
+            let w = World { tank_in_play: true, ..World::default() };
+            let tank = Threat { class: Class::Tank, distance: 900., looking: 0., ..common(0.) };
+            assert_eq!(rank(&tank, &w), 2);
+            // With a Tank in play only commons within 36 units are immediate.
+            assert_eq!(rank(&common(30.), &w), 3);
+            assert_eq!(rank(&common(80.), &w), 1);
+            assert_eq!(rank(&common(80.), &World::default()), 3);
+            // Close to a Tank, or a Tank facing us within 750 in sight.
+            assert_eq!(rank(&Threat { distance: 250., ..tank }, &w), 3);
+            assert_eq!(rank(&Threat { distance: 700., looking: 0.8, ..tank }, &w), 3);
+            assert_eq!(rank(&Threat { distance: 700., looking: 0.8, los: false, ..tank }, &w), 2);
+        }
+        #[test]
+        fn commons_are_dangerous_when_roused_close_or_crowded_and_in_sight() {
+            let w = World::default();
+            let calm = Threat { arousal: Arousal::Neutral, looking: -1., ..common(500.) };
+            assert!(!dangerous(&calm, &w));
+            assert!(dangerous(&Threat { crowd: 3, ..calm }, &w));
+            assert!(!dangerous(&Threat { crowd: 3, distance: 650., ..calm }, &w));
+            assert!(dangerous(&Threat { distance: 250., ..calm }, &w));
+            assert!(!dangerous(&Threat { distance: 250., los: false, ..calm }, &w));
+            assert!(dangerous(&Threat { arousal: Arousal::Alert, ..calm }, &w));
+            assert!(!dangerous(&common(50.), &World { pipe_bomb_active: true, ..w }));
+            assert!(!dangerous(&Threat { armoured: true, ..common(200.) }, &w));
+        }
+        #[test]
+        fn specials_holding_me_are_immediate_and_holding_others_only_dangerous() {
+            let w = World::default();
+            for class in [Class::Hunter, Class::Charger, Class::Jockey, Class::Smoker] {
+                let far = Threat { class, distance: 1000., los: false, ..common(0.) };
+                assert_eq!(rank(&Threat { hold: Hold::Me, ..far }, &w), 3, "{class:?}");
+                assert_eq!(rank(&Threat { hold: Hold::Other, distance: 50., los: true, ..far }, &w), 1, "{class:?}");
+                assert_eq!(rank(&Threat { distance: 1600., ..far }, &w), 0, "{class:?}");
+            }
+            let hunter = Threat { class: Class::Hunter, distance: 1000., los: false, ..common(0.) };
+            assert_eq!(rank(&Threat { lunge: Some(0.9), ..hunter }, &w), 3);
+            assert_eq!(rank(&Threat { lunge: Some(0.5), ..hunter }, &w), 1);
+            let smoker = Threat { class: Class::Smoker, distance: 900., ..common(0.) };
+            assert_eq!(rank(&Threat { ability: true, ..smoker }, &w), 3);
+            assert_eq!(rank(&smoker, &w), 1);
+            assert_eq!(rank(&Threat { distance: 1400., ..smoker }, &World { tongued: true, ..w }), 3);
+            let boomer = Threat { class: Class::Boomer, distance: 230., ..common(0.) };
+            assert_eq!(rank(&boomer, &w), 3);
+            assert_eq!(rank(&Threat { distance: 500., ..boomer }, &w), 1);
+            assert_eq!(rank(&Threat { distance: 500., ability: true, ..boomer }, &w), 3);
+            let spitter = Threat { class: Class::Spitter, distance: 850., ..common(0.) };
+            assert_eq!(rank(&spitter, &w), 3);
+            let witch = Threat { class: Class::Witch, distance: 400., looking: 0.5, ..common(0.) };
+            assert_eq!(rank(&Threat { arousal: Arousal::Alert, ..witch }, &w), 1);
+            assert_eq!(rank(&Threat { arousal: Arousal::Alert, looking: 0.8, ..witch }, &w), 3);
+            assert_eq!(rank(&witch, &w), 3);
+        }
     }
 }

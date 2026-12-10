@@ -209,6 +209,10 @@ pub struct AiSpecial {
     routed: bool,
     /// Survivors already hit by the current Tank swing (bit 0 player, then bots).
     swing_hits: u32,
+    /// m_flVelocityModifier: gunfire slowdown on the ground speed.
+    pub velocity_modifier: f32,
+    /// EntityFlame damage clock (FLAME_DAMAGE_INTERVAL 0.2 s).
+    burn_clock: f32,
     /// Difficulty health applied (AI Tank).
     scaled: bool,
     /// AI Tank set on fire: burns until death.
@@ -338,6 +342,8 @@ impl AiSpecial {
             shove_serial: 0,
             routed: false,
             swing_hits: 0,
+            velocity_modifier: 1.,
+            burn_clock: 0.,
             scaled: false,
             on_fire: false,
             stuck: 0.,
@@ -551,6 +557,58 @@ static CHARGER_POSES: Mutex<Vec<(usize, super::charger::VictimPose)>> = Mutex::n
 /// Survivors shoved by a teammate this tick. Shoving a survivor held by a
 /// Smoker's tongue breaks the hold (retail rescue), so bots free a smoked
 /// teammate by shoving them.
+/// Survivor gunfire on AI specials this tick: (special, attacker feet,
+/// ShouldDoLargeFlinch). Drained by `update`.
+static GUNFIRE: Mutex<Vec<(Entity, Vec3, bool)>> = Mutex::new(Vec::new());
+pub(crate) fn gunfire_hit(special: Entity, attacker: Vec3, large_flinch: bool) {
+    if let Ok(mut v) = GUNFIRE.lock() {
+        v.push((special, attacker, large_flinch));
+    }
+}
+/// CCSPlayer::ShouldDoLargeFlinch: not ducking, not a leg hit, and the
+/// attacker's active weapon is a rifle, shotgun or sniper rifle.
+pub(crate) fn large_flinch(weapon: &str, group: Option<i32>, ducking: bool) -> bool {
+    !ducking
+        && !matches!(group, Some(6 | 7))
+        && (weapon.starts_with("weapon_rifle")
+            || weapon.contains("shotgun")
+            || weapon == "weapon_hunting_rifle"
+            || weapon.starts_with("weapon_sniper"))
+}
+/// CTerrorPlayer::OnTakeDamage_Alive for an AI special hit by a survivor
+/// (not a common, so the modifier is first reset to 1): a Tank not ducking
+/// takes TankMovementDrag by range (z_tank_damage_slow_min/max_range
+/// 200/400: 0.7 within 200, easing to 1 at 400); a Charger is not slowed;
+/// others drop to 0.65 on a large flinch while slower than 300 units/s
+/// (unchanged at 1 otherwise) and to 0.5 on any other hit.
+pub(crate) fn hit_velocity_modifier(class: SpecialClass, range: f32, large_flinch: bool, speed: f32) -> f32 {
+    const MIN_RANGE: f32 = 200.;
+    const MAX_RANGE: f32 = 400.;
+    match class {
+        SpecialClass::Tank => {
+            if range > MAX_RANGE {
+                1.
+            } else if range > MIN_RANGE {
+                let drag = 1. - (range - MIN_RANGE) / (MAX_RANGE - MIN_RANGE);
+                0.7 + (1. - drag) * 0.3
+            } else {
+                0.7
+            }
+        }
+        SpecialClass::Charger => 1.,
+        _ if large_flinch => {
+            if speed < 300. { 0.65 } else { 1. }
+        }
+        _ => 0.5,
+    }
+}
+/// entityflame.h FLAME_DAMAGE_INTERVAL.
+const FLAME_DAMAGE_INTERVAL: f32 = 0.2;
+/// OnTakeDamage_Alive DMG_BURN on an infected player: "fire doesn't slow
+/// us down much" -- 0.8, or 1 when HasPlayerControlledZombies.
+pub(crate) fn burn_velocity_modifier(player_zombies: bool) -> f32 {
+    if player_zombies { 1. } else { 0.8 }
+}
 static SHOVED_VICTIMS: Mutex<Vec<Victim>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) fn take_shoved_victims() -> Vec<Victim> {
@@ -1288,6 +1346,7 @@ pub(crate) fn tick(
     let mut victim_rotations: Vec<(Victim, Quat, &'static str)> = vec![];
     let shoved: Vec<Victim> = SHOVED_VICTIMS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let mut holding_now = vec![];
+    let gunfire = GUNFIRE.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for (entity, mut transform, mut enemy, mut ai, mut activity, flinch_out) in &mut specials {
         let feet = transform.translation;
         let list = survivors(&state, &body, &squad);
@@ -1458,6 +1517,34 @@ pub(crate) fn tick(
             }
         }
         ai.previous_health = enemy.health;
+        // m_flVelocityModifier: survivor hits slow the special's ground speed
+        // (OnTakeDamage_Alive), recovering 1/3 per second on the ground
+        // (CTerrorGameMovement::PlayerMove).
+        // A ducking (crouched) special gets no large flinch; a ducking Tank
+        // is not slowed at all.
+        let ducking = matches!(ai.mode, Mode::Crouch(_));
+        for (_, from, large) in gunfire.iter().filter(|g| g.0 == entity) {
+            let range = from.distance(feet) / UNIT;
+            ai.velocity_modifier = if ducking && ai.class == SpecialClass::Tank {
+                1.
+            } else {
+                hit_velocity_modifier(ai.class, range, *large && !ducking, ai.speed / UNIT)
+            };
+        }
+        // CEntityFlame::FlameThink deals DMG_BURN every 0.2 s; each tick
+        // sets the modifier to 0.8 (1 with player-controlled zombies).
+        if enemy.burning > 0. || ai.on_fire {
+            ai.burn_clock += dt;
+            while ai.burn_clock >= FLAME_DAMAGE_INTERVAL {
+                ai.burn_clock -= FLAME_DAMAGE_INTERVAL;
+                ai.velocity_modifier = burn_velocity_modifier(crate::game_modes::current().player_zombies);
+            }
+        } else {
+            ai.burn_clock = 0.;
+        }
+        if ai.velocity_modifier < 1. && c.grounded(feet, HEIGHT) {
+            ai.velocity_modifier = (ai.velocity_modifier + dt / 3.).min(1.);
+        }
         // Shoved by a survivor (player melee or a rescuing bot): the attacker
         // is knocked off its victim and staggers. z_charger_allow_shove 0
         // makes a Charger immune.
@@ -2354,9 +2441,11 @@ pub(crate) fn tick(
                 } else {
                     enemy.vertical - GRAVITY * UNIT * dt
                 };
+                // CCSGameMovement::GetVelocityModifier: on the ground only.
+                let slowed = if grounded { ai.velocity_modifier } else { 1. };
                 let next = c.walk(
                     feet,
-                    toward * u(run_speed(ai.class)) * dt + Vec3::Y * enemy.vertical * dt,
+                    toward * u(run_speed(ai.class)) * slowed * dt + Vec3::Y * enemy.vertical * dt,
                     HEIGHT,
                     grounded,
                 );
@@ -2364,7 +2453,7 @@ pub(crate) fn tick(
                 // Blocked = little progress along the route (a wall slide is
                 // not progress), as for commons.
                 let progress = ((next - feet) * Vec3::new(1., 0., 1.)).dot(toward);
-                let wanted = u(run_speed(ai.class)) * dt;
+                let wanted = u(run_speed(ai.class)) * slowed * dt;
                 if toward != Vec3::ZERO && progress < wanted * 0.35 && grounded {
                     if !crowd.begin_climb(entity.to_bits(), &c, feet, toward) {
                         let pinned = crowd.pinned(entity.to_bits());
@@ -3149,6 +3238,20 @@ mod tests {
         assert_eq!(health(SpecialClass::Smoker), 250.);
         assert_eq!(health(SpecialClass::Boomer), 50.);
         assert_eq!(health(SpecialClass::Charger), 600.);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Tank, 150., false, 0.), 0.7);
+        assert!((hit_velocity_modifier(SpecialClass::Tank, 300., false, 0.) - 0.85).abs() < 1e-6);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Tank, 450., true, 0.), 1.);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Charger, 50., false, 0.), 1.);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Hunter, 50., true, 100.), 0.65);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Hunter, 50., true, 350.), 1.);
+        assert_eq!(hit_velocity_modifier(SpecialClass::Smoker, 50., false, 100.), 0.5);
+        assert!(large_flinch("weapon_rifle_ak47", Some(2), false));
+        assert!(large_flinch("weapon_pumpshotgun", None, false));
+        assert!(!large_flinch("weapon_smg", Some(2), false));
+        assert!(!large_flinch("weapon_sniper_awp", Some(6), false));
+        assert!(!large_flinch("weapon_hunting_rifle", Some(1), true));
+        assert_eq!(burn_velocity_modifier(false), 0.8);
+        assert_eq!(burn_velocity_modifier(true), 1.);
         assert_eq!(run_speed(SpecialClass::Hunter), 300.);
         assert_eq!(run_speed(SpecialClass::Boomer), 175.);
         assert_eq!(claw_damage(SpecialClass::Hunter), 6.);
