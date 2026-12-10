@@ -3239,6 +3239,20 @@ mod tests {
         println!("{name}: not found");
     }
     #[test]
+    fn retail_defines_the_entity_flame_effect() {
+        // C_EntityFlame::CreateEffect's burning_character, attached to
+        // burning fuel barrels by projectiles::tick.
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        assert!(root.join("left4dead2/pak01_dir.vpk").exists(), "retail L4D2 install fixture missing");
+        let mut assets = SourceAssets::new(root, vec![]).unwrap();
+        let found = assets.matching_paths(".pcf").into_iter().any(|path| {
+            assets.read(&path).ok().and_then(|b| source_pcf::parse(&b).ok()).is_some_and(|elements| {
+                elements.iter().any(|e| e.name == "burning_character" && e.kind == "DmeParticleSystemDefinition")
+            })
+        });
+        assert!(found, "burning_character not in any retail .pcf");
+    }
+    #[test]
     fn audit_owned_child_delay_metadata() {
         let root=std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");if !root.exists(){return;}
         let mut assets=SourceAssets::new(root,vec![]).unwrap();let mut delays=0;

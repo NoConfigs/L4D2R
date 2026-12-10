@@ -18,6 +18,18 @@ use bevy::{
 };
 use l4d2_formats::anim::Skeleton;
 use l4d2r_math::{Mat4 as XMat, Vec3 as XVec};
+/// InitBoneControllers' SetPoseParameter(i, 0.0) for every pose parameter
+/// `given` does not set, clamped into the parameter's range
+/// (Studio_SetPoseParameter).
+fn default_pose_parameters(sk: &Skeleton, given: &[(&str, f32)]) -> Vec<(String, f32)> {
+    sk.pose_params()
+        .iter()
+        .filter(|p| !given.iter().any(|(n, _)| n.eq_ignore_ascii_case(&p.name)))
+        .map(|p| (p.name.clone(), 0_f32.clamp(p.start.min(p.end), p.start.max(p.end))))
+        .collect()
+}
+/// mstudioseqdesc_t STUDIO_AUTOPLAY (studio.h).
+const STUDIO_AUTOPLAY: i32 = 0x0008;
 use std::{cell::RefCell, collections::HashMap, io, path::Path};
 struct Draw {
     mesh: ModelMesh,
@@ -1789,7 +1801,28 @@ impl AnimationLibrary {
     fn scripted_globals(&self, path: &str, name: &str, time: f32, params: &[(&str, f32)]) -> Option<HashMap<String, XMat>> {
         let model = self.models.get(path)?;
         let seq = model.skeleton.find_sequence(name)?;
-        let pose = model.skeleton.pose_sequence_params(seq, time, model.skeleton.sequences()[seq].looping(), params);
+        let looping = model.skeleton.sequences()[seq].looping();
+        // CBaseAnimating::SetModel -> InitBoneControllers sets every pose
+        // parameter to 0 (Studio_SetPoseParameter clamps it into range);
+        // the caller's values override.
+        let defaults = default_pose_parameters(&model.skeleton, params);
+        let params: Vec<(&str, f32)> = params.iter().copied().chain(defaults.iter().map(|(n, v)| (n.as_str(), *v))).collect();
+        let params = params.as_slice();
+        // CalcAutoplaySequences: every STUDIO_AUTOPLAY sequence is
+        // accumulated over the pose (cycle from the clock, looping).
+        let autoplay: Vec<_> = model
+            .skeleton
+            .sequences()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.flags & STUDIO_AUTOPLAY != 0)
+            .map(|(i, _)| (i, time, true))
+            .collect();
+        let pose = if autoplay.is_empty() {
+            model.skeleton.pose_sequence_params(seq, time, looping, params)
+        } else {
+            model.skeleton.pose_layers_params(seq, time, looping, &autoplay, params)
+        };
         Some(
             model
                 .skeleton
@@ -1817,13 +1850,54 @@ impl AnimationLibrary {
         (path, mesh_path, draw): (&str, &str, usize),
         (name, time): (&str, f32),
     ) {
-        let (Some(globals), Some(source)) = (
-            self.scripted_globals(path, name, time, &[]),
-            self.models.get(mesh_path).and_then(|m| m.draws.get(draw)),
-        ) else {
+        let Some(globals) = self.scripted_globals(path, name, time, &[]) else {
             return;
         };
-        let merged = merged_bones(source, &globals);
+        self.posed_gpu(commands, entity, gpu, joints, meshes, bindposes, mesh_handle, (mesh_path, draw), &globals);
+    }
+    /// A loaded model's skeleton (for callers that build their own pose).
+    pub(crate) fn skeleton(&self, path: &str) -> Option<&Skeleton> {
+        self.models.get(path).map(|m| &m.skeleton)
+    }
+    /// `scripted_gpu` with a pose the caller built on `skeleton(path)`
+    /// (global bone matrices in skeleton bone order).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pose_gpu(
+        &self,
+        commands: &mut Commands,
+        entity: Entity,
+        gpu: Option<&GpuSkin>,
+        joints: &mut Query<&mut Transform, With<GpuBone>>,
+        meshes: &mut Assets<Mesh>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+        mesh_handle: &Handle<Mesh>,
+        (path, draw): (&str, usize),
+        pose: Vec<XMat>,
+    ) {
+        let Some(model) = self.models.get(path) else {
+            return;
+        };
+        let globals: HashMap<String, XMat> =
+            model.skeleton.bones.iter().zip(pose).map(|(b, mat)| (b.name.to_ascii_lowercase(), mat)).collect();
+        self.posed_gpu(commands, entity, gpu, joints, meshes, bindposes, mesh_handle, (path, draw), &globals);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn posed_gpu(
+        &self,
+        commands: &mut Commands,
+        entity: Entity,
+        gpu: Option<&GpuSkin>,
+        joints: &mut Query<&mut Transform, With<GpuBone>>,
+        meshes: &mut Assets<Mesh>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+        mesh_handle: &Handle<Mesh>,
+        (mesh_path, draw): (&str, usize),
+        globals: &HashMap<String, XMat>,
+    ) {
+        let Some(source) = self.models.get(mesh_path).and_then(|m| m.draws.get(draw)) else {
+            return;
+        };
+        let merged = merged_bones(source, globals);
         if let Some(gpu) = gpu {
             for (&joint, bone) in gpu.joints.iter().zip(merged) {
                 if let Ok(mut transform) = joints.get_mut(joint) {
@@ -6461,5 +6535,30 @@ mod transition_tests {
         assert_eq!(fading(0.3, 0.2).weight(), 0.);
         // A zero fade time cuts.
         assert_eq!(fading(0., 0.).weight(), 0.);
+    }
+}
+
+#[cfg(test)]
+mod pose_default_tests {
+    use super::*;
+
+    #[test]
+    fn unset_pose_parameters_start_at_zero_in_range() {
+        let root = std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        assert!(root.join("left4dead2/pak01_dir.vpk").exists(), "retail L4D2 install fixture missing");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).unwrap());
+        let sk = Skeleton::load_with(crate::mounted_gun::FIFTY_MODEL, |p| assets.borrow_mut().read(p).ok()).unwrap();
+        let defaults = default_pose_parameters(&sk, &[("minigun_horizontal", 30.)]);
+        // The given value wins (case-insensitive); the other starts at 0.
+        assert_eq!(defaults, vec![("MiniGun_Vertical".to_string(), 0.)]);
+        // Every survivor/infected parameter default lies inside its range.
+        let sk = Skeleton::load_with("models/infected/hulk.mdl", |p| assets.borrow_mut().read(p).ok()).unwrap();
+        for (name, value) in default_pose_parameters(&sk, &[]) {
+            let p = sk.pose_params().iter().find(|p| p.name == name).unwrap();
+            assert!(value >= p.start.min(p.end) && value <= p.start.max(p.end), "{name} {value}");
+            if p.start.min(p.end) <= 0. && p.start.max(p.end) >= 0. {
+                assert_eq!(value, 0.);
+            }
+        }
     }
 }

@@ -2841,6 +2841,13 @@ fn setup(
                             });
                         }
                     }
+                    if crate::mounted_gun::Kind::of(&p.classname).is_some() {
+                        draw_entity.insert(crate::mounted_gun::GunDraw {
+                            ent: index,
+                            model: p.model.clone(),
+                            draw: draw_index,
+                        });
+                    }
                     if (p.classname.starts_with("prop_dynamic") || p.classname == "prop_health_cabinet")
                         && !p.model.ends_with("ghostanim.mdl")
                     {

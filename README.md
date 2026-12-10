@@ -63,6 +63,9 @@ Each system counts as matched (100%), working but approximate (50%) or missing (
 - No new special infected while a Tank is alive (unless you run past it), and quiet set-up time in finale areas, as in the original game.
 - Gauntlet finales (The Parish, Cold Stream): bots aren't slowed by common infected hits, and a Tank's car throws survivors rather than downing them.
 - Survivor bots choose guns like the original bots, drop the gun they replace, and pick up laser sights and upgrade ammo.
+- Mounted guns (the .50 cal and the minigun): they turn with your aim, fire from the muzzle, overheat, hurt teammates by friendly fire and shoot down Tank rocks.
+- Screen shake from Tank rocks, Boomer explosions, Charger impacts, mounted guns, barrels and the map's own shake events.
+- Explosive fuel barrels: shooting or burning them sets them alight and blows them up, and the blast staggers nearby special infected, slows the Witch and starts a fire. Bots' bullets can set them off too.
 - Main menu, options, lobby, chat, scoreboard and HUD.
 - Local and LAN multiplayer, including iPhone ↔ PC.
 - iPhone: touch controls, an adjustable HUD, and in-app Steam sign-in to download your game files.

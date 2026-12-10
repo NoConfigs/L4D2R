@@ -738,6 +738,54 @@ fn stamina_launch(direction: Vec3, stamina: &mut f32) -> Vec3 {
 fn can_rebound(normal: Vec3, direction: Vec3) -> bool {
     normal.length_squared() > 0.5 && normal.y < 0.2 && launch_velocity(direction).dot(normal) > 0.01
 }
+/// z_pounce_stumble_radius (0), forced to 160 in Survival
+/// (GetZombiePounceStumbleRadius, terrorplayer.cpp).
+pub(crate) fn pounce_stumble_radius() -> f32 {
+    if crate::survival::active() { 160. } else { 0. }
+}
+/// CTerrorPlayer::OnPouncedOnSurvivor: with a stumble radius, shake
+/// (z_pounce_shake_amplitude 4, 150, z_pounce_shake_duration 1.5,
+/// z_pounce_shake_radius 250) and stumble the other standing, living,
+/// visible survivors whose WorldSpaceCenter is within the radius of the
+/// Hunter's (PounceStumbleNearbySurvivors; OnShovedByPounceLanding skips
+/// pounce victims). The stagger runs away from the Hunter on the flat.
+/// `player`: the local survivor's state and feet when it is not the victim.
+pub(crate) fn pounce_landing(
+    collision: &Collision,
+    radius: f32,
+    hunter_feet: Vec3,
+    squad: &mut Squad,
+    victim: Option<usize>,
+    player: Option<(&mut Match, Vec3)>,
+) -> usize {
+    if radius <= 0. {
+        return 0;
+    }
+    crate::screen_shake::start(hunter_feet, 4., 150., 1.5, 250.);
+    let source = hunter_feet + Vec3::Y * HEIGHT * 0.5;
+    let reach = |feet: Vec3| {
+        let center = feet + Vec3::Y * HEIGHT * 0.5;
+        center.distance(source) < radius * UNIT && collision.trace(source, center, Vec3::ZERO).fraction >= 1.
+    };
+    let away = |feet: Vec3| ((feet - hunter_feet) * Vec3::new(1., 0., 1.)).normalize_or_zero();
+    let mut stumbled = 0;
+    for (i, m) in squad.0.iter_mut().enumerate() {
+        if Some(i) == victim || m.state.dead || m.state.incap || m.state.pinned || !reach(m.position) {
+            continue;
+        }
+        m.state.stagger = boomer::STAGGER_DURATION;
+        m.state.stagger_dir = away(m.position);
+        stumbled += 1;
+    }
+    if let Some((state, feet)) = player {
+        if !state.dead && !state.incap && !state.pinned && !state.infected && reach(feet) {
+            state.stagger = boomer::STAGGER_DURATION;
+            state.stagger_dir = away(feet);
+            stumbled += 1;
+        }
+    }
+    stumbled
+}
 pub(crate) fn swept_victim(from: Vec3, to: Vec3, feet: Vec3, height: f32) -> Option<f32> {
     let min = feet
         + Vec3::new(
@@ -982,6 +1030,7 @@ pub fn tick(
                 state.special_phase = 3;
                 body.velocity = Vec3::ZERO;
                 sounds.play("HunterZombie.Pounce.Hit", None);
+                pounce_landing(&collision, pounce_stumble_radius(), body.feet, &mut squad, Some(i), None);
             } else if body.grounded {
                 hunter.rebound_time = 0.;
                 hunter.airborne = false;

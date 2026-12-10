@@ -55,6 +55,14 @@ const INJURED_RESUME: f32 = 5.;
 /// (FUN_10420970, DAT_105d6268).
 pub const RIFLE_HEADSHOT_DAMAGE: f32 = 50.;
 static HEAD_SHOTS: std::sync::Mutex<Vec<(Entity, f32)>> = std::sync::Mutex::new(Vec::new());
+/// Explosions over half their max damage on a Witch this tick: (witch,
+/// blast position). WitchBehavior::OnInjured.
+static BLASTS: std::sync::Mutex<Vec<(Entity, Vec3)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn blast(entity: Entity, from: Vec3) {
+    if let Ok(mut v) = BLASTS.lock() {
+        v.push((entity, from));
+    }
+}
 /// The local player's bullet hit an infected's head for this much damage.
 pub(crate) fn head_shot(entity: Entity, damage: f32) {
     if let Ok(mut shots) = HEAD_SHOTS.lock() {
@@ -155,6 +163,9 @@ pub struct Perception {
     pub rifle_headshot_by: Option<Who>,
     /// Side of her the headshot came from: 0 front, 1 back, 2 left, 3 right.
     pub shot_side: u8,
+    /// A DMG_BLAST over half its max damage this tick (the thrower or
+    /// barrel shooter), with `shot_side` set from the blast position.
+    pub blasted_by: Option<Who>,
     pub burning: bool,
     pub moving: bool,
     pub difficulty: Difficulty,
@@ -221,6 +232,9 @@ pub struct Witch {
     pub(crate) map_spawn: Option<usize>,
     startled_fired: bool,
     biled: bool,
+    /// SetSpeedLimit(z_witch_speed_inured) from an explosion; it is never
+    /// raised again.
+    pub slowed: bool,
 }
 impl Witch {
     pub fn new(wander: bool, id: usize) -> Self {
@@ -254,6 +268,7 @@ impl Witch {
             map_spawn: None,
             startled_fired: false,
             biled: false,
+            slowed: false,
         }
     }
     /// Retail rage clamp (FUN_1041c5a0): m_rage stays in 0..1.
@@ -384,6 +399,21 @@ impl Witch {
                 out.push(Effect::Sound("WitchZombie.HeadShot"));
                 out.push(Effect::StopVoice);
                 self.phase = Phase::Shoved { victim: who, clock: 0., side: p.shot_side };
+                return out;
+            }
+        }
+        // WitchBehavior::OnInjured (the outermost behaviour): an explosion
+        // over half its max damage slows her to z_witch_speed_inured for
+        // good, plays WitchZombie.Rage and suspends for InfectedShoved,
+        // after which she attacks the attacker.
+        if let Some(who) = p.blasted_by.filter(|w| p.get(*w).is_some()) {
+            self.slowed = true;
+            if !matches!(self.phase, Phase::Frenzy { .. }) {
+                self.add_rage(1.);
+                out.push(Effect::Sound("WitchZombie.Rage"));
+                out.push(Effect::StopVoice);
+                let victim = self.victim().unwrap_or(who);
+                self.phase = Phase::Shoved { victim, clock: 0., side: p.shot_side };
                 return out;
             }
         }
@@ -700,7 +730,7 @@ impl Witch {
     /// Ground speed in Source units/second for the current phase.
     pub fn speed(&self) -> f32 {
         match self.phase {
-            Phase::Attack { .. } if self.burning => SPEED_INURED,
+            Phase::Attack { .. } if self.burning || self.slowed => SPEED_INURED,
             Phase::Attack { .. } => SPEED,
             Phase::Retreat { clock, .. } if clock >= PRE_RETREAT => SPEED,
             Phase::Calm if self.wander && self.walking => WANDER_SPEED,
@@ -1111,6 +1141,7 @@ pub(crate) fn tick(
         return;
     }
     let head_shots = HEAD_SHOTS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    let blasts = BLASTS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let dt = time.delta_secs();
     let difficulty = session
         .as_ref()
@@ -1295,11 +1326,16 @@ pub(crate) fn tick(
             .any(|(e, damage)| *e == entity && *damage > RIFLE_HEADSHOT_DAMAGE)
             .then_some(Who::Player);
         witch.biled = biled;
-        // Which side of her (model +X forward) the shooter stands on.
+        // Only the local player sets off barrels and throws grenades.
+        let blast_from = blasts.iter().find(|(e, _)| *e == entity).map(|b| b.1);
+        let blasted_by = blast_from.map(|_| Who::Player);
+        // Which side of her (model +X forward) the shooter (or the blast) is on.
         let shot_side = rifle_headshot_by
             .and_then(|who| survivors.iter().find(|s| s.who == who))
-            .map_or(0, |s| {
-                let local = transform.rotation.inverse() * ((s.feet - feet) * Vec3::new(1., 0., 1.));
+            .map(|s| s.feet)
+            .or(blast_from)
+            .map_or(0, |at| {
+                let local = transform.rotation.inverse() * ((at - feet) * Vec3::new(1., 0., 1.));
                 if local.x.abs() >= local.z.abs() {
                     if local.x >= 0. { 0 } else { 1 }
                 } else if local.z < 0. {
@@ -1315,6 +1351,7 @@ pub(crate) fn tick(
             injured_by,
             vomited_by,
             rifle_headshot_by,
+            blasted_by,
             burning: enemy.burning > 0.,
             moving: enemy.movement_speed > 0.08,
             difficulty,
@@ -1464,6 +1501,22 @@ mod tests {
             incap: false,
         }
     }
+    #[test]
+    fn explosion_slows_shoves_then_attacks() {
+        let mut witch = Witch::new(false, 0);
+        let mut p = perceive(vec![seen(Who::Player, 500.)]);
+        p.blasted_by = Some(Who::Player);
+        p.shot_side = 1;
+        let out = witch.think(&p);
+        assert!(out.contains(&Effect::Sound("WitchZombie.Rage")));
+        assert!(matches!(witch.phase, Phase::Shoved { victim: Who::Player, side: 1, .. }));
+        assert!(witch.slowed);
+        p.blasted_by = None;
+        run(&mut witch, &p, 3.5);
+        assert!(matches!(witch.phase, Phase::Attack { victim: Who::Player }), "{:?}", witch.phase);
+        // z_witch_speed_inured for the rest of her life.
+        assert_eq!(witch.speed(), SPEED_INURED);
+    }
     fn perceive(survivors: Vec<Seen>) -> Perception {
         Perception {
             shot_side: 0,
@@ -1472,6 +1525,7 @@ mod tests {
             injured_by: None,
             vomited_by: None,
             rifle_headshot_by: None,
+            blasted_by: None,
             burning: false,
             moving: false,
             difficulty: Difficulty::Normal,

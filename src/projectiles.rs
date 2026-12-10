@@ -38,7 +38,7 @@ impl Kind {
         }
     }
 }
-const FX: [&str; 8] = [
+const FX: [&str; 9] = [
     "molotov_groundfire_low",
     "weapon_pipebomb",
     "vomit_jar",
@@ -47,7 +47,10 @@ const FX: [&str; 8] = [
     "weapon_grenadelauncher_water",
     "weapon_grenadelauncher_water_splash",
     "weapon_grenadelauncher_trail",
+    // C_EntityFlame::CreateEffect (not the cheap gib effect).
+    "burning_character",
 ];
+const FX_ENTITY_FLAME: usize = 8;
 const FX_LAUNCHER_DIRT: usize = 4;
 const FX_LAUNCHER_WATER: usize = 5;
 const FX_LAUNCHER_SPLASH: usize = 6;
@@ -174,10 +177,14 @@ struct Patch {
     position: Vec3,
     left: f32,
     fx: usize,
+    /// CInferno's 0.2 s damage timer.
+    burn_clock: f32,
 }
 #[derive(Resource, Default)]
 pub struct Projectiles {
     patches: Vec<Patch>,
+    /// Burning fuel barrel -> its entity flame's particle slot.
+    flames: Vec<(usize, usize)>,
     pub(crate) biled: Vec<(Entity, Vec3, f32)>,
     pipes: Vec<Vec3>,
     epoch: f32,
@@ -519,6 +526,7 @@ pub fn tick(
     mut impacts: Option<ResMut<crate::bullet_impacts::Impacts>>,
     reactions: Query<(Entity, &PropReaction)>,
     particles: Option<Res<crate::source_particles::Effects>>,
+    mut squad: Option<ResMut<crate::game_state::Squad>>,
 ) {
     if state.paused || state.dead {
         return;
@@ -530,6 +538,7 @@ pub fn tick(
             commands.entity(id).despawn();
         }
         data.patches.clear();
+        data.flames.clear();
         data.biled.clear();
         data.pipes.clear();
         data.thrown = 0;
@@ -549,6 +558,56 @@ pub fn tick(
         }
     }
     data.patches.retain(|p| p.left > 0.);
+    // CInferno damage ticks on prop_fuel_barrel (DMG_BURN), ramped over the
+    // first 2 s; the rewrite's molotov patch reaches 3.5 m as for infected.
+    for patch in data.patches.iter_mut().filter(|p| p.kind == Kind::Molotov) {
+        patch.burn_clock += dt;
+        while patch.burn_clock + 1e-6 >= crate::fuel_barrel::FLAME_INTERVAL {
+            patch.burn_clock -= crate::fuel_barrel::FLAME_INTERVAL;
+            let age = 15. - patch.left;
+            logic.burn_fuel_barrels(patch.position, 3.5, crate::fuel_barrel::inferno_tick_damage(age));
+        }
+    }
+    logic.tick_fuel_barrels(dt);
+    // CEntityFlame on each burning barrel: burning_character at the
+    // barrel's abs origin; the flame goes when the barrel is gone or the
+    // flame's lifetime ends.
+    let wanted: Vec<usize> = logic
+        .fuel_barrels
+        .iter()
+        .filter(|(id, b)| b.on_fire() && logic.world.ents.get(**id).is_some_and(|e| e.alive))
+        .map(|(id, _)| *id)
+        .collect();
+    let world = &mut logic.world;
+    data.flames.retain(|&(barrel, fx)| {
+        let keep = wanted.contains(&barrel);
+        if !keep {
+            // Only a flame slot (a new map may reuse the index).
+            if let Some(e) = world.ents.get_mut(fx).filter(|e| e.me.targetname.ends_with(&format!("_{FX_ENTITY_FLAME}"))) {
+                if let EntityKind::Particle { active, .. } = &mut e.kind {
+                    *active = false;
+                }
+            }
+        }
+        keep
+    });
+    for barrel in wanted {
+        if data.flames.iter().any(|f| f.0 == barrel) {
+            continue;
+        }
+        let Some(fx) = (0..POOL)
+            .flat_map(|slot| world.find(&fx_target(slot, FX_ENTITY_FLAME)))
+            .find(|id| !data.flames.iter().any(|f| f.1 == *id))
+        else {
+            break;
+        };
+        let started = world.time;
+        let origin = world.ents[barrel].me.origin;
+        let e = &mut world.ents[fx];
+        e.me.origin = origin;
+        e.kind = EntityKind::Particle { active: true, started };
+        data.flames.push((barrel, fx));
+    }
     for b in &mut data.biled {
         b.2 -= dt;
     }
@@ -637,6 +696,89 @@ pub fn tick(
         );
         detonations.push((shot.kind, position, victim, false, None));
     }
+    // CFuelBarrelProp::Detonate.
+    for barrel in crate::fuel_barrel::take() {
+        let center = barrel.center;
+        let (amplitude, frequency, duration, radius) = crate::fuel_barrel::SHAKE;
+        crate::screen_shake::start(center, amplitude, frequency, duration, radius);
+        // DetonateParticles (weapon_pipebomb on every retail barrel).
+        let fx = (0..POOL)
+            .flat_map(|slot| logic.world.find(&format!("__rewrite_throw_fx_{slot}_{}", Kind::Pipe.index())))
+            .find(|id| !data.patches.iter().any(|p| p.fx == *id));
+        if let Some(fx) = fx {
+            let started = logic.world.time;
+            let e = &mut logic.world.ents[fx];
+            e.me.origin = l4d2r_math::Vec3::new(center.x, -center.z, center.y) / UNIT;
+            e.kind = EntityKind::Particle { active: true, started };
+            data.patches.push(Patch { kind: Kind::Pipe, position: center, left: 2., fx, burn_clock: 0. });
+        }
+        sounds.play("BaseGrenade.Explode", Some(center));
+        // RadiusDamage(25, 400, DMG_BLAST) from WorldSpaceCenter + 1 unit.
+        let source = center + Vec3::Y * UNIT;
+        let radius = crate::fuel_barrel::BLAST_RADIUS * UNIT;
+        let blast = |spot: Vec3| {
+            let d = spot.distance(source);
+            (d <= radius && collision.trace(source, spot, Vec3::ZERO).fraction >= 1.)
+                .then(|| crate::fuel_barrel::radius_damage(crate::fuel_barrel::BLAST_DAMAGE, radius, d))
+        };
+        for (id, t, mut enemy) in &mut enemies {
+            if enemy.health <= 0. {
+                continue;
+            }
+            let Some(damage) = blast(t.translation + Vec3::Y * crate::collision::HEIGHT * 0.5).filter(|d| *d > 0.) else { continue };
+            // OnTakeDamageInternal: a survivor's non-lethal DMG_BLAST over
+            // half its max damage staggers a player infected (AI specials
+            // here; commons have no blast reaction).
+            if crate::fuel_barrel::blast_staggers(damage, enemy.health) {
+                crate::special_infected::ai::blast_stagger(id, center);
+            }
+            // WitchBehavior::OnInjured has no lethality check.
+            if damage / (crate::fuel_barrel::BLAST_DAMAGE + 0.001) > 0.5 {
+                crate::special_infected::witch::blast(id, center);
+            }
+            enemy.health -= damage;
+            crate::game_ui::kill_feed::hit(id, crate::game_ui::kill_feed::Killer::Player);
+            if enemy.health <= 0. {
+                enemy.record_death(crate::infected_death::Cause::Explosion, t, t.translation - center, 1.);
+                enemy.corpse_time = 12.;
+                state.kills += 1;
+            }
+        }
+        // The shooter takes it in full (no reduction when attacker == victim);
+        // other survivors take survivor_friendly_fire_factor_<difficulty>.
+        if !state.infected {
+            if let Some(damage) = blast(body.feet + Vec3::Y * crate::collision::HEIGHT * 0.5) {
+                if !state.incap && crate::fuel_barrel::blast_staggers(damage, state.health + state.temporary) {
+                    state.stagger = crate::special_infected::boomer::STAGGER_DURATION;
+                    state.stagger_dir = ((body.feet - center) * Vec3::new(1., 0., 1.)).normalize_or_zero();
+                }
+                state.damage(damage);
+            }
+        }
+        let factor = match session.as_ref().map_or(Difficulty::Normal, |s| s.difficulty) {
+            Difficulty::Easy => 0.,
+            Difficulty::Normal => 0.1,
+            Difficulty::Advanced => 0.3,
+            Difficulty::Expert => 0.5,
+        };
+        if let Some(squad) = squad.as_mut().filter(|_| factor > 0.) {
+            for m in squad.0.iter_mut().filter(|m| !m.state.dead) {
+                if let Some(damage) = blast(m.position + Vec3::Y * crate::collision::HEIGHT * 0.5) {
+                    // The stagger ratio uses the friendly-fire scaled damage,
+                    // so below Expert's 0.5 factor this never stumbles.
+                    if !m.state.incap && crate::fuel_barrel::blast_staggers(damage * factor, m.state.health + m.state.temporary) {
+                        m.state.stagger = crate::special_infected::boomer::STAGGER_DURATION;
+                        m.state.stagger_dir = ((m.position - center) * Vec3::new(1., 0., 1.)).normalize_or_zero();
+                    }
+                    m.state.damage(damage * factor);
+                }
+            }
+        }
+        // The inferno (fuel_barrel_flame_instances 8) burns where the barrel
+        // stood; the rewrite's molotov fire patch stands in for it.
+        detonations.push((Kind::Molotov, center, None, true, None));
+        let _ = barrel.id;
+    }
     for (kind, mut position, victim, prop, upgraded_round) in detonations {
         if prop && kind == Kind::Molotov {
             let start = position + Vec3::Y * (10. * UNIT);
@@ -678,6 +820,7 @@ pub fn tick(
                         Kind::Launcher => 2.,
                     },
                     fx,
+                    burn_clock: 0.,
                 });
             }
         }
@@ -710,6 +853,8 @@ pub fn tick(
             let radius = if launcher { LAUNCHER_RADIUS } else { 8.9 };
             let stumble = if launcher { LAUNCHER_STUMBLE } else { radius };
             let peak = if launcher { 400. } else { 250. };
+            // The same blast reaches prop_fuel_barrel (DMG_BLAST).
+            logic.blast_fuel_barrels(position, peak, radius, false, &collision);
             for (id, t, mut enemy) in &mut enemies {
                 let distance = t.translation.distance(position);
                 if enemy.health > 0.
@@ -733,6 +878,11 @@ pub fn tick(
                     } else {
                         1.
                     };
+                    // WitchBehavior::OnInjured: damage / max damage (the
+                    // peak) over 0.5, i.e. inside half the blast radius.
+                    if distance < radius * 0.5 {
+                        crate::special_infected::witch::blast(id, position);
+                    }
                     enemy.health -= tank_scale
                         * (peak * (1. - distance / radius).max(0.)
                             + if launcher {

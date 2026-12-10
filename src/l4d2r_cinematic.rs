@@ -152,6 +152,10 @@ pub struct MapLogic {
     pub door_damage: HashMap<usize, crate::source_breakables::DoorDamage>,
     pub break_debris: crate::source_break_debris::Debris,
     pub break_surfaces: HashMap<usize, crate::source_break_surfaces::Surface>,
+    /// env_shake m_Amplitude / m_Frequency changed by their inputs.
+    shake_values: HashMap<usize, (f32, f32)>,
+    /// prop_fuel_barrel health and burn scale (CFuelBarrelProp::Spawn).
+    pub fuel_barrels: HashMap<usize, crate::fuel_barrel::Barrel>,
 }
 pub fn transform(m: l4d2r_math::Mat4) -> Transform {
     let c = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
@@ -434,6 +438,7 @@ impl MapLogic {
         for (id, e) in world.ents.iter().enumerate() {
             if !auditing
                 && (e.me.classname.starts_with("prop_physics")
+                    || e.me.classname == crate::fuel_barrel::CLASS
                     || e.me.classname == "prop_health_cabinet"
                     || e.me.classname == "prop_car_glass"
                     || (e.me.classname.starts_with("prop_dynamic") &&(e.parent.is_some() || e.me.kv("DefaultAnim").is_some()))
@@ -619,7 +624,10 @@ impl MapLogic {
             door_damage,
             break_debris,
             break_surfaces,
+            shake_values: HashMap::new(),
+            fuel_barrels: HashMap::new(),
         };
+        result.spawn_fuel_barrels();
         result.prepare_skip();
         Ok(result)
     }
@@ -703,6 +711,8 @@ impl MapLogic {
         self.capture_elevator = std::env::args().any(|a| a == "--capture-hotel-elevator");
         self.hurt_clock = 0.;
         self.look_progress.clear();
+        self.shake_values.clear();
+        self.spawn_fuel_barrels();
         if let Some(dialogue) = &mut self.dialogue {
             dialogue.reset();
         }
@@ -946,6 +956,168 @@ impl MapLogic {
             Vec3::from_array(lo.to_array()), Vec3::from_array(hi.to_array()))?;
         (distance <= 1.).then_some(distance * range)
     }
+    /// CFuelBarrelProp::Spawn for every barrel: health 20, burn scale
+    /// RandomInt(1, 4).
+    pub(crate) fn spawn_fuel_barrels(&mut self) {
+        let mut rng = l4d2r_game_core::random::UniformRandomStream::new(0x4642);
+        self.fuel_barrels = self
+            .world
+            .ents
+            .iter()
+            .enumerate()
+            // Templated barrels (c7m1 barrel_1b..1d) get theirs too; they
+            // only take damage once spawned (alive).
+            .filter(|(_, e)| e.me.classname == crate::fuel_barrel::CLASS)
+            .map(|(id, _)| (id, crate::fuel_barrel::Barrel::new(rng.random_int(1, 4) as f32)))
+            .collect();
+    }
+    /// WorldSpaceCenter of a barrel (render space).
+    pub(crate) fn fuel_barrel_center(&self, id: usize) -> Option<Vec3> {
+        self.bounds(id).map(|(lo, hi)| (lo + hi) * 0.5)
+    }
+    fn kill_fuel_barrel(&mut self, id: usize) {
+        let Some(center) = self.fuel_barrel_center(id) else { return };
+        // Event_Killed -> Break -> OnBreak -> Detonate; the prop goes away.
+        self.world.input(id, "Kill", "", None, None);
+        crate::fuel_barrel::queue(crate::fuel_barrel::Detonation { id, center });
+    }
+    /// A survivor's shot (bullet or buckshot pellet) against the barrels:
+    /// the nearest barrel the ray reaches before the world takes the hit.
+    /// `shooter` is the shooter's feet (GetAbsOrigin). Returns the distance.
+    pub fn shoot_fuel_barrel(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        range: f32,
+        damage: f32,
+        buckshot: bool,
+        shooter: Vec3,
+        collision: &crate::collision::Collision,
+    ) -> Option<f32> {
+        if self.fuel_barrels.is_empty() {
+            return None;
+        }
+        let wall = collision.trace(eye, eye + forward * range, Vec3::ZERO).fraction * range;
+        let (id, distance) = self
+            .fuel_barrels
+            .iter()
+            .filter(|(id, b)| b.health > 0. && self.world.ents.get(**id).is_some_and(|e| e.alive))
+            .filter_map(|(&id, _)| Some((id, self.breakable_hit_distance(id, eye, forward, range)?)))
+            .filter(|(_, d)| *d <= wall + 0.1)
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))?;
+        let origin = self.world.ents[id].me.origin;
+        let feet = l4d2r_math::Vec3::new(shooter.x, -shooter.z, shooter.y) / crate::collision::UNIT;
+        let hit = if buckshot { crate::fuel_barrel::Hit::Buckshot } else { crate::fuel_barrel::Hit::Bullet };
+        if self.fuel_barrels.get_mut(&id)?.take(hit, damage, Some((origin - feet).length()), 0.) {
+            self.kill_fuel_barrel(id);
+        }
+        Some(distance)
+    }
+    /// RadiusDamage(DMG_BLAST) on the barrels: linear falloff to `radius`
+    /// (render units) from `center`, with line of sight to the barrel's center.
+    pub fn blast_fuel_barrels(
+        &mut self,
+        center: Vec3,
+        damage: f32,
+        radius: f32,
+        from_barrel: bool,
+        collision: &crate::collision::Collision,
+    ) {
+        let ids: Vec<usize> = self
+            .fuel_barrels
+            .iter()
+            .filter(|(id, b)| b.health > 0. && self.world.ents.get(**id).is_some_and(|e| e.alive))
+            .map(|(id, _)| *id)
+            .collect();
+        let source = center + Vec3::Y * crate::collision::UNIT;
+        for id in ids {
+            let Some(spot) = self.fuel_barrel_center(id) else { continue };
+            let distance = spot.distance(source);
+            if distance > radius || collision.trace(source, spot, Vec3::ZERO).fraction < 1. {
+                continue;
+            }
+            let amount = crate::fuel_barrel::radius_damage(damage, radius, distance);
+            let killed = self
+                .fuel_barrels
+                .get_mut(&id)
+                .is_some_and(|b| b.take(crate::fuel_barrel::Hit::Blast { from_barrel }, amount, None, crate::fuel_barrel::ignite_time()));
+            if killed {
+                self.kill_fuel_barrel(id);
+            }
+        }
+    }
+    /// One CInferno damage tick on the barrels whose center is within
+    /// `radius` of a flame at `center` (DMG_BURN, not direct).
+    pub fn burn_fuel_barrels(&mut self, center: Vec3, radius: f32, damage: f32) {
+        let ids: Vec<usize> = self
+            .fuel_barrels
+            .iter()
+            .filter(|(id, b)| b.health > 0. && self.world.ents.get(**id).is_some_and(|e| e.alive))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let Some(spot) = self.fuel_barrel_center(id) else { continue };
+            if spot.distance(center) > radius {
+                continue;
+            }
+            let killed = self
+                .fuel_barrels
+                .get_mut(&id)
+                .is_some_and(|b| b.take(crate::fuel_barrel::Hit::Fire, damage, None, crate::fuel_barrel::ignite_time()));
+            if killed {
+                self.kill_fuel_barrel(id);
+            }
+        }
+    }
+    /// Burning barrels' entity flames (CEntityFlame::FlameThink).
+    pub fn tick_fuel_barrels(&mut self, dt: f32) {
+        let burnt: Vec<usize> = self
+            .fuel_barrels
+            .iter_mut()
+            .filter_map(|(id, b)| b.tick(dt).then_some(*id))
+            .collect();
+        // FlameThink's RadiusDamage(4, DMG_BURN) from the flame (the
+        // barrel's abs origin) over m_flSize / 2, linear falloff to the
+        // other barrels' centres (BodyTarget). Players and infected are
+        // not reached here (see RETAIL_PARITY).
+        let flames: Vec<(usize, u32)> = self
+            .fuel_barrels
+            .iter_mut()
+            .filter(|(_, b)| b.flame_ticks > 0)
+            .map(|(id, b)| (*id, std::mem::take(&mut b.flame_ticks)))
+            .collect();
+        for (id, ticks) in flames {
+            let Some(e) = self.world.ents.get(id) else { continue };
+            let origin = Vec3::from_array(crate::binary::source_position(e.me.origin.to_array()));
+            let radius = self
+                .prop_bounds
+                .get(&id)
+                .map_or(8., |(lo, hi)| crate::fuel_barrel::flame_radius(lo.to_array(), hi.to_array()))
+                * crate::collision::UNIT;
+            for _ in 0..ticks {
+                let others: Vec<(usize, f32)> = self
+                    .fuel_barrels
+                    .iter()
+                    .filter(|(other, b)| **other != id && b.health > 0.)
+                    .filter(|(other, _)| self.world.ents.get(**other).is_some_and(|e| e.alive))
+                    .filter_map(|(other, _)| Some((*other, self.fuel_barrel_center(*other)?.distance(origin))))
+                    .filter(|(_, d)| *d <= radius)
+                    .collect();
+                for (other, d) in others {
+                    let damage = crate::fuel_barrel::radius_damage(crate::fuel_barrel::FLAME_RADIUS_DAMAGE, radius, d);
+                    let killed = self.fuel_barrels.get_mut(&other).is_some_and(|b| {
+                        b.take(crate::fuel_barrel::Hit::Fire, damage, None, crate::fuel_barrel::ignite_time())
+                    });
+                    if killed {
+                        self.kill_fuel_barrel(other);
+                    }
+                }
+            }
+        }
+        for id in burnt {
+            self.kill_fuel_barrel(id);
+        }
+    }
     /// Armed, untriggered prop_car_alarm entities.
     fn armed_car_alarms(&self) -> Vec<usize> {
         use l4d2r_game_core::entities::Kind;
@@ -1077,6 +1249,17 @@ impl MapLogic {
         impulse: f32,
         collision: &crate::collision::Collision,
     ) {
+        self.shoot_prop_with(eye, direction, range, |_| impulse, collision);
+    }
+    /// `shoot_prop` with the impulse chosen from the struck body's mass (kg).
+    pub fn shoot_prop_with(
+        &mut self,
+        eye: Vec3,
+        direction: Vec3,
+        range: f32,
+        impulse: impl Fn(f32) -> f32,
+        collision: &crate::collision::Collision,
+    ) {
         let wall = collision
             .trace(eye, eye + direction * range, Vec3::ZERO)
             .fraction
@@ -1109,6 +1292,7 @@ impl MapLogic {
                 (id, distance, center)
             });
         if let Some((id, distance, center)) = target {
+            let impulse = self.physics.0.get(&id).map_or(0., |b| impulse(b.mass));
             self.physics
                 .impulse(id, direction, impulse, eye + direction * distance - center);
         }
@@ -1423,7 +1607,20 @@ pub fn tick(
             logic.world.ents.get(id).is_some_and(|e| {
                 matches!(e.kind, l4d2r_game_core::entities::Kind::NavBlocker { .. })
             });
-        if nav_input
+        let shake = logic.world.ents.get(id).is_some_and(|e| e.me.classname == "env_shake");
+        if shake {
+            let e = &logic.world.ents[id].me;
+            let (flags, origin) = (e.spawnflags(), e.origin.to_array());
+            let duration = e.kv_f32("duration").unwrap_or(0.);
+            let radius = e.kv_f32("radius").unwrap_or(0.);
+            let base = (e.kv_f32("amplitude").unwrap_or(0.), e.kv_f32("frequency").unwrap_or(0.));
+            let values = logic.shake_values.entry(id).or_insert(base);
+            match crate::screen_shake::env_shake_input(&input, &param, origin, flags, &mut values.0, &mut values.1, duration, radius) {
+                Some(request) => crate::screen_shake::screen_shake(request),
+                None if ["startshake", "stopshake", "amplitude", "frequency"].contains(&input.to_ascii_lowercase().as_str()) => {}
+                None => logic.world.unhandled.push((id, input, param)),
+            }
+        } else if nav_input
             && (input.eq_ignore_ascii_case("BlockNav") || input.eq_ignore_ascii_case("UnblockNav"))
         {
             if let (Some(nav), Some(bounds)) = (navigation.as_mut(), logic.bounds(id)) {

@@ -558,6 +558,8 @@ pub fn tick(
             boomer.exploded = true;
             let center = body.feet + Vec3::Y * HEIGHT * 0.5;
             sounds.play(&format!("{SOUND}.Detonate"), Some(center));
+            // explosion.cpp EXPLOSION_FX_BOOMER.
+            crate::screen_shake::start(center, 50., 150., 1., 750.);
             if let Some(logic) = logic.as_mut() {
                 let used = boomer.explode_fx.iter().map(|f| f.0).collect::<Vec<_>>();
                 let slot = (0..EXPLODE_SLOTS)
@@ -843,6 +845,34 @@ mod tests {
         }
         let travelled = m.position.x / UNIT;
         assert!((travelled - STAGGER_DISTANCE).abs() < 8., "{travelled}");
+    }
+    /// Survival pounce landing (PounceStumbleNearbySurvivors): others within
+    /// 160 units and in sight stumble away from the Hunter; the victim, the
+    /// incapacitated and those behind walls or out of range do not.
+    #[test]
+    fn survival_pounce_landing_stumbles_nearby_survivors() {
+        let mut squad = Squad(vec![
+            member(Vec3::ZERO),
+            member(Vec3::new(100. * UNIT, 0., 0.)),
+            member(Vec3::new(-100. * UNIT, 0., 0.)),
+            member(Vec3::new(0., 0., 200. * UNIT)),
+            member(Vec3::new(0., 0., -100. * UNIT)),
+        ]);
+        squad.0[4].state.incap = true;
+        let mut c = Collision::test_solid_floor();
+        c.test_add_box(Vec3::new(-60. * UNIT, 0., -3.), Vec3::new(-55. * UNIT, 4., 3.));
+        let n = super::super::pounce_landing(&c, 160., Vec3::ZERO, &mut squad, Some(0), None);
+        assert_eq!(n, 1);
+        assert_eq!(squad.0[0].state.stagger, 0.);
+        assert_eq!(squad.0[1].state.stagger, STAGGER_DURATION);
+        assert!((squad.0[1].state.stagger_dir - Vec3::X).length() < 1e-5);
+        assert_eq!(squad.0[2].state.stagger, 0., "behind a wall");
+        assert_eq!(squad.0[3].state.stagger, 0., "out of range");
+        assert_eq!(squad.0[4].state.stagger, 0., "incapacitated");
+        // Outside Survival the radius is 0: nothing happens.
+        let mut squad = Squad(vec![member(Vec3::new(50. * UNIT, 0., 0.))]);
+        assert_eq!(super::super::pounce_landing(&c, 0., Vec3::ZERO, &mut squad, None, None), 0);
+        assert_eq!(squad.0[0].state.stagger, 0.);
     }
     #[test]
     fn stagger_direction_uses_retail_sectors() {

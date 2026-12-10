@@ -54,6 +54,8 @@ pub(crate) struct Sample {
     pub dead: bool,
     pub slot: u8,
     pub primary: Option<String>,
+    /// The primary has a laser sight (others draw its beam).
+    pub laser: bool,
     pub pistol: String,
     /// Shots fired so far (Match::shot_serial).
     pub shots: u64,
@@ -83,6 +85,7 @@ impl Sample {
             "d": self.dead,
             "w": self.slot,
             "g1": self.primary,
+            "lz": self.laser,
             "g2": self.pistol,
             "f": self.shots,
             "pn": self.pinned_by.map(|c| c.name()),
@@ -116,6 +119,7 @@ impl Sample {
                 dead: b("d"),
                 slot: m.get("w").and_then(Value::as_u64).unwrap_or(1).min(8) as u8,
                 primary: m.get("g1").and_then(Value::as_str).map(str::to_string),
+                laser: b("lz"),
                 pistol: m.get("g2").and_then(Value::as_str).unwrap_or("weapon_pistol").to_string(),
                 shots: m.get("f").and_then(Value::as_u64).unwrap_or(0),
                 pinned_by: m.get("pn").and_then(Value::as_str).and_then(crate::special_infected::SpecialClass::parse),
@@ -476,6 +480,7 @@ pub(crate) fn exchange(
         dead: state.dead,
         slot: state.slot,
         primary: state.primary.as_ref().map(|g| g.class.clone()),
+        laser: state.primary.as_ref().is_some_and(|g| g.laser),
         pistol: state.pistol.class.clone(),
         shots: state.shot_serial,
         pinned_by: if state.pinned { state.pinned_by } else { None },
@@ -505,6 +510,7 @@ pub(crate) fn exchange(
                     dead: s.dead,
                     slot: s.slot,
                     primary: s.primary.as_ref().map(|g| g.class.clone()),
+                    laser: s.primary.as_ref().is_some_and(|g| g.laser),
                     pistol: s.pistol.class.clone(),
                     shots: s.shot_serial,
                     pinned_by: if s.pinned { s.pinned_by } else { None },
@@ -667,7 +673,7 @@ fn apply(
             m.pinned_by = s.pinned_by;
         }
         m.slot = s.slot;
-        m.primary = s.primary.as_deref().map(|class| gun(class, m.primary.as_ref()));
+        m.primary = s.primary.as_deref().map(|class| Gun { laser: s.laser, ..gun(class, m.primary.as_ref()) });
         m.pistol = gun(&s.pistol, Some(&m.pistol));
         // New shots: the weapon's fire sound from them (one per update at
         // most; automatic fire still sounds continuous at 20 updates/s).
@@ -799,6 +805,7 @@ mod tests {
             dead: false,
             slot: 1,
             primary: Some("weapon_smg".into()),
+            laser: true,
             pistol: "weapon_pistol".into(),
             shots: 3,
             pinned_by: Some(crate::special_infected::SpecialClass::Hunter),

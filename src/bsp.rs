@@ -1459,6 +1459,12 @@ pub fn parse(b: &[u8]) -> io::Result<World> {
             continue;
         };
         let class = e.get("classname").cloned().unwrap_or_default();
+        // CPropMountedGun::Spawn forces the .50 cal model (c7m3 names the minigun).
+        let model: &str = if matches!(class.as_str(), "prop_mounted_machine_gun" | "prop_minigun") {
+            "models/w_models/weapons/50cal.mdl"
+        } else {
+            model
+        };
         if class == "func_brush"
             && e.get("targetname")
                 .is_some_and(|n| portal_covers.contains(&n.to_ascii_lowercase()))

@@ -21,6 +21,26 @@ use crate::{
 use bevy::prelude::*;
 pub const WEAPON: &str = "weapon_tank_claw";
 pub const MODEL: &str = "models/infected/hulk.mdl";
+
+/// z_tank_footstep_shake_amplitude / _duration / _radius / _interval
+/// (terrorplayer.cpp; retail server.dll 5 / 2 / 750 / 0.4), frequency 150.
+pub const FOOTSTEP_SHAKE: (f32, f32, f32, f32) = (5., 2., 750., 0.4);
+
+/// CTerrorPlayer::OnFootstep for a Tank: once m_shakeTimer has elapsed
+/// and the Tank is running, UTIL_ScreenShake(GetAbsOrigin(), 5, 150, 2,
+/// 750) for everyone but the Tank, then the 0.4 s timer restarts. The
+/// footstep reaches it from PlayFootstepSound; in the source only
+/// PlayerRoughLandingEffects (a landing) calls that for players.
+/// Returns whether it shook.
+pub fn footstep_shake(timer: &mut f32, running: bool, feet: Vec3) -> bool {
+    if *timer > 0. || !running {
+        return false;
+    }
+    let (amplitude, duration, radius, interval) = FOOTSTEP_SHAKE;
+    crate::screen_shake::start(feet, amplitude, 150., duration, radius);
+    *timer = interval;
+    true
+}
 pub const VIEW: &str = "models/v_models/weapons/v_claw_hulk.mdl";
 /// Thrown debris model (server.dll string next to CTankRock, precache list
 /// FUN_103671e0).
@@ -1019,6 +1039,7 @@ fn update_rocks(
             rock.position = near;
             knocked.push(i);
             sounds.play("HulkZombie.ThrownProjectileHit", Some(near));
+            crate::screen_shake::start(near, 50., 150., 1., 750.); // CTankRock::BounceTouch
             return false;
         }
         let half = Vec3::splat(rock_half_extent(rock.age));
@@ -1026,6 +1047,7 @@ fn update_rocks(
         if hit.fraction < 1. && !hit.start_solid || rock.age > 10. {
             rock.position = rock.position.lerp(next, hit.fraction);
             sounds.play("HulkZombie.ThrownProjectileHit", Some(rock.position));
+            crate::screen_shake::start(rock.position, 50., 150., 1., 750.); // CTankRock::BounceTouch
             return false;
         }
         rock.position = next;
@@ -1369,6 +1391,20 @@ fn frustration_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn landing_footstep_shake_is_throttled() {
+        let mut timer = 0.;
+        // Not running: no shake, the timer stays elapsed.
+        assert!(!footstep_shake(&mut timer, false, Vec3::ZERO));
+        assert_eq!(timer, 0.);
+        assert!(footstep_shake(&mut timer, true, Vec3::ZERO));
+        assert_eq!(timer, 0.4);
+        // A second landing inside m_shakeTimer's 0.4 s does nothing.
+        assert!(!footstep_shake(&mut timer, true, Vec3::ZERO));
+        timer = 0.;
+        assert!(footstep_shake(&mut timer, true, Vec3::ZERO));
+        let _ = crate::screen_shake::take_requests();
+    }
     #[test]
     fn tank_music_plays_only_while_the_spawned_tank_is_alive_in_gameplay() {
         let mut state = Match::new(&crate::game_state::tests_weapon());

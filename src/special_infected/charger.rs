@@ -822,6 +822,8 @@ fn tick(
                     sounds.play("ChargerZombie.VocalizePummel", None);
                 }
                 if impact {
+                    // AE_CHARGER_POUND_IMPACT: UTIL_ScreenShake(origin, 2.5, 75, 1, 72).
+                    crate::screen_shake::start(body.feet, 2.5, 75., 1., 72.);
                     member.state.damage(POUND_DAMAGE);
                     state.shot_serial = state.shot_serial.wrapping_add(1);
                     sounds.play("ChargerZombie.Pummel", Some(member.position));
@@ -876,6 +878,8 @@ fn stagger(
     body.velocity = Vec3::Y * body.velocity.y;
     state.special_phase = 3;
     sounds.play("ChargerZombie.Stagger", None);
+    // CCharge::ImpactRumble: UTIL_ScreenShake(origin, 5, 150, 1.5, z_charge_impact_radius).
+    crate::screen_shake::start(body.feet, 5., 150., 1.5, 120.);
 }
 /// FUN_10331590: slam the carried survivor (wall: charger staggers back and
 /// pummels after 0.75s; ground/timeout: pummel after 1.0s).
@@ -891,6 +895,8 @@ fn slam(
         sounds.play("ChargerZombie.ImpactHard", None);
     } else {
         sounds.play("ChargerZombie.Stagger", None);
+        // OnSlammedSurvivor(bHitWall): UTIL_ScreenShake(origin, 5, 150, 1.5, 120).
+        crate::screen_shake::start(body.feet, 5., 150., 1.5, 120.);
     }
     charger.stage = Stage::Slam { wall };
     charger.clock = 0.;

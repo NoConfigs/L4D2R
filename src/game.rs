@@ -1242,6 +1242,11 @@ pub(crate) fn prepare(
     animated_models.push(enemy_model.clone());
     animated_models.extend(infected_models);
     animated_models.extend(map_logic.scripted_models());
+    // Mounted guns are posed by their MiniGun pose parameters.
+    animated_models.extend(map_logic.world.ents.iter().filter_map(|e| {
+        let kind = crate::mounted_gun::Kind::of(&e.me.classname)?;
+        Some(kind.model(e.me.kv("model").unwrap_or_default()).to_owned())
+    }));
     if crate::test_lab::active(path) {
         animated_models.extend(crate::test_lab::models());
     }
@@ -1503,6 +1508,10 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     );
     app.add_systems(
         FixedUpdate,
+        crate::mounted_gun::update.after(move_player).before(interact).before(combat),
+    );
+    app.add_systems(
+        FixedUpdate,
         crate::upgrades::update
             .after(interact)
             .before(crate::survivor_items::update)
@@ -1574,7 +1583,7 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
             (game_menu::update, touch::editor_update, touch::draw, ui_fit::read_safe_area, ui_fit::apply_render_scale, ui_fit::fit_hud, ui_fit::hud_clipping, ui_fit::fit_menu, ui_fit::menu_clipping).chain(),
             controls,
             sync_camera,
-            sync_weapon,
+            (sync_weapon, shake_view_model).chain().after(sync_camera),
             sync_companion_items,
             (smooth_companions, crate::low_violence::hide_infected_bodies, crate::l4d2r_animation::update, crate::survivor_flashlight::update).chain(),
             (
@@ -1602,7 +1611,10 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     )
     .add_systems(
         Update,
-        crate::l4d2r_cinematic::scripted_skinning.after(crate::l4d2r_cinematic::presentation),
+        (
+            crate::l4d2r_cinematic::scripted_skinning.after(crate::l4d2r_cinematic::presentation),
+            crate::mounted_gun::pose_draws.after(crate::l4d2r_cinematic::presentation),
+        ),
     )
     .init_resource::<crate::loot::scavenge::Scavenge>()
     .init_resource::<crate::l4d2r_cinematic::PlatformRiders>()
@@ -2529,6 +2541,14 @@ pub(crate) fn move_player(
     if s.paused || s.dead || s.incap || s.pinned || cinematic.as_ref().is_some_and(|c| c.active) {
         return;
     }
+    // CTerrorGameMovement::WalkMove on a mounted gun: no input movement;
+    // the player is moved onto the gun's stand position (same height).
+    if let Some(stand) = crate::mounted_gun::player_stand() {
+        body.feet.x = stand.x;
+        body.feet.z = stand.z;
+        body.velocity = Vec3::ZERO;
+        return;
+    }
     let dt = time.delta_secs();
     let fall_settings=native.as_ref().map_or_else(Default::default,|d|d.fall_damage);
     let was_grounded=body.grounded;
@@ -2833,8 +2853,26 @@ fn sync_camera(
     mut stairs: Local<crate::player_movement::StairView>,
     pin: Option<Res<crate::special_infected::Hunter>>,
     skate: Option<Res<crate::skate_mod::Skate>>,
+    mut shake: Local<crate::screen_shake::View>,
 ) {
     let (body, transform) = &mut *camera;
+    // UTIL_ScreenShake messages for the local player (WorldSpaceCenter,
+    // FL_ONGROUND), into CViewEffects::Shake.
+    let now = time.as_ref().map_or(0., |t| t.elapsed_secs());
+    let frametime = time.as_ref().map_or(0., |t| t.delta_secs());
+    let requests = crate::screen_shake::take_requests();
+    if !requests.is_empty() {
+        let c = body.feet + Vec3::Y * if body.stance.fraction >= 1. { DUCK_HEIGHT } else { HEIGHT } * 0.5;
+        let center = [c.x / UNIT, -c.z / UNIT, c.y / UNIT];
+        for r in &requests {
+            if let Some((command, amplitude, frequency, duration)) = crate::screen_shake::message(r, center, body.grounded) {
+                shake.shake(now, command, amplitude, frequency, duration);
+            }
+        }
+    }
+    if let Ok(mut applied) = crate::screen_shake::APPLIED.lock() {
+        *applied = Default::default();
+    }
     let interpolate = !s.paused && body.feet.distance_squared(body.previous_feet) < 1.;
     let alpha = if interpolate {
         fixed.overstep_fraction()
@@ -2907,7 +2945,18 @@ fn sync_camera(
         allow,
         time.as_ref().map_or(1. / 60., |t| t.delta_secs()),
     );
-    let translation = feet + Vec3::Y * if s.incap { s.downed_eye() } else { eye };
+    let mut translation = crate::mounted_gun::player_eye(feet, body.pitch)
+        .unwrap_or_else(|| feet + Vec3::Y * if s.incap { s.downed_eye() } else { eye });
+    // CalcPlayerView: CalcShake + ApplyShake(eyeOrigin, eyeAngles, 1.0)
+    // after the punch angle (skipped while paused: no new frame time).
+    if !s.paused {
+        shake.calc(now, frametime);
+    }
+    let shake_offset = Vec3::new(shake.offset[0], shake.offset[2], -shake.offset[1]) * UNIT;
+    translation += shake_offset;
+    if let Ok(mut applied) = crate::screen_shake::APPLIED.lock() {
+        *applied = crate::screen_shake::Applied { offset: shake_offset, roll: shake.angle.to_radians() };
+    }
     transform
         .reborrow()
         .map_unchanged(|t| &mut t.translation)
@@ -2920,8 +2969,30 @@ fn sync_camera(
             body.yaw,
             (body.pitch + s.view_punch.to_radians()).clamp(-1.55, 1.55),
             // Source roll tips the right side down: about render -Z.
-            -s.view_roll.to_radians(),
+            -(s.view_roll + shake.angle).to_radians(),
         ));
+}
+/// The view model takes 0.1 of the shake (CTerrorViewModel::CalcViewModelView
+/// ApplyShake(vmorigin, vmangles, 0.1)). It hangs off the camera, which took
+/// all of it, so 0.9 is taken back in camera space.
+fn shake_view_model(
+    rules: Res<Rules>,
+    camera: Single<&Transform, (With<viewer::GameCamera>, Without<HeldWeapon>)>,
+    mut held: Query<(&HeldWeapon, &mut Transform)>,
+) {
+    let applied = crate::screen_shake::APPLIED.lock().map(|a| *a).unwrap_or_default();
+    let back = 1. - crate::screen_shake::VIEW_MODEL_FACTOR;
+    let roll = Quat::from_rotation_z(applied.roll * back);
+    let offset = camera.rotation.inverse() * (-applied.offset * back);
+    for (weapon, mut transform) in &mut held {
+        let (_, base) = weapon_display(rules.weapons.get(&weapon.0).unwrap_or(&rules.pistol));
+        let shaken = Transform {
+            translation: roll * base.translation + offset,
+            rotation: roll * base.rotation,
+            scale: base.scale,
+        };
+        transform.set_if_neq(shaken);
+    }
 }
 fn companion_item(state: &Match) -> Option<&str> {
     if state.dead {
@@ -3043,7 +3114,7 @@ fn sync_weapon(
     for (entity, weapon, mut visibility) in &mut held {
         if weapon.0 == class {
             matching = true;
-            *visibility = if !s.dead && !s.infected_arms_hidden() {
+            *visibility = if !s.dead && !s.infected_arms_hidden() && !crate::mounted_gun::mounted() {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -3061,7 +3132,7 @@ fn sync_weapon(
         let root = commands
             .spawn((
                 transform,
-                if !s.dead && !s.infected_arms_hidden() {
+                if !s.dead && !s.infected_arms_hidden() && !crate::mounted_gun::mounted() {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
@@ -3990,6 +4061,10 @@ pub(crate) fn combat(
         if let Some(logic) = cinematic.as_mut() {
             logic.shoot_prop(origin, direction, range, crate::prop_physics::survivor_shot_impulse(weapon.damage), &c);
             logic.shoot_car_alarm(origin, direction, range, &c);
+            // CFuelBarrelProp::OnTakeDamage: bullets and buckshot only.
+            if !weapon.melee() {
+                logic.shoot_fuel_barrel(origin, direction, range, weapon.damage, weapon.pellets > 1, body.feet, &c);
+            }
             logic.shoot_breakable(
                 origin,
                 direction,
@@ -6241,6 +6316,14 @@ fn squad_ai(
                 }
                 member.state.gun_mut().ammo -= 1;
                 animation_state.5.fired(index, weapon, wish.length() / UNIT > 5.);
+                // FireBullets from a bot reaches prop_fuel_barrel like the
+                // player's (CFuelBarrelProp::OnTakeDamage: bullets and
+                // buckshot), one trace per pellet.
+                if let Some(logic) = cinematic.as_mut().filter(|_| !weapon.melee()) {
+                    for &(ray, reach) in &rock_shots {
+                        logic.shoot_fuel_barrel(origin, ray, reach, weapon.damage, weapon.pellets > 1, member.position, &c);
+                    }
+                }
                 // Bot bullets also hit thrown Tank rocks (z_tank_throw_health).
                 for (ray, reach) in rock_shots {
                     crate::special_infected::tank::shot_at_rocks(origin, ray, reach, weapon.damage_at(reach));

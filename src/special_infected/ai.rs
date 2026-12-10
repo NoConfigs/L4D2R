@@ -246,6 +246,8 @@ pub struct AiSpecial {
     pounds: u32,
     /// Boomer: seconds until BoomerZombie.Fall may play again.
     fall_yell: f32,
+    /// Tank: m_shakeTimer (seconds until a footstep may shake again).
+    footstep_shake: f32,
 }
 /// Hit flinch layered over an AI special's animation (gesture slot 4).
 #[derive(Component, Default)]
@@ -357,6 +359,7 @@ impl AiSpecial {
             pound_clock: 0.,
             pounds: 0,
             fall_yell: 0.,
+            footstep_shake: 0.,
             falling: false,
             land: 0.,
             end_tongue: 0.,
@@ -560,6 +563,14 @@ static CHARGER_POSES: Mutex<Vec<(usize, super::charger::VictimPose)>> = Mutex::n
 /// Survivor gunfire on AI specials this tick: (special, attacker feet,
 /// ShouldDoLargeFlinch). Drained by `update`.
 static GUNFIRE: Mutex<Vec<(Entity, Vec3, bool)>> = Mutex::new(Vec::new());
+/// Blast staggers on AI specials this tick: (special, damage position).
+/// CTerrorPlayer::OnTakeDamageInternal -> OnStaggered.
+static BLAST_STAGGERS: Mutex<Vec<(Entity, Vec3)>> = Mutex::new(Vec::new());
+pub(crate) fn blast_stagger(special: Entity, from: Vec3) {
+    if let Ok(mut v) = BLAST_STAGGERS.lock() {
+        v.push((special, from));
+    }
+}
 pub(crate) fn gunfire_hit(special: Entity, attacker: Vec3, large_flinch: bool) {
     if let Ok(mut v) = GUNFIRE.lock() {
         v.push((special, attacker, large_flinch));
@@ -1192,6 +1203,7 @@ fn update_tank_rocks(
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((s, _, near)) = victim {
             queue.play("HulkZombie.ThrownProjectileHit", Some(near));
+            crate::screen_shake::start(near, 50., 150., 1., 750.); // CTankRock::BounceTouch
             super::death_effects::rock_impact(near);
             hits.push((s, rock.position));
             return false;
@@ -1201,6 +1213,7 @@ fn update_tank_rocks(
         if hit.fraction < 1. && !hit.start_solid || rock.age > 10. {
             rock.position = rock.position.lerp(next, hit.fraction);
             queue.play("HulkZombie.ThrownProjectileHit", Some(rock.position));
+            crate::screen_shake::start(rock.position, 50., 150., 1., 750.); // CTankRock::BounceTouch
             super::death_effects::rock_impact(rock.position);
             return false;
         }
@@ -1347,6 +1360,7 @@ pub(crate) fn tick(
     let shoved: Vec<Victim> = SHOVED_VICTIMS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     let mut holding_now = vec![];
     let gunfire = GUNFIRE.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    let blast_staggers = BLAST_STAGGERS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
     for (entity, mut transform, mut enemy, mut ai, mut activity, flinch_out) in &mut specials {
         let feet = transform.translation;
         let list = survivors(&state, &body, &squad);
@@ -1573,6 +1587,18 @@ pub(crate) fn tick(
                 if !matches!(ai.mode, Mode::Stagger(_)) {
                     ai.mode = Mode::Stagger(1.);
                 }
+            }
+        }
+        // A survivor's blast (fuel barrel) staggering this special; Tanks
+        // and Chargers are not exempt (only the grenade launcher's).
+        if let Some(&(_, from)) = blast_staggers.iter().find(|(e, _)| *e == entity) {
+            if !ai.dead && enemy.health > 0. {
+                let knocked_off = ai.holding().is_some();
+                ai.stagger_act = shove_activity(ai.class, knocked_off, side_of(transform.rotation, feet, from));
+                if let Some(v) = ai.holding() {
+                    unpin(&mut state, &mut squad, v);
+                }
+                ai.mode = Mode::Stagger(super::boomer::STAGGER_DURATION);
             }
         }
         ai.ability = (ai.ability - dt).max(0.);
@@ -1830,6 +1856,20 @@ pub(crate) fn tick(
                     ai.damage_clock = 0.;
                     ai.velocity = Vec3::ZERO;
                     pin(&mut state, &mut squad, who, ai.class, false);
+                    if ai.class == SpecialClass::Hunter {
+                        let (victim, player) = match who {
+                            Victim::Player => (None, None),
+                            Victim::Bot(i) => (Some(i), find(&list, Victim::Player).map(|s| s.feet)),
+                        };
+                        super::pounce_landing(
+                            &c,
+                            super::pounce_stumble_radius(),
+                            at,
+                            &mut squad,
+                            victim,
+                            player.map(|feet| (&mut *state, feet)),
+                        );
+                    }
                     if ai.class == SpecialClass::Jockey {
                         queue.play("JockeyZombie.Ride", Some(at));
                     } else {
@@ -2017,6 +2057,8 @@ pub(crate) fn tick(
                                 queue.play_infected(entity, "ChargerZombie.VocalizePummel", feet);
                             }
                             if impact {
+                                // AE_CHARGER_POUND_IMPACT: UTIL_ScreenShake(origin, 2.5, 75, 1, 72).
+                                crate::screen_shake::start(feet, 2.5, 75., 1., 72.);
                                 damage(&mut state, &mut squad, who, super::charger::POUND_DAMAGE);
                                 queue.play_infected(entity, "ChargerZombie.Pummel", feet);
                             }
@@ -2348,10 +2390,16 @@ pub(crate) fn tick(
                             ai.mode = Mode::Pin(v);
                             ai.clock = 0.;
                             ai.slam_wall = blocked;
+                            if blocked {
+                                // OnSlammedSurvivor(bHitWall): 5, 150, 1.5, 120.
+                                crate::screen_shake::start(next, 5., 150., 1.5, 120.);
+                            }
                             ai.pound = "";
                             ai.pound_clock = 0.;
                         }
                         None if blocked => {
+                            // CCharge::ImpactRumble: 5, 150, 1.5, z_charge_impact_radius.
+                            crate::screen_shake::start(next, 5., 150., 1.5, 120.);
                             ai.stagger_act = "ACT_TERROR_SHOVED_BACKWARD";
                             ai.mode = Mode::Stagger(super::charger::STAGGER_TIME);
                         }
@@ -2436,6 +2484,12 @@ pub(crate) fn tick(
                 let toward = if ai.routed { routed } else { goal - feet };
                 let toward = (toward * Vec3::new(1., 0., 1.)).normalize_or_zero();
                 let grounded = c.grounded(feet, HEIGHT);
+                // CheckFalling: any landing (fall velocity > 0) plays a
+                // jumping footstep (PlayerRoughLandingEffects fvol >= 0.5),
+                // and CTerrorPlayer::OnFootstep shakes for a running Tank.
+                if ai.class == SpecialClass::Tank && grounded && enemy.vertical < 0. {
+                    super::tank::footstep_shake(&mut ai.footstep_shake, true, feet);
+                }
                 enemy.vertical = if grounded {
                     0.
                 } else {
@@ -2556,6 +2610,7 @@ pub(crate) fn tick(
         // BoomerZombie.Fall. Its emit holds the next one for the clip
         // (boomer_dive_01, 2.45 s), so a long fall yells once.
         ai.fall_yell = (ai.fall_yell - dt).max(0.);
+        ai.footstep_shake = (ai.footstep_shake - dt).max(0.);
         if ai.class == SpecialClass::Boomer && enemy.vertical < 0. && ladder_pose.is_none() && ai.fall_yell <= 0. {
             let start = transform.translation + Vec3::Y * u(5.);
             let t = c.trace(start, start - Vec3::Y * u(75.), Vec3::new(u(10.), u(5.), u(10.)));
@@ -2666,6 +2721,8 @@ fn explode(
 ) {
     let center = feet + Vec3::Y * HEIGHT * 0.5;
     queue.play("BoomerZombie.Detonate", Some(center));
+    // explosion.cpp EXPLOSION_FX_BOOMER.
+    crate::screen_shake::start(center, 50., 150., 1., 750.);
     let mut hit = 0;
     for i in super::boomer::blast_victims(collision, center, squad) {
         let m = &mut squad.0[i];
