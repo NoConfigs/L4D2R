@@ -393,7 +393,6 @@ pub(crate) fn place(
         }
         Place::Class(class) => logic.world.create_entity(class, &keys, at, l4d2r_math::Vec3::ZERO, None),
     };
-    crate::dev_console::SPAWNED.lock().unwrap().push(id);
     editor.objects.push(id);
     editor.selected = Some(id);
     format!("Placed {name}")
@@ -430,7 +429,6 @@ pub(crate) fn duplicate(editor: &mut Editor, logic: &mut crate::l4d2r_cinematic:
             logic.triggers.push(copy);
         }
     }
-    crate::dev_console::SPAWNED.lock().unwrap().push(copy);
     editor.objects.push(copy);
     editor.selected = Some(copy);
     editor.status = format!("Duplicated as edit_{hammer}");
@@ -570,7 +568,6 @@ pub fn apply_line(editor: &mut Editor, logic: &mut crate::l4d2r_cinematic::MapLo
         let name = format!("edit_{hammer}");
         let kv = vec![("targetname".to_string(), name.clone()), ("hammerid".to_string(), hammer.to_string())];
         let id = logic.world.create_entity(&rest.to_ascii_lowercase(), &kv, at, l4d2r_math::Vec3::ZERO, None);
-        crate::dev_console::SPAWNED.lock().unwrap().push(id);
         editor.objects.push(id);
         editor.selected = Some(id);
         return format!("Created {} {name}", rest.to_ascii_lowercase());
@@ -587,7 +584,6 @@ pub fn apply_line(editor: &mut Editor, logic: &mut crate::l4d2r_cinematic::MapLo
             let hammer = next_hammer(editor, logic);
             let kv = vec![("targetname".to_string(), "PD1".to_string()), ("hammerid".to_string(), hammer.to_string())];
             let pd = logic.world.create_entity("point_clientcommand", &kv, l4d2r_math::Vec3::ZERO, l4d2r_math::Vec3::ZERO, None);
-            crate::dev_console::SPAWNED.lock().unwrap().push(pd);
             editor.objects.push(pd);
         }
         logic.world.set_keyvalue(id, "OnTakeDamage", &format!("PD1,Command,give {item}"));

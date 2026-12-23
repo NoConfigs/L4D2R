@@ -274,7 +274,10 @@ pub(crate) fn update(
                     let Some((name, start)) = logic.world.cine.anims.get(&draw.ent) else { continue };
                     if !seen.get() { continue; }
                     let Some((positions, material)) =
-                        library.scripted_triangles(&draw.model, draw.draw, name, logic.world.time - start)
+                        library.scripted_triangles(&draw.model, draw.draw, name, crate::l4d2r_animation::ScriptedTime {
+                            local: logic.world.cine.prop_time(draw.ent, *start, logic.world.time),
+                            world: logic.world.time,
+                        })
                     else { continue };
                     if props.as_ref().is_some_and(|p| p.1.contains(material)) { continue; }
                     let world: Vec<Vec3> = positions.iter().map(|p| global.transform_point(Vec3::from_array(*p))).collect();

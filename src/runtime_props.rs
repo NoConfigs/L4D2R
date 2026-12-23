@@ -10,8 +10,67 @@ use std::sync::Arc;
 
 pub(crate) type Draws = Vec<(Handle<Mesh>, Handle<crate::viewer::SourceMaterial>)>;
 
+pub(crate) struct ModelGeometry {
+    bounds: Option<(l4d2r_math::Vec3, l4d2r_math::Vec3)>,
+    pieces: Option<Arc<Vec<l4d2_formats::phy::Convex>>>,
+}
+
+impl ModelGeometry {
+    fn load(assets: &mut crate::source_assets::SourceAssets, model: &str) -> Self {
+        let bounds = assets.read(model).ok().and_then(|bytes| {
+            let (lo, hi, vlo, vhi) = l4d2_formats::mdl::read_header_bounds(&bytes)?;
+            let (lo, hi) = if lo == hi { (vlo, vhi) } else { (lo, hi) };
+            Some((l4d2r_math::Vec3::from_array(lo), l4d2r_math::Vec3::from_array(hi)))
+        });
+        let pieces = model.strip_suffix(".mdl").and_then(|stem| {
+            let bytes = assets.read(&format!("{stem}.phy")).ok()?;
+            let pieces: Vec<_> = l4d2_formats::phy::parse_phy(&bytes).ok()?
+                .into_iter().flat_map(|solid| solid.convexes).collect();
+            (!pieces.is_empty()).then(|| Arc::new(pieces))
+        });
+        Self { bounds, pieces }
+    }
+}
+
+impl crate::l4d2r_cinematic::MapLogic {
+    /// Install collision once per spawn batch, even when no renderer runs.
+    pub(crate) fn prepare_runtime_geometry(&mut self) -> bool {
+        if self.world.cine.pending_geometry.is_empty() { return false; }
+        let mut assets = None;
+        let mut changed = false;
+        for &id in &self.world.cine.pending_geometry {
+            let Some(model) = self.world.ents.get(id).filter(|e| e.alive)
+                .and_then(|e| e.me.mdl.as_ref()) else { continue };
+            let path = model.replace('\\', "/").to_ascii_lowercase();
+            let data = match self.runtime_geometry.entry(path) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    if assets.is_none() {
+                        let Ok(source) = crate::source_assets::SourceAssets::new(&self.asset_root, vec![])
+                            else { return changed };
+                        assets = Some(source);
+                    }
+                    let geometry = ModelGeometry::load(assets.as_mut().unwrap(), entry.key());
+                    entry.insert(geometry)
+                }
+            };
+            if let Some(bounds) = data.bounds {
+                self.prop_bounds.insert(id, bounds);
+                changed = true;
+            }
+            if let Some(pieces) = &data.pieces {
+                self.prop_shapes.insert(id, pieces.clone());
+                changed = true;
+            }
+        }
+        self.world.cine.pending_geometry.clear();
+        changed
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct RuntimeModels {
+    generation: Option<u64>,
     models: HashMap<String, Option<Draws>>,
     /// Entities waiting for their draws, and those already drawn.
     pending: Vec<usize>,
@@ -120,7 +179,20 @@ fn present(
     mut library: Option<ResMut<crate::l4d2r_animation::AnimationLibrary>>,
 ) {
     let Some(mut logic) = logic else { return };
-    state.pending.extend(std::mem::take(&mut *crate::dev_console::SPAWNED.lock().unwrap()));
+    if logic.prepare_runtime_geometry() {
+        if let Some(collision) = collision { collision.sync_entities(&logic); }
+    }
+    if state.generation != Some(logic.generation) {
+        for (_, draws) in state.drawn.drain() {
+            for entity in draws { commands.entity(entity).try_despawn(); }
+        }
+        state.pending.clear();
+        state.tints.clear();
+        state.generation = Some(logic.generation);
+    }
+    if !logic.world.cine.pending_draws.is_empty() {
+        state.pending.append(&mut logic.world.cine.pending_draws);
+    }
     // Killed entities lose their draws.
     let dead: Vec<usize> = state.drawn.keys().copied().filter(|id| !logic.world.ents.get(*id).is_some_and(|e| e.alive)).collect();
     for id in dead {
@@ -134,7 +206,6 @@ fn present(
     }
     let Some(source) = source else { return };
     let Ok(mut assets) = crate::source_assets::SourceAssets::new(&source.0, vec![]) else { return };
-    let mut synced = false;
     for id in std::mem::take(&mut state.pending) {
         let Some(model) = logic.world.ents.get(id).filter(|e| e.alive).and_then(|e| e.me.mdl.clone()) else { continue };
         if !state.models.contains_key(&model) {
@@ -142,20 +213,6 @@ fn present(
             println!("Runtime prop model {model}: {}", draws.as_ref().map_or("failed to load".to_string(), |d| format!("{} draws", d.len())));
             state.models.insert(model.clone(), draws);
         }
-        // Collision: .phy convex pieces and .mdl bounds (map loader rules).
-        if let Ok(bytes) = assets.read(&model.replace(".mdl", ".phy")) {
-            let pieces: Vec<_> = l4d2_formats::phy::parse_phy(&bytes).ok().into_iter().flatten().flat_map(|s| s.convexes).collect();
-            if !pieces.is_empty() {
-                logic.prop_shapes.insert(id, Arc::new(pieces));
-            }
-        }
-        if let Ok(bytes) = assets.read(&model) {
-            if let Some((lo, hi, vlo, vhi)) = l4d2_formats::mdl::read_header_bounds(&bytes) {
-                let (lo, hi) = if lo == hi { (vlo, vhi) } else { (lo, hi) };
-                logic.prop_bounds.insert(id, (l4d2r_math::Vec3::from_array(lo), l4d2r_math::Vec3::from_array(hi)));
-            }
-        }
-        synced = true;
         let Some(Some(draws)) = state.models.get(&model).cloned() else { continue };
         let transform = crate::l4d2r_cinematic::transform(logic.world.world_matrix(id));
         // Dynamic props animate on SetAnimation like map props do.
@@ -185,11 +242,6 @@ fn present(
             .collect();
         println!("Runtime prop {id} {model} at {:?}", logic.world.ents[id].me.origin);
         state.drawn.insert(id, spawned);
-    }
-    if synced {
-        if let Some(collision) = collision {
-            collision.sync_entities(&logic);
-        }
     }
 }
 
@@ -238,5 +290,89 @@ fn tint(
             }
         }
         state.tints.insert(id, want);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l4d2r_cinematic::{MapLogic, ScriptedDraw};
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn runtime_geometry_blocks_before_draw_and_reuses_convexes_until_restart() {
+        use l4d2r_game_core::trace::MASK_SOLID;
+        use l4d2r_math::Vec3;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let origin = Vec3::new(10000., 10000., 300.);
+        let path = "models/props_junk/wood_crate001a.mdl";
+        let ids = [path.to_owned(), path.to_ascii_uppercase()].map(|model| {
+            let pos = if model == path { origin } else { origin + Vec3::Y * 256. };
+            logic.world.create_entity("prop_dynamic_override", &[("solid".into(), "6".into())],
+                pos, Vec3::ZERO, Some(model))
+        });
+        assert!(logic.prepare_runtime_geometry());
+        assert!(!logic.prepare_runtime_geometry());
+        assert_eq!(logic.world.cine.pending_draws, ids);
+        assert!(Arc::ptr_eq(&logic.prop_shapes[&ids[0]], &logic.prop_shapes[&ids[1]]));
+        let (lo, hi) = logic.prop_bounds[&ids[0]];
+        let center = origin + (lo + hi) * 0.5;
+        let ray = || collision.source_ray((center - Vec3::X * 128.).to_array(),
+            (center + Vec3::X * 128.).to_array(), MASK_SOLID, true).unwrap().0;
+        assert_eq!(ray(), 1.);
+        collision.sync_entities(&logic);
+        assert!(ray() < 1.);
+        logic.restart();
+        assert!(!logic.prop_shapes.contains_key(&ids[0]));
+        assert!(!logic.prop_bounds.contains_key(&ids[0]));
+        collision.sync_entities(&logic);
+        assert_eq!(ray(), 1.);
+    }
+
+    #[test]
+    fn scripted_spawn_creates_draws_once_and_restart_discards_old_handles() {
+        let root = std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let logic = MapLogic::load(root, &root.join("left4dead2/maps/c3m1_plankcountry.bsp"), false)
+            .expect("missing Swamp Fever map fixture");
+        let mut world = World::new();
+        world.insert_resource(logic);
+        world.insert_resource(crate::game_ui::HudSource(root.to_path_buf()));
+        world.init_resource::<RuntimeModels>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<crate::viewer::SourceMaterial>>();
+        world.init_resource::<Assets<bevy::render::storage::ShaderBuffer>>();
+        world.init_resource::<crate::viewer::LightingTable>();
+        world.init_resource::<crate::l4d2r_animation::AnimationLibrary>();
+        let path = "models/props_swamp/winch.mdl";
+        let spawn = |world: &mut World| world.resource_mut::<MapLogic>().world.spawn_from_keyvalues(
+            "prop_dynamic", vec![("model".into(), path.into()), ("DefaultAnim".into(), "run".into())],
+        );
+        let id = spawn(&mut world);
+        world.run_system_once(present).unwrap();
+        let first = world.resource::<RuntimeModels>().drawn[&id].clone();
+        assert!(!first.is_empty());
+        for &entity in &first {
+            assert_eq!(world.get::<ScriptedDraw>(entity).unwrap().ent, id);
+        }
+        assert!(world.resource::<crate::l4d2r_animation::AnimationLibrary>().skeleton(path).is_some());
+        world.run_system_once(present).unwrap();
+        assert_eq!(world.resource::<RuntimeModels>().drawn[&id], first);
+        assert!(world.resource::<MapLogic>().prop_bounds.contains_key(&id));
+        spawn(&mut world);
+        world.resource_mut::<MapLogic>().restart();
+        let logic = world.resource::<MapLogic>();
+        assert!(!logic.prop_bounds.contains_key(&id));
+        assert!(!logic.prop_shapes.contains_key(&id));
+        assert!(!logic.prop_collision_pose.contains_key(&id));
+        let next = spawn(&mut world);
+        world.run_system_once(present).unwrap();
+        let state = world.resource::<RuntimeModels>();
+        assert_eq!(state.drawn.len(), 1);
+        assert_eq!(state.drawn[&next].len(), first.len());
+        assert!(first.iter().all(|&entity| world.get_entity(entity).is_err()));
     }
 }

@@ -645,6 +645,7 @@ struct RideDraw(usize);
 fn ride_model(
     mut commands: Commands,
     state: Res<Match>,
+    map_clock: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     jockey: Res<Jockey>,
     squad: Res<Squad>,
     models: Res<crate::viewer::RenderModels>,
@@ -654,6 +655,7 @@ fn ride_model(
     mut draws: Query<(Entity, &RideDraw, &Mesh3d, &mut Transform)>,
     mut clock: Local<f32>,
 ) {
+    let sample_time = crate::l4d2r_animation::scripted_clock(map_clock.as_deref(), state.elapsed);
     let victim = jockey
         .victim
         .filter(|_| state.infected_third_person() && state.special_class == SpecialClass::Jockey)
@@ -677,7 +679,7 @@ fn ride_model(
                 let Some(mut owned) = meshes.get(mesh).cloned() else {
                     continue;
                 };
-                library.scripted(MODEL, index, "jockey_ride", *clock, &mut owned);
+                library.scripted(MODEL, index, "jockey_ride", sample_time(*clock), &mut owned);
                 commands.spawn((
                     RideDraw(index),
                     Mesh3d(meshes.add(owned)),
@@ -693,7 +695,7 @@ fn ride_model(
         *location = transform;
         if !state.paused {
             if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-                library.scripted(MODEL, draw.0, "jockey_ride", *clock, &mut mesh);
+                library.scripted(MODEL, draw.0, "jockey_ride", sample_time(*clock), &mut mesh);
             }
         }
     }

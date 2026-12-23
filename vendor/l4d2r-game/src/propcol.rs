@@ -107,9 +107,11 @@ pub fn build_obbs(
         }
     }
     for (ei, e) in ents.iter().enumerate() {
+        let dynamic = matches!(e.classname.as_str(), "prop_dynamic" | "prop_dynamic_override");
+        let solid = e.kv_i32("solid").unwrap_or(6);
         if !is_prop_class(&e.classname)
-            || e.kv_i32("solid") == Some(0)
-            || e.kv_i32("startdisabled") == Some(1)
+            || solid == 0
+            || (!dynamic && e.kv_i32("startdisabled") == Some(1))
         {
             continue;
         }
@@ -122,13 +124,24 @@ pub fn build_obbs(
             continue;
         };
         if let Some(b) = get(name, bounds) {
+            // Explicit BBOX and OBB solids use the authored bounds, even
+            // for small models. A BBOX stays aligned to world axes.
+            if dynamic && matches!(solid, 2 | 3) && !is_baked_corpse_model(name) {
+                let scale = e.kv_f32("modelscale").unwrap_or(1.);
+                let rot = if solid == 2 { Mat3::IDENTITY } else { Mat3::from_mat4(angle_matrix(e.angles)) };
+                let mut hull = Obb::new(e.origin + rot * ((b.0 + b.1) * (0.5 * scale)),
+                    (b.1 - b.0) * (0.5 * scale), rot, CONTENTS_SOLID);
+                hull.owner = ei;
+                out.push(hull);
+                continue;
+            }
             let n0 = out.len();
             push(
                 name,
                 e.origin,
                 e.angles,
                 e.kv_f32("modelscale").unwrap_or(1.0),
-                e.kv_i32("solid").unwrap_or(6),
+                solid,
                 b,
                 &mut out,
             );

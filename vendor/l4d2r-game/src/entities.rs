@@ -10,6 +10,8 @@ use l4d2_formats::bsp::Bsp;
 use l4d2_formats::vmf::Connection;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+mod templates;
+mod attachments;
 
 /// Source's `developer` level, set by the gameplay console.
 pub static DEVELOPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -224,6 +226,30 @@ pub struct Ent {
     pub parent: Option<usize>,
 }
 
+impl Ent {
+    /// Collision state for an owned prop hull or map brush. Visibility is
+    /// independent for dynamic props and for always-solid func_brushes.
+    pub fn collision_active(&self) -> bool {
+        if !self.alive || self.templated { return false; }
+        match &self.kind {
+            Kind::Brush { enabled, solid } => {
+                if !solid { return false; }
+                match self.me.classname.as_str() {
+                    "prop_dynamic" | "prop_dynamic_override" => self.me.kv_i32("solid") != Some(0),
+                    "func_brush" => match self.me.kv_i32("solidity") {
+                        Some(1) => false,
+                        Some(2) => true,
+                        _ => *enabled,
+                    },
+                    _ => *enabled && self.me.kv_i32("solidity") != Some(1),
+                }
+            }
+            Kind::Door(d) => !d.passable,
+            _ => self.me.kv_i32("solid") != Some(0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum EntEvent {
     SurfaceDamage { ent: usize, damage: f32, kind: DamageKind },
@@ -310,6 +336,10 @@ pub struct EntityWorld {
     // Parenting offsets refer to spawn transforms, not the parent's mutable
     // current origin (physics updates that origin directly).
     parent_bind: Vec<Mat4>,
+    // Per-child frame after SetParent or ClearParent. Siblings can bind at
+    // different times, so the parent's spawn transform must stay unchanged.
+    parent_frames: HashMap<usize, Mat4>,
+    templates: templates::Templates,
     names: HashMap<String, Vec<usize>>,
     queue: BinaryHeap<Pending>,
     pub time: f32,
@@ -378,16 +408,29 @@ impl Fade {
 }
 
 /// Cinematic state driven by map I/O (the c1m1 intro): scripted prop animations, survivor view-control cameras, screen fades.
+/// Shared model data needed before the first runtime input or draw.
+#[derive(Clone, Default)]
+pub struct RuntimePropModel {
+    pub graph: Option<std::sync::Arc<l4d2_formats::anim::TransitionGraph>>,
+    pub attachments: Option<std::sync::Arc<l4d2_formats::anim::Skeleton>>,
+}
+
 #[derive(Default)]
 pub struct Cine {
     /// `prop_dynamic` SetAnimation: entity -> (sequence name, start time).
     pub anims: HashMap<usize, (String, f32)>,
+    prop_transitions: std::collections::BTreeMap<usize, PropTransition>,
+    /// Resolved synchronously so map inputs may follow creation in the same tick.
+    pub runtime_model: Option<Box<dyn FnMut(&str) -> RuntimePropModel + Send + Sync>>,
+    pub pending_draws: Vec<usize>,
+    pub pending_geometry: Vec<usize>,
     /// point_viewcontrol_survivor currently driving the player's view.
     pub view_control: Option<usize>,
     pub selected_survivor: Option<String>,
     /// Authored camera handoff: camera, start time, duration.
     pub view_movement: Option<(usize, f32, f32)>,
-    pub parent_attach: HashMap<usize, String>,
+    pub attachment_models: HashMap<String, std::sync::Arc<l4d2_formats::anim::Skeleton>>,
+    attachments: attachments::Bindings,
     pub fade: Option<Fade>,
     /// `info_director` Start/FinishIntro.
     pub intro: bool,
@@ -455,13 +498,148 @@ impl Default for Tonemap {
 fn truthy(v: &str) -> bool {
     v.trim().parse::<i32>().map(|n| n != 0).unwrap_or(false)
 }
-fn target_matches(pattern: &str, name: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        name.starts_with(prefix)
-    } else {
-        pattern == name
+
+struct PropTransition {
+    graph: std::sync::Arc<l4d2_formats::anim::TransitionGraph>,
+    current: usize,
+    goal: usize,
+    direction: i8,
+    playback: f32,
+    sample_origin: f32,
+    sample_time: f32,
+    cycle: f32,
+    advanced: f32,
+    next: f32,
+    default: Option<String>,
+    random: Option<RandomAnimation>,
+}
+
+struct RandomAnimation {
+    low: f32,
+    high: f32,
+    deadline: f32,
+}
+
+impl PropTransition {
+    fn sample(&self, now: f32) -> f32 {
+        let elapsed = self.sample_time + (now - self.sample_origin) * self.playback;
+        if self.graph.clip(self.current).1 { elapsed } else { elapsed.clamp(0., 1. / self.cycle_rate()) }
+    }
+
+    fn publish(&self, id: usize, now: f32, anims: &mut HashMap<usize, (String, f32)>) {
+        let (label, start) = anims.entry(id).or_default();
+        let next_label = self.graph.clip(self.current).0;
+        if label != next_label {
+            next_label.clone_into(label);
+        }
+        *start = now;
+    }
+
+    fn cycle_rate(&self) -> f32 {
+        let cps = self.graph.clip(self.current).2;
+        let duration = if cps == 0. { 0. } else { 1. / cps };
+        if duration > 0. { 1. / duration } else { 1. / 0.1 }
+    }
+
+    fn request(&mut self, goal: usize, now: f32, id: usize, anims: &mut HashMap<usize, (String, f32)>) {
+        self.goal = goal;
+        if let Some((index, direction)) = self.graph.goto_sequence(
+            self.current, self.cycle, self.playback, goal,
+        ) {
+            self.current = index;
+            self.direction = direction;
+            self.playback = direction as f32;
+            self.cycle = if direction > 0 { 0. } else { 0.999 };
+            self.advanced = now;
+            self.sample_origin = now;
+            self.sample_time = self.cycle / self.cycle_rate();
+            self.publish(id, now, anims);
+        }
+        if self.next <= now || !self.next.is_finite() {
+            self.next = now + 0.1;
+        }
+    }
+}
+
+impl Cine {
+    fn queue_runtime_model(&mut self, id: usize) {
+        self.pending_geometry.push(id);
+        self.pending_draws.push(id);
+    }
+
+    pub fn register_prop_graph(&mut self, id: usize, graph: std::sync::Arc<l4d2_formats::anim::TransitionGraph>) {
+        self.prop_transitions.insert(id, PropTransition {
+            graph, current: 0, goal: 0, direction: 1, cycle: 0., advanced: 0.,
+            next: f32::INFINITY, default: None, random: None,
+            playback: 1., sample_origin: 0., sample_time: 0.,
+        });
+    }
+
+    pub fn prop_time(&self, id: usize, start: f32, now: f32) -> f32 {
+        if let Some(s) = self.prop_transitions.get(&id) {
+            if s.sample_origin != start || s.playback != 1. || s.sample_time != 0. {
+                return s.sample(now);
+            }
+        }
+        now - start
+    }
+
+    fn advance_props(&mut self, now: f32, ents: &[Ent], rng: &mut UniformRandomStream) -> Vec<(usize, &'static str)> {
+        let mut outputs = Vec::new();
+        for (&id, s) in &mut self.prop_transitions {
+            if now < s.next || !ents[id].alive { continue; }
+            if let Some(random) = s.random.as_mut().filter(|r| r.deadline < now) {
+                let index = s.graph.select_activity("ACT_IDLE", Some(s.current),
+                    |max| rng.random_int(0, max)).unwrap_or(0);
+                random.deadline = now + rng.random_float(random.low, random.high);
+                let looping = s.graph.clip(s.current).1;
+                if !looping { s.cycle = 0.; }
+                if !looping || index != s.current {
+                    s.current = index;
+                    s.playback = 1.;
+                    s.sample_origin = now;
+                    s.sample_time = s.cycle / s.cycle_rate();
+                    s.publish(id, now, &mut self.anims);
+                }
+                outputs.push((id, "OnAnimationBegun"));
+            }
+            // AnimThink tests completion before StudioFrameAdvance.
+            let (_, looping, _) = s.graph.clip(s.current);
+            let finished = (s.direction > 0 && s.cycle >= 0.999) || (s.direction < 0 && s.cycle <= 0.);
+            if !looping && finished {
+                s.next = f32::INFINITY;
+                let goal = if s.current != s.goal {
+                    Some(s.goal)
+                } else {
+                    if !ents[id].conns.is_empty() {
+                        outputs.push((id, "OnAnimationDone"));
+                    }
+                    if let Some(random) = &s.random {
+                        s.next = now + random.deadline + 0.1;
+                        None
+                    } else {
+                        let default = s.default.as_ref().and_then(|name|
+                            s.graph.lookup_weighted(name, |max| rng.random_int(0, max)));
+                        if default.is_some() && !ents[id].conns.is_empty() {
+                            outputs.push((id, "OnAnimationBegun"));
+                        }
+                        default
+                    }
+                };
+                if let Some(goal) = goal {
+                    s.request(goal, now, id, &mut self.anims);
+                }
+            } else {
+                let interval = (now - s.advanced).clamp(0., 0.2);
+                if f64::from(interval) > 0.001 {
+                    s.cycle += interval * (s.cycle_rate() * s.playback);
+                    s.cycle = if looping { s.cycle.fract() } else { s.cycle.clamp(0., 1.) };
+                    s.advanced = now;
+                }
+                s.next = now + 0.1;
+            }
+        }
+        outputs
     }
 }
 
@@ -492,28 +670,6 @@ impl EntityWorld {
                 parent: None,
             });
         }
-        // point_template: referenced entities stay dormant until ForceSpawn.
-        let mut template_names: Vec<String> = Vec::new();
-        for e in &ents {
-            if e.me.classname == "point_template" && e.me.spawnflags() & 1 == 0 {
-                for k in 1..=16 {
-                    if let Some(n) = e.me.kv(&format!("Template{k:02}")) {
-                        template_names.push(n.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
-        for e in ents.iter_mut() {
-            if !e.me.targetname.is_empty()
-                && e.me.classname != "point_template"
-                && template_names
-                    .iter()
-                    .any(|n| target_matches(n, &e.me.targetname))
-            {
-                e.alive = false;
-                e.templated = true;
-            }
-        }
         let mut names: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, e) in ents.iter().enumerate() {
             if !e.me.targetname.is_empty() {
@@ -540,12 +696,15 @@ impl EntityWorld {
         for (e, p) in ents.iter_mut().zip(parents) {
             e.parent = p;
         }
+        let templates = templates::Templates::collect(&mut ents, &names);
         let parent_bind = ents.iter().map(|e| crate::mapents::entity_matrix(e.me.origin, e.me.angles)).collect();
         let fog = crate::fog::FogSystem::new(&ents);
         EntityWorld {
             bsp,
             ents,
             parent_bind,
+            parent_frames: HashMap::new(),
+            templates,
             names,
             queue: BinaryHeap::new(),
             time: 0.0,
@@ -571,12 +730,8 @@ impl EntityWorld {
 
     /// Fire `OnMapSpawn`/`OnNewGame` on logic_auto and `OnSpawn` where present (call once after loading).
     pub fn map_spawn(&mut self, gamemode_output: &str) {
-        for (id,e) in self.ents.iter().enumerate() {
-            if e.me.classname.starts_with("prop_dynamic") {
-                if let Some(name)=e.me.kv("DefaultAnim").filter(|s|!s.is_empty()) {
-                    self.cine.anims.insert(id,(name.into(),self.time));
-                }
-            }
+        for id in 0..self.ents.len() {
+            self.spawn_prop_animation(id);
         }
         for (id, e) in self.ents.iter().enumerate() {
             if e.alive {
@@ -761,7 +916,62 @@ impl EntityWorld {
             .map(|(c, _)| c)
             .collect();
         let kind = initial_kind(&me, &self.bsp);
-        self.add_runtime_entity(Ent { me, conns, kind, alive: true, templated: false, parent: None })
+        self.finish_created_entity(Ent { me, conns, kind, alive: true, templated: false, parent: None })
+    }
+
+    fn spawn_prop_animation(&mut self, id: usize) {
+        let e = &self.ents[id];
+        if !e.alive || e.templated || !e.me.classname.starts_with("prop_dynamic") { return; }
+        if e.me.kv_i32("RandomAnimation").unwrap_or(0) != 0 {
+            if let Some(s) = self.cine.prop_transitions.get_mut(&id) {
+                let low = e.me.kv_f32("MinAnimTime").unwrap_or(0.);
+                let high = e.me.kv_f32("MaxAnimTime").unwrap_or(0.);
+                let deadline = self.time + self.rng.random_float(low, high);
+                s.random = Some(RandomAnimation { low, high, deadline });
+                s.direction = 0;
+                // CDynamicProp schedules its initial think relative to the absolute deadline.
+                s.next = self.time + deadline + 0.1;
+                s.sample_origin = self.time;
+                s.publish(id, self.time, &mut self.cine.anims);
+            }
+            return;
+        }
+        let Some(name) = e.me.kv("DefaultAnim").filter(|s| !s.is_empty()) else { return };
+        if let Some(s) = self.cine.prop_transitions.get_mut(&id) {
+            s.default = Some(name.to_owned());
+            if let Some(goal) = s.graph.lookup_weighted(name, |max| self.rng.random_int(0, max)) {
+                s.request(goal, self.time, id, &mut self.cine.anims);
+                self.fire_output(id, "OnAnimationBegun", None);
+            }
+        } else {
+            self.cine.anims.insert(id, (name.into(), self.time));
+        }
+    }
+
+    fn finish_created_entity(&mut self, mut entity: Ent) -> usize {
+        if entity.me.classname.eq_ignore_ascii_case("dynamic_prop") {
+            entity.me.classname = "prop_dynamic".into();
+        }
+        let id = self.add_runtime_entity(entity);
+        let me = &self.ents[id].me;
+        if let Some(model) = &me.mdl {
+            self.cine.queue_runtime_model(id);
+            if me.classname.starts_with("prop_dynamic") {
+                if let Some(load) = self.cine.runtime_model.as_mut() {
+                    let data = load(model);
+                    if let Some(sk) = data.attachments {
+                        if !self.cine.attachment_models.contains_key(model) {
+                            self.cine.attachment_models.insert(model.clone(), sk);
+                        }
+                    }
+                    if let Some(graph) = data.graph {
+                        self.cine.register_prop_graph(id, graph);
+                    }
+                }
+                self.spawn_prop_animation(id);
+            }
+        }
+        id
     }
     /// Register runtime-created entities in the same name table used by map I/O.
     pub fn add_runtime_entity(&mut self, mut entity: Ent) -> usize {
@@ -797,7 +1007,9 @@ impl EntityWorld {
             ent: l4d2_formats::bsp::Entity(kv),
         };
         let kind = initial_kind(&me, &self.bsp);
-        self.add_runtime_entity(Ent { me, conns: vec![], kind, alive: true, templated: false, parent: None })
+        let conns = me.ent.0.iter().filter(|(key, _)| k_is_output(key))
+            .filter_map(|(key, value)| Connection::parse(key, value)).collect();
+        self.finish_created_entity(Ent { me, conns, kind, alive: true, templated: false, parent: None })
     }
 
     /// Source's keyvalue path (`ent_keyvalue`, AddOutput "key value"):
@@ -1113,6 +1325,9 @@ impl EntityWorld {
         self.frame_dt = dt.max(0.);
         self.time += dt;
         self.flush_io();
+        for (id, output) in self.cine.advance_props(self.time, &self.ents, &mut self.rng) {
+            self.fire_output(id, output, None);
+        }
         self.fog.tick(&mut self.ents,self.time);
         if self
             .cine
@@ -1127,6 +1342,7 @@ impl EntityWorld {
                 self.think(i);
             }
         }
+        self.update_attachments();
     }
     pub fn flush_io(&mut self) {
         let mut budget = 32768;
@@ -1344,10 +1560,67 @@ impl EntityWorld {
     /// Current world transform including every ancestor's motion.
     pub fn world_matrix(&self, i: usize) -> Mat4 {
         let own = self.own_matrix(i);
+        self.in_parent_frame(i, own)
+    }
+
+    fn in_parent_frame(&self, i: usize, own: Mat4) -> Mat4 {
+        if let Some(matrix) = self.attachment_transform(i) {
+            return matrix;
+        }
+        if let Some(frame) = self.parent_frames.get(&i) {
+            return match self.ents[i].parent {
+                Some(p) => self.world_matrix(p) * *frame * own,
+                None => *frame * own,
+            };
+        }
         match self.ents[i].parent {
             Some(p) if p != i => self.parent_delta(p) * own,
             _ => own,
         }
+    }
+
+    pub fn changed_parent(&self, i: usize) -> bool {
+        self.parent_frames.contains_key(&i)
+    }
+
+    /// Absolute origin and angles exposed by the server's script bindings.
+    pub fn absolute_pose(&self, i: usize) -> (Vec3, Vec3) {
+        let e = &self.ents[i];
+        if e.parent.is_none() && !self.changed_parent(i)
+            && !matches!(e.kind, Kind::Door(_) | Kind::Elevator { .. } | Kind::Train { .. })
+        {
+            return (e.me.origin, e.me.angles);
+        }
+        let matrix = self.world_matrix(i);
+        (matrix.w_axis.truncate(), templates::matrix_angles(matrix))
+    }
+
+    fn change_parent(&mut self, id: usize, parent: Option<usize>) {
+        let parent = parent.filter(|&p| p != id);
+        if self.ents[id].parent == parent && !self.cine.attachments.has(id) { return; }
+        let mut ancestor = parent;
+        for _ in 0..self.ents.len() {
+            let Some(p) = ancestor else { break };
+            if p == id { return; }
+            ancestor = self.ents[p].parent;
+        }
+        if ancestor.is_some() { return; }
+        // Preserve the old world frame, including any previous reparenting.
+        // Keep the entity's own door, elevator or train motion independent.
+        self.refresh_attachment(id);
+        let world = if let Some(matrix) = self.attachment_transform(id) {
+            matrix * self.own_matrix(id).inverse()
+        } else {
+            self.in_parent_frame(id, Mat4::IDENTITY)
+        };
+        self.cine.attachments.remove(id);
+        let frame = match parent {
+            Some(p) => self.world_matrix(p).inverse() * world,
+            None => world,
+        };
+        self.parent_frames.insert(id, frame);
+        self.ents[id].parent = parent;
+        self.push_moved(id);
     }
 
     fn parent_delta(&self, p: usize) -> Mat4 {
@@ -1702,10 +1975,7 @@ impl EntityWorld {
         }
         let direction = e.me.kv_i32("opendir").unwrap_or(0);
         let base = crate::mapents::entity_matrix(e.me.origin, e.me.angles);
-        let base = match e.parent {
-            Some(parent) if parent != ent => self.parent_delta(parent) * base,
-            _ => base,
-        };
+        let base = self.in_parent_frame(ent, base);
         let behind = opener.is_some_and(|p| {
             base.transform_vector3(Vec3::X)
                 .dot(p - base.transform_point3(Vec3::ZERO))
@@ -1729,6 +1999,25 @@ impl EntityWorld {
         caller: Option<usize>,
     ) {
         let mut inp = input.to_ascii_lowercase();
+        if matches!(inp.as_str(), "setparentattachment" | "setparentattachmentmaintainoffset") {
+            self.set_attachment(ent, param.trim(), inp == "setparentattachmentmaintainoffset");
+            return;
+        }
+        if inp == "setparent" || inp == "clearparent" {
+            if !self.ents[ent].alive { return; }
+            let name = param.trim();
+            if inp == "clearparent" || name.is_empty() {
+                self.change_parent(ent, None);
+            } else {
+                let parent = if name.eq_ignore_ascii_case("!activator") {
+                    activator.filter(|&p| self.ents.get(p).is_some_and(|e| e.alive))
+                } else {
+                    self.find(name).into_iter().filter(|&p| self.ents[p].alive).min()
+                };
+                if let Some(p) = parent { self.change_parent(ent, Some(p)); }
+            }
+            return;
+        }
         if inp == "spawnitem" && self.ents[ent].me.classname == "weapon_scavenge_item_spawn" && self.ents[ent].alive {
             if !self.cine.item_spawns.contains(&ent) {
                 self.cine.item_spawns.push(ent);
@@ -1955,8 +2244,33 @@ impl EntityWorld {
                 }
                 return;
             }
+            ("prop_dynamic" | "prop_dynamic_override", "setdefaultanimation")
+                if self.cine.prop_transitions.contains_key(&ent) => {
+                let s = self.cine.prop_transitions.get_mut(&ent).unwrap();
+                s.default = (!param.is_empty()).then(|| param.to_owned());
+                return;
+            }
+            ("prop_dynamic" | "prop_dynamic_override", "setplaybackrate")
+                if self.cine.prop_transitions.contains_key(&ent) => {
+                let s = self.cine.prop_transitions.get_mut(&ent).unwrap();
+                s.sample_time = s.sample(now);
+                s.sample_origin = now;
+                s.playback = param.trim().parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.);
+                return;
+            }
             ("prop_dynamic" | "prop_dynamic_override", "setanimation") => {
-                self.cine.anims.insert(ent, (param.to_string(), now));
+                if let Some(s) = self.cine.prop_transitions.get_mut(&ent) {
+                    if let Some(goal) = s.graph.lookup_weighted(param, |max| self.rng.random_int(0, max)) {
+                        s.request(goal, now, ent, &mut self.cine.anims);
+                        self.fire_output(ent, "OnAnimationBegun", None);
+                    } else {
+                        // PropSetAnim falls back to sequence zero without firing Begun.
+                        s.current = 0;
+                        self.cine.anims.insert(ent, (s.graph.clip(0).0.to_owned(), now));
+                    }
+                } else {
+                    self.cine.anims.insert(ent, (param.to_string(), now));
+                }
                 return;
             }
             ("env_fade", "fade") => {
@@ -1993,15 +2307,6 @@ impl EntityWorld {
                         self.cine.view_control = Some(c);
                     }
                 }
-                return;
-            }
-            (
-                "point_viewcontrol_survivor",
-                "setparentattachment" | "setparentattachmentmaintainoffset",
-            ) => {
-                self.cine
-                    .parent_attach
-                    .insert(ent, param.trim().to_string());
                 return;
             }
             ("point_viewcontrol_survivor", "startmovement") => {
@@ -2092,10 +2397,12 @@ impl EntityWorld {
             return;
         }
         if (class == "point_template" || class == "env_entity_maker") && inp == "forcespawn" {
-            self.spawn_template(ent, activator);
+            self.spawn_template(ent);
             return;
         }
         let pane_surface = self.ents[ent].me.classname == "func_breakable_surf";
+        let was_solid = matches!(self.ents[ent].kind, Kind::Brush { .. })
+            && self.ents[ent].collision_active();
         match &mut self.ents[ent].kind {
             Kind::Relay { disabled } => match inp.as_str() {
                 "trigger" => {
@@ -2503,36 +2810,24 @@ impl EntityWorld {
                 "toggle" => *disabled = !*disabled,
                 _ => self.unhandled.push((ent, input.into(), param.into())),
             },
-            Kind::Brush { enabled, solid } => match inp.as_str() {
-                "enable" | "show" => {
-                    *enabled = true;
-                    self.events.push(EntEvent::Visible { ent, visible: true });
-                    self.events.push(EntEvent::Solid { ent, solid: true });
+            Kind::Brush { enabled, solid } => {
+                let visible = *enabled;
+                match inp.as_str() {
+                    "enable" | "show" => *enabled = true,
+                    "disable" | "hide" => *enabled = false,
+                    "toggle" => *enabled = !*enabled,
+                    "disablecollision" => *solid = false,
+                    "enablecollision" => *solid = true,
+                    _ => self.unhandled.push((ent, input.into(), param.into())),
                 }
-                "disable" | "hide" => {
-                    *enabled = false;
-                    self.events.push(EntEvent::Visible {
-                        ent,
-                        visible: false,
-                    });
-                    self.events.push(EntEvent::Solid { ent, solid: false });
+                if visible != *enabled {
+                    self.events.push(EntEvent::Visible { ent, visible: *enabled });
                 }
-                "toggle" => {
-                    *enabled = !*enabled;
-                    let e = *enabled;
-                    self.events.push(EntEvent::Visible { ent, visible: e });
-                    self.events.push(EntEvent::Solid { ent, solid: e });
+                let active = self.ents[ent].collision_active();
+                if active != was_solid {
+                    self.events.push(EntEvent::Solid { ent, solid: active });
                 }
-                "disablecollision" => {
-                    *solid = false;
-                    self.events.push(EntEvent::Solid { ent, solid: false });
-                }
-                "enablecollision" => {
-                    *solid = true;
-                    self.events.push(EntEvent::Solid { ent, solid: true });
-                }
-                _ => self.unhandled.push((ent, input.into(), param.into())),
-            },
+            }
             Kind::TimedButton { disabled } => match inp.as_str() {
                 "enable" | "unlock" => *disabled = false,
                 "disable" | "lock" => *disabled = true,
@@ -2631,52 +2926,6 @@ impl EntityWorld {
             }
             Kind::Auto | Kind::None | Kind::ScavengeProgress { .. } => self.unhandled.push((ent, input.into(), param.into())),
         }
-    }
-
-    /// Activate the entities a `point_template` (or the template an `env_entity_maker` names) refers to.
-    fn spawn_template(&mut self, ent: usize, activator: Option<usize>) {
-        let tmpl = if self.ents[ent].me.classname == "env_entity_maker" {
-            let name = self.ents[ent]
-                .me
-                .kv("EntityTemplate")
-                .unwrap_or("")
-                .to_string();
-            self.find(&name)
-                .into_iter()
-                .find(|&i| self.ents[i].me.classname == "point_template")
-        } else {
-            Some(ent)
-        };
-        let Some(t) = tmpl else { return };
-        let names: Vec<String> = (1..=16)
-            .filter_map(|k| {
-                self.ents[t]
-                    .me
-                    .kv(&format!("Template{k:02}"))
-                    .map(|s| s.to_ascii_lowercase())
-            })
-            .collect();
-        let mut spawned = Vec::new();
-        for (i, e) in self.ents.iter_mut().enumerate() {
-            if e.templated && names.iter().any(|n| target_matches(n, &e.me.targetname)) {
-                e.alive = true;
-                e.templated = false;
-                spawned.push(i);
-            }
-        }
-        for i in spawned {
-            self.fog.changed(i,&self.ents[i]);
-            self.events.push(EntEvent::Spawned { ent: i });
-            self.events.push(EntEvent::Visible {
-                ent: i,
-                visible: true,
-            });
-            self.events.push(EntEvent::Solid {
-                ent: i,
-                solid: true,
-            });
-        }
-        self.fire_output(t, "OnEntitySpawned", activator);
     }
 
     /// `activator` (index of an entity, or None for the player) started touching trigger `ent`.

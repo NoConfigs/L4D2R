@@ -1127,6 +1127,7 @@ enum TankDraw {
 fn draw(
     mut commands: Commands,
     state: Res<Match>,
+    map_clock: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     tank: Res<Tank>,
     ai_rocks: Res<AiRocks>,
     body: Single<&Body>,
@@ -1135,6 +1136,7 @@ fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mut draws: Query<(Entity, &TankDraw, &Mesh3d, &mut Transform)>,
 ) {
+    let sample_time = crate::l4d2r_animation::scripted_clock(map_clock.as_deref(), state.elapsed);
     let mut rocks: Vec<(u32, Vec3, Quat)> = tank
         .rocks
         .iter()
@@ -1173,7 +1175,7 @@ fn draw(
                 Some(d) => {
                     death_drawn = true;
                     if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-                        library.scripted(MODEL, *index, d.sequence, d.clock, &mut mesh);
+                        library.scripted(MODEL, *index, d.sequence, sample_time(d.clock), &mut mesh);
                     }
                 }
                 None => commands.entity(entity).despawn(),
@@ -1183,7 +1185,7 @@ fn draw(
                     throw_drawn = true;
                     *transform = throw_transform;
                     if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-                        library.scripted(MODEL, *index, sequence, clock, &mut mesh);
+                        library.scripted(MODEL, *index, sequence, sample_time(clock), &mut mesh);
                     }
                 }
                 None => commands.entity(entity).despawn(),
@@ -1210,7 +1212,7 @@ fn draw(
                 let Some(mut owned) = meshes.get(mesh).cloned() else {
                     continue;
                 };
-                library.scripted(MODEL, index, sequence, clock, &mut owned);
+                library.scripted(MODEL, index, sequence, sample_time(clock), &mut owned);
                 commands.spawn((
                     TankDraw::Throw(index),
                     Mesh3d(meshes.add(owned)),
@@ -1230,7 +1232,7 @@ fn draw(
                 let Some(mut owned) = meshes.get(mesh).cloned() else {
                     continue;
                 };
-                library.scripted(MODEL, index, d.sequence, d.clock, &mut owned);
+                library.scripted(MODEL, index, d.sequence, sample_time(d.clock), &mut owned);
                 commands.spawn((
                     TankDraw::Death(index),
                     Mesh3d(meshes.add(owned)),

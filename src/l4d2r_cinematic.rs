@@ -133,7 +133,9 @@ pub struct MapLogic {
     highway_alarm_rest: bool,
     pub mode: crate::bsp::MapMode,
     pub world: EntityWorld,
-    ghosts: HashMap<String, l4d2_formats::anim::Skeleton>,
+    ghosts: HashMap<String, Arc<l4d2_formats::anim::Skeleton>>,
+    pub(crate) asset_root: std::path::PathBuf,
+    pub(crate) runtime_geometry: HashMap<String, crate::runtime_props::ModelGeometry>,
     pub active: bool,
     pub prop_bounds: HashMap<usize, (l4d2r_math::Vec3, l4d2r_math::Vec3)>,
     pub prop_shapes: HashMap<usize, Arc<Vec<l4d2_formats::phy::Convex>>>,
@@ -167,6 +169,44 @@ pub fn transform(m: l4d2r_math::Mat4) -> Transform {
     .with_rotation(Quat::from_mat3(&Mat3::from_mat4(rotation)).normalize())
 }
 impl MapLogic {
+    fn register_prop_graphs(world: &mut EntityWorld, ghosts: &HashMap<String, Arc<l4d2_formats::anim::Skeleton>>, root: &Path) {
+        use l4d2r_game_core::entities::RuntimePropModel;
+        let model_data = |model: &str, sk: &Arc<l4d2_formats::anim::Skeleton>| RuntimePropModel {
+            graph: match sk.transition_graph() {
+                Ok(graph) => graph.map(Arc::new),
+                Err(err) => {
+                    warn!("Invalid transition graph for {model}: {err}");
+                    None
+                }
+            },
+            attachments: (!sk.attachments.is_empty()).then(|| sk.clone()),
+        };
+        let mut models = HashMap::new();
+        world.cine.attachment_models = ghosts.iter()
+            .filter(|(_, sk)| !sk.attachments.is_empty())
+            .map(|(path, sk)| (path.clone(), sk.clone())).collect();
+        for (id, e) in world.ents.iter().enumerate() {
+            if !e.me.classname.starts_with("prop_dynamic") { continue; }
+            let Some(model) = &e.me.mdl else { continue };
+            let Some(sk) = ghosts.get(model) else { continue };
+            let data = models.entry(model.replace('\\', "/").to_ascii_lowercase())
+                .or_insert_with(|| model_data(model, sk));
+            if let Some(graph) = &data.graph {
+                world.cine.register_prop_graph(id, graph.clone());
+            }
+        }
+        let root = root.to_path_buf();
+        world.cine.runtime_model = Some(Box::new(move |model| {
+            let path = model.replace('\\', "/").to_ascii_lowercase();
+            models.entry(path).or_insert_with_key(|path| {
+                let Ok(assets) = SourceAssets::new(&root, vec![]) else { return RuntimePropModel::default() };
+                let assets = RefCell::new(assets);
+                let Ok(sk) = l4d2_formats::anim::Skeleton::load_with(path, |p| assets.borrow_mut().read(p).ok())
+                    else { return RuntimePropModel::default() };
+                model_data(path, &Arc::new(sk))
+            }).clone()
+        }));
+    }
     pub fn verify_triggers(&self, collision: &crate::collision::Collision) -> io::Result<()> {
         let mut checked = 0;
         let mut unsupported = 0;
@@ -403,17 +443,6 @@ impl MapLogic {
                 .map_err(|e| crate::binary::invalid(e.to_string()))?,
         );
         let mut world = EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1);
-        world.map_spawn(mode.output());
-        for i in 0..world.ents.len() {
-            if world.ents[i].me.classname == "info_director" {
-                world.fire_output_pub(i, "OnGameplayStart");
-            }
-        }
-        world.flush_io();
-        let highway_alarm_rest = path.file_stem().is_some_and(|n| n == "c2m1_highway");
-        if highway_alarm_rest {
-            settle_highway_alarm_cars(&mut world);
-        }
         let assets = RefCell::new(SourceAssets::new(root, vec![])?);
         let mut ghosts = HashMap::new();
         let auditing = std::env::args().any(|a| a.starts_with("--verify-triggers"));
@@ -426,11 +455,23 @@ impl MapLogic {
                         if let Ok(s) = l4d2_formats::anim::Skeleton::load_with(model, |p| {
                             assets.borrow_mut().read(p).ok()
                         }) {
-                            ghosts.insert(model.clone(), s);
+                            ghosts.insert(model.clone(), Arc::new(s));
                         }
                     }
                 }
             }
+        }
+        Self::register_prop_graphs(&mut world, &ghosts, root);
+        world.map_spawn(mode.output());
+        for i in 0..world.ents.len() {
+            if world.ents[i].me.classname == "info_director" {
+                world.fire_output_pub(i, "OnGameplayStart");
+            }
+        }
+        world.flush_io();
+        let highway_alarm_rest = path.file_stem().is_some_and(|n| n == "c2m1_highway");
+        if highway_alarm_rest {
+            settle_highway_alarm_cars(&mut world);
         }
         let mut prop_bounds = HashMap::new();
         let mut prop_shapes = HashMap::new();
@@ -582,9 +623,10 @@ impl MapLogic {
                 sk
             } else {
                 let Some(sk)=ghosts.get(model) else {continue};
-                sk
+                sk.as_ref()
             };
             let seq=match e.me.kv("DefaultAnim").filter(|n| !n.is_empty()) {
+                _ if e.me.kv_i32("RandomAnimation").unwrap_or(0) != 0 => Some(0),
                 Some(name)=>sk.find_sequence(name),
                 None if door=>["closed","idle"].iter().find_map(|n| sk.find_sequence(n)).or(Some(0)),
                 None=>None,
@@ -598,6 +640,8 @@ impl MapLogic {
         }
         let mut result = Self {
             generation: 0,
+            asset_root: root.to_path_buf(),
+            runtime_geometry: HashMap::new(),
             highway_alarm_rest,
             mode,
             world,
@@ -663,6 +707,12 @@ impl MapLogic {
         let selected_survivor = self.world.cine.selected_survivor.clone();
         let bsp = self.world.bsp.clone();
         self.world = EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1);
+        // Runtime IDs are reused after restart. Their old PHY and MDL
+        // geometry must not survive into the next set of spawned entities.
+        let map_count = self.world.ents.len();
+        self.prop_shapes.retain(|id, _| *id < map_count);
+        self.prop_bounds.retain(|id, _| *id < map_count);
+        self.prop_collision_pose.retain(|id, _| *id < map_count);
         if self.highway_alarm_rest {
             settle_highway_alarm_cars(&mut self.world);
         }
@@ -699,6 +749,7 @@ impl MapLogic {
         }
         self.physics.reset(&self.world);
         self.hud_hint = None;
+        Self::register_prop_graphs(&mut self.world, &self.ghosts, &self.asset_root);
         self.world.map_spawn(self.mode.output());
         for i in 0..self.world.ents.len() {
             if self.world.ents[i].me.classname == "info_director" {
@@ -864,8 +915,8 @@ impl MapLogic {
             .map(|sk| {
                 let pose = sk.pose_sequence(0, 0., false);
                 (1..=4)
-                    .filter_map(|i| sk.attachment_matrix(&format!("item{i}"), &pose))
-                    .map(|a| transform(matrix * a))
+                    .filter_map(|i| sk.attachment_world_matrix(&format!("item{i}"), &pose, matrix))
+                    .map(transform)
                     .collect()
             })
             .unwrap_or_default();
@@ -1300,35 +1351,15 @@ impl MapLogic {
     pub fn camera(&self) -> Option<(Transform, f32)> {
         let cam = self.world.cine.view_control?;
         let ce = &self.world.ents[cam];
-        let pi = ce.parent.or_else(|| {
-            self.world
-                .find(ce.me.kv("parentname")?.split(',').next()?)
-                .first()
-                .copied()
-        })?;
-        let pe = &self.world.ents[pi];
-        let sk = self.ghosts.get(pe.me.mdl.as_ref()?)?;
+        // ClearParent must not reattach the camera to its authored parent.
+        ce.parent?;
         let sample_time = self
             .world
             .cine
             .view_movement
             .map_or(self.world.time, |(_, start, _)| start);
-        let (seq, t) = self
-            .world
-            .cine
-            .anims
-            .get(&pi)
-            .and_then(|(name, start)| sk.find_sequence(name).map(|i| (i, sample_time - start)))
-            .unwrap_or((0, 0.));
-        let pose = sk.pose_sequence(seq, t, false);
-        let name = self
-            .world
-            .cine
-            .parent_attach
-            .get(&cam)
-            .map(String::as_str)
-            .unwrap_or("Attachment_1");
-        let mat = self.world.world_matrix(pi) * sk.attachment_matrix(name, &pose)?;
+        let mat = self.world.camera_attachment(cam, sample_time)
+            .unwrap_or_else(|| self.world.world_matrix(cam));
         let position = Vec3::from_array(crate::binary::source_position(
             mat.w_axis.truncate().to_array(),
         ));
@@ -1907,7 +1938,7 @@ pub fn tick(
             }
         }
     }
-    if logic.world.events.iter().any(|e| match e {
+    if logic.prepare_runtime_geometry() || logic.world.events.iter().any(|e| match e {
         l4d2r_game_core::entities::EntEvent::Moved { ent, .. } => {
             crate::collision::collider_move_is_relevant(&logic.world, *ent)
         }
@@ -2344,32 +2375,35 @@ pub fn presentation(
     }
     let _ = (&scripts, &mut meshes, &mut script_cache, &library);
 }
+use crate::l4d2r_animation::ScriptedTime;
+
 #[derive(Default)]
 pub(crate) struct ScriptedSkinSamples {
     generation: Option<u64>,
-    last: HashMap<Entity, (String, u32)>,
+    last: HashMap<Entity, (String, [u32; 2])>,
 }
 impl ScriptedSkinSamples {
-    fn already_applied(&mut self, entity: Entity, sequence: &str, time: f32, ready: bool) -> bool {
+    fn already_applied(&mut self, entity: Entity, sequence: &str, time: ScriptedTime, ready: bool) -> bool {
         // No cache entry while the draw is being skinned for the first time.
         if !ready {
             self.last.remove(&entity);
             return false;
         }
+        let clocks = [time.local.to_bits(), time.world.to_bits()];
         match self.last.entry(entity) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let (previous, bits) = entry.get_mut();
-                if previous == sequence && *bits == time.to_bits() {
+                if previous == sequence && *bits == clocks {
                     return true;
                 }
                 if previous != sequence {
                     previous.clear();
                     previous.push_str(sequence);
                 }
-                *bits = time.to_bits();
+                *bits = clocks;
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((sequence.to_owned(), time.to_bits()));
+                entry.insert((sequence.to_owned(), clocks));
             }
         }
         false
@@ -2414,6 +2448,7 @@ pub fn scripted_skinning(
                 .map(|_| (logic.world.time - start).max(0.))
         })
         .unwrap_or(0.);
+    let intro_time = ScriptedTime { local: intro_clock, world: logic.world.time };
     for (entity, draw, mesh, visibility, gpu) in &intro {
         if !legacy && (draw.is_changed() || mesh.is_changed() || gpu.as_ref().is_some_and(|skin| skin.is_changed())) {
             samples.last.remove(&entity);
@@ -2427,14 +2462,14 @@ pub fn scripted_skinning(
         if !legacy {
             // The scripted clock advances on the simulation tick. Reuse the
             // exact last pose between ticks, without changing animation rate.
-            if samples.already_applied(entity, name, intro_clock, gpu.is_some()) {
+            if samples.already_applied(entity, name, intro_time, gpu.is_some()) {
                 continue;
             }
         }
         library.scripted_gpu(
             &mut commands, entity, gpu.as_deref(), &mut joints, &mut meshes, &mut bindposes, &mesh.0,
             (&draw.model, &draw.mesh_model, draw.draw),
-            (name, intro_clock),
+            (name, intro_time),
         );
     }
     for (entity, d, mesh, visible, gpu) in &scripts {
@@ -2445,7 +2480,10 @@ pub fn scripted_skinning(
             continue;
         }
         if let Some((name, start)) = logic.world.cine.anims.get(&d.ent) {
-            let time = logic.world.time - start;
+            let time = ScriptedTime {
+                local: logic.world.cine.prop_time(d.ent, *start, logic.world.time),
+                world: logic.world.time,
+            };
             if !legacy && samples.already_applied(entity, name, time, gpu.is_some()) {
                 continue;
             }
@@ -2484,7 +2522,318 @@ fn set_camera_fov(projection: &mut Mut<'_, Projection>, fov: f32) {
 
 #[cfg(test)]
 mod trigger_tests {
+    #[test]
+    fn skin_cache_requires_matching_sequence_and_both_clocks() {
+        let mut cache = super::ScriptedSkinSamples::default();
+        let entity = bevy::prelude::Entity::PLACEHOLDER;
+        let mut time = super::ScriptedTime { local: 0., world: 2. };
+        assert!(!cache.already_applied(entity, "idle", time, true));
+        assert!(cache.already_applied(entity, "idle", time, true));
+        time.world = 3.;
+        assert!(!cache.already_applied(entity, "idle", time, true));
+        time.local = 1.;
+        assert!(!cache.already_applied(entity, "idle", time, true));
+        assert!(!cache.already_applied(entity, "run", time, true));
+        assert!(cache.already_applied(entity, "run", time, true));
+        assert!(!cache.already_applied(entity, "run", time, false));
+        assert!(!cache.already_applied(entity, "run", time, true));
+    }
+
     use super::*;
+    #[test]
+    fn prop_outputs_bridge_buses_wait_for_force_spawn_and_restart_on_each_copy() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2/maps/c5m5_bridge.bsp"), false)
+            .expect("missing Bridge fixture");
+        let w = &mut logic.world;
+        let relay = w.find("bridge_destruct_enable")[0];
+        let buses = [("bridge_buss_a", "hold_bus"), ("bridge_buss_b", "hold_bus2"), ("bridge_buss_c", "hold_bus3")];
+        for (name, _) in buses {
+            let id = w.find(name)[0];
+            assert!(w.ents[id].templated && !w.cine.anims.contains_key(&id));
+        }
+        w.tick(2.);
+        w.fire_output_pub(relay, "OnTrigger");
+        w.flush_io();
+        for (name, hold) in buses {
+            let id = w.find(name)[0];
+            assert_eq!(w.cine.anims[&id], (hold.into(), 2.));
+        }
+        let first = w.find("bridge_buss_a")[0];
+        w.input(first, "SetAnimation", "bus", None, None);
+        w.tick(0.1);
+        let template = w.find("bridge_destruct_spawn")[0];
+        w.input(template, "ForceSpawn", "", None, None);
+        assert_eq!(w.cine.anims[&first].0, "bus");
+        for (name, hold) in buses {
+            let id = w.find(name)[1];
+            assert_eq!(w.cine.anims[&id], (hold.into(), w.time));
+            assert!(w.cine.pending_draws.contains(&id));
+        }
+    }
+    #[test]
+    fn prop_outputs_runtime_attachments_resolve_before_draw_and_share_the_model() {
+        use l4d2r_math::Vec3;
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut w = world("logic_relay");
+        MapLogic::register_prop_graphs(&mut w, &HashMap::new(), root);
+        let path = "models/rollercoaster/coaster_car.mdl";
+        let alias = r"MODELS\ROLLERCOASTER\COASTER_CAR.MDL";
+        let script = w.spawn_from_keyvalues("prop_dynamic_override", vec![
+            ("model".into(), path.into()), ("DefaultAnim".into(), "car_anim1".into()),
+        ]);
+        let console = w.create_entity("dynamic_prop", &[("DefaultAnim".into(), "car_anim1".into())],
+            Vec3::Z * 32., Vec3::ZERO, Some(alias.into()));
+        let sk = w.cine.attachment_models.get(path).expect("missing runtime Coaster skeleton").clone();
+        assert!(Arc::ptr_eq(&sk, &w.cine.attachment_models[alias]));
+        let seq = sk.find_sequence("car_anim1").unwrap();
+        let children = [script, console].map(|parent| {
+            let child = w.create_entity("info_target", &[], Vec3::ZERO, Vec3::ZERO, None);
+            w.input(child, "SetParent", "!activator", Some(parent), None);
+            w.input(child, "SetParentAttachment", "lightJoint1", None, None);
+            child
+        });
+        w.input(console, "SetPlaybackRate", "0", None, None);
+        for time in [0., 0.5] {
+            if time > 0. { w.tick(time); }
+            for (id, parent, t) in [(children[0], script, time), (children[1], console, 0.)] {
+                let pose = sk.pose_sequence(seq, t, sk.sequences()[seq].looping());
+                let expected = sk.attachment_world_matrix("lightJoint1", &pose, w.world_matrix(parent)).unwrap();
+                assert!(w.world_matrix(id).abs_diff_eq(expected, 0.001), "parent {parent}, time {t}");
+            }
+        }
+        assert_eq!(w.cine.pending_draws, [script, console]);
+    }
+
+    #[test]
+    fn prop_outputs_runtime_creation_resolves_before_draw_and_keeps_clocks_separate() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut w = world("logic_relay");
+        MapLogic::register_prop_graphs(&mut w, &HashMap::new(), root);
+        w.tick(2.);
+        let path = "models/props_swamp/winch.mdl";
+        let keys = vec![
+            ("model".into(), path.to_owned()),
+            ("DefaultAnim".into(), "start".into()),
+            ("OnAnimationBegun".into(), "counter,Add,1,0,1".into()),
+            ("OnAnimationDone".into(), "counter,Add,2,0,1".into()),
+        ];
+        let script = w.spawn_from_keyvalues("prop_dynamic_override", keys.clone());
+        let console = w.create_entity("dynamic_prop", &keys, l4d2r_math::Vec3::ZERO,
+            l4d2r_math::Vec3::ZERO, Some(path.into()));
+        assert_eq!(w.cine.pending_draws, [script, console]);
+        for id in [script, console] {
+            assert_eq!(w.cine.anims[&id], ("start".into(), 2.));
+            w.input(id, "SetDefaultAnimation", "run", None, None);
+        }
+        w.input(console, "SetPlaybackRate", "0", None, None);
+        w.flush_io();
+        assert_eq!(count(&w), 2.);
+        for _ in 0..15 { w.tick(0.1); }
+        assert_eq!(count(&w), 4.);
+        assert_eq!(w.cine.anims[&script].0, "run");
+        assert_eq!(w.cine.anims[&console].0, "start");
+        w.input(console, "SetPlaybackRate", "1", None, None);
+        for _ in 0..15 { w.tick(0.1); }
+        assert_eq!(count(&w), 6.);
+        assert_eq!(w.cine.anims[&console].0, "run");
+    }
+
+    #[test]
+    fn prop_outputs_random_bridge_jets_wait_for_the_timer_instead_of_starting_flyby() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2/maps/c5m5_bridge.bsp"), false)
+            .expect("missing Bridge fixture");
+        for restart in [false, true] {
+            if restart { logic.restart(); }
+            let w = &mut logic.world;
+            let ids = ["f18_sb_03", "f18_sb_04"].map(|name| w.find(name)[0]);
+            for id in ids {
+                assert_eq!(w.ents[id].me.kv("DefaultAnim"), Some("flyby1"));
+                assert_eq!(w.cine.anims[&id], ("idle".into(), 0.));
+            }
+            for _ in 0..50 { w.tick(0.1); }
+            for id in ids { assert_eq!(w.cine.anims[&id].1, 0.); }
+            let mut first = [None; 2];
+            for _ in 0..53 {
+                w.tick(0.1);
+                for (i, id) in ids.into_iter().enumerate() {
+                    let (label, start) = &w.cine.anims[&id];
+                    assert_eq!(label, "idle");
+                    if *start > 0. { first[i].get_or_insert(*start); }
+                }
+            }
+            for t in first { assert!((5.1..10.21).contains(&t.unwrap())); }
+        }
+    }
+
+    #[test]
+    fn prop_outputs_playback_changes_preserve_phase_and_reset_on_new_sequence() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = l4d2_formats::anim::Skeleton::load_with(
+            "models/hybridphysx/animated_construction_lift.mdl",
+            |path| assets.borrow_mut().read(path).ok(),
+        ).unwrap();
+        let mut w = world("prop_dynamic");
+        w.cine.register_prop_graph(0, Arc::new(sk.transition_graph().unwrap().unwrap()));
+        let sample = |w: &EntityWorld| w.cine.prop_time(0, w.cine.anims[&0].1, w.time);
+        w.input(0, "SetAnimation", "descend", None, None);
+        w.input(0, "SetDefaultAnimation", "idle", None, None);
+        for _ in 0..10 { w.tick(0.1); }
+        let paused = sample(&w);
+        w.input(0, "SetPlaybackRate", "0", None, None);
+        for _ in 0..90 { w.tick(0.1); }
+        assert_eq!(sample(&w), paused);
+        assert_eq!(w.cine.anims[&0].0, "descend");
+        w.input(0, "SetPlaybackRate", "-1", None, None);
+        w.tick(0.1);
+        assert!((sample(&w) - (paused - 0.1)).abs() < 1e-5);
+        w.input(0, "SetPlaybackRate", "2", None, None);
+        for _ in 0..30 { w.tick(0.1); }
+        assert_eq!(w.cine.anims[&0].0, "descend");
+        for _ in 0..8 { w.tick(0.1); }
+        assert_eq!(w.cine.anims[&0].0, "idle");
+        w.input(0, "SetAnimation", "extending", None, None);
+        w.tick(0.1);
+        assert!((sample(&w) - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prop_outputs_lift_blocks_navigation_only_after_a_valid_start() {
+        use l4d2r_game_core::entities::Kind;
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2_dlc2/maps/c8m3_sewers.bsp"), false)
+            .expect("missing No Mercy sewers fixture");
+        let w = &mut logic.world;
+        let lift = w.find("lift_model")[0];
+        let nav = w.find("lift_nav_blocker")[0];
+        w.input(nav, "UnblockNav", "", None, None);
+        w.input(lift, "SetAnimation", "missing_clip", None, None);
+        w.flush_io();
+        assert!(matches!(w.ents[nav].kind, Kind::NavBlocker { blocked: false }));
+        let relay = w.find("washer_lift_down_relay")[0];
+        w.fire_output_pub(relay, "OnTrigger");
+        w.flush_io();
+        assert!(w.cine.anims[&lift].0.eq_ignore_ascii_case("descend"));
+        assert!(matches!(w.ents[nav].kind, Kind::NavBlocker { blocked: true }));
+    }
+
+    #[test]
+    fn prop_outputs_flyaway_removes_the_helicopter_once_after_completion() {
+        use l4d2r_game_core::entities::EntEvent;
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2_dlc3/maps/c13m4_cutthroatcreek.bsp"), false)
+            .expect("missing Cold Stream finale fixture");
+        let w = &mut logic.world;
+        let id = w.find("chopper_dummy")[0];
+        let relay = w.find("chopper_dummy_relay")[0];
+        let sk = &logic.ghosts[w.ents[id].me.mdl.as_ref().unwrap()];
+        let rate = sk.sequence_cycle_rate_params(sk.find_sequence("flyaway").unwrap(), &[]);
+        assert!(rate > 0.);
+        w.fire_output_pub(relay, "OnTrigger");
+        w.tick(0.1);
+        assert!(w.cine.anims[&id].0.eq_ignore_ascii_case("flyaway"));
+        for _ in 0..(10. / rate).ceil() as usize + 5 {
+            if w.time < 0.1 + 0.999 / rate { assert!(w.ents[id].alive); }
+            w.tick(0.1);
+        }
+        assert!(!w.ents[id].alive);
+        assert_eq!(w.events.iter().filter(|e| matches!(e, EntEvent::Fired { src, output }
+            if *src == id && output == "OnAnimationDone")).count(), 1);
+    }
+
+    #[test]
+    fn prop_outputs_winch_uses_the_run_default_and_explicit_stop_relay() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2/maps/c3m1_plankcountry.bsp"), false)
+            .expect("missing Swamp Fever ferry fixture");
+        let w = &mut logic.world;
+        let id = w.find("ferry_winch")[0];
+        for (clip, expected) in [("start", "run"), ("stop", "idle")] {
+            let relay = w.find(&format!("ferry_winch_{clip}"))[0];
+            w.fire_output_pub(relay, "OnTrigger");
+            w.flush_io();
+            assert!(w.cine.anims[&id].0.eq_ignore_ascii_case(clip));
+            for _ in 0..7 { w.tick(0.1); }
+            assert!(w.cine.anims[&id].0.eq_ignore_ascii_case(clip));
+            for _ in 0..23 { w.tick(0.1); }
+            assert!(w.cine.anims[&id].0.eq_ignore_ascii_case(expected), "{:?}", w.cine.anims[&id]);
+        }
+        // The stop relay explicitly requests idle at 0.8 s. Merely setting
+        // the default must not interrupt this model's looping stop sequence.
+        w.input(id, "SetAnimation", "stop", None, None);
+        w.input(id, "SetDefaultAnimation", "idle", None, None);
+        for _ in 0..30 { w.tick(0.1); }
+        assert_eq!(w.cine.anims[&id].0, "stop");
+    }
+
+    #[test]
+    fn drainage_gate_uses_the_authored_close_and_default_inputs_after_restart() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2_dlc3/maps/c10m2_drainage.bsp"), false)
+            .expect("missing Death Toll drainage fixture");
+        for restart in [false, true] {
+            if restart { logic.restart(); }
+            let w = &mut logic.world;
+            let id = w.find("gate")[0];
+            let relay = w.ents.iter().position(|e| e.conns.iter().any(|c|
+                c.target == "gate" && c.input.eq_ignore_ascii_case("SetDefaultAnimation")
+                && c.param == "closed")).expect("missing gate relay");
+            assert_eq!(w.cine.anims[&id].0, "open");
+            w.fire_output_pub(relay, "OnTrigger");
+            w.flush_io();
+            assert_eq!(w.cine.anims[&id].0, "close");
+            for _ in 0..290 { w.tick(0.1); }
+            assert_eq!(w.cine.anims[&id].0, "close");
+            for _ in 0..20 { w.tick(0.1); }
+            assert_eq!(w.cine.anims[&id].0, "closed");
+        }
+    }
+    #[test]
+    fn ceda_exit_prop_finishes_its_opening_edge_before_switching_goals() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = l4d2_formats::anim::Skeleton::load_with(
+            "models/props_vehicles/ceda_trailer_exit_door.mdl",
+            |path| assets.borrow_mut().read(path).ok(),
+        ).unwrap();
+        for goal in ["doors_open", "idle"] {
+            let mut w = world("prop_dynamic");
+            let graph = sk.transition_graph().unwrap().expect("missing exit door graph");
+            let rate = graph.clip(graph.lookup("doors_opening").unwrap()).2;
+            assert!(rate > 0.);
+            w.cine.register_prop_graph(0, Arc::new(graph));
+            for output in ["OnAnimationBegun", "OnAnimationDone"] {
+                w.ents[0].conns.push(l4d2_formats::vmf::Connection {
+                    output: output.into(), target: "counter".into(), input: "Add".into(),
+                    param: "1".into(), delay: 0., times: -1,
+                });
+            }
+            let signals = |w: &EntityWorld| w.events.iter().filter_map(|e| match e {
+                l4d2r_game_core::entities::EntEvent::Fired { src: 0, output }
+                    if output.starts_with("OnAnimation") => Some(output.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            w.input(0, "SetDefaultAnimation", "idle", None, None);
+            w.input(0, "SetAnimation", "DOORS_OPEN", None, None);
+            assert_eq!(w.cine.anims[&0], ("doors_opening".into(), 0.));
+            w.tick(0.1);
+            w.input(0, "SetAnimation", goal, None, None);
+            assert_eq!(w.cine.anims[&0], ("doors_opening".into(), 0.));
+            for _ in 0..(10. / rate).ceil() as usize + 2 {
+                w.tick(0.1);
+                if w.cine.anims[&0].0 == goal { break; }
+            }
+            assert_eq!(w.cine.anims[&0].0, goal);
+            assert!(w.cine.anims[&0].1 >= 0.999 / rate);
+            assert_eq!(signals(&w), ["OnAnimationBegun", "OnAnimationBegun"]);
+            w.tick(0.1);
+            w.tick(0.1);
+            assert_eq!(signals(&w), ["OnAnimationBegun", "OnAnimationBegun",
+                                     "OnAnimationDone", "OnAnimationBegun"]);
+        }
+    }
     #[test]
     fn c5m2_ceda_trailer_exit_unlocks_once_all_inside_with_the_door_closed() {
         // logic_branch_listener: entrance closed + entire team inside ->
@@ -2997,11 +3346,77 @@ mod trigger_tests {
         assert!(near_end.translation.distance(to.translation) < 0.0001);
     }
     #[test]
+    fn installed_coaster_damage_tracks_animated_attachment_and_retains_offset() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c2m3_coaster.bsp");
+        let mut logic = MapLogic::load(root, &path, false).unwrap();
+        let w = &mut logic.world;
+        w.tick(0.15);
+        let car = w.find("dynamic_coaster_car_01")[0];
+        let sk = &logic.ghosts[w.ents[car].me.mdl.as_ref().unwrap()];
+        let seq = sk.find_sequence("car_reference").unwrap();
+        let pose = sk.pose_sequence(seq, 0., false);
+        let expected = sk.attachment_world_matrix("lightJoint1", &pose, w.world_matrix(car)).unwrap();
+        let children = w.find("coaster_damage_1");
+        assert!(!children.is_empty());
+        for &id in &children {
+            assert_eq!(w.ents[id].parent, Some(car));
+            assert!(w.world_matrix(id).abs_diff_eq(expected, 0.001), "child {id} {:?}", w.world_matrix(id));
+        }
+        let id = children[0];
+        w.input(id, "SetParentAttachment", "absent", None, None);
+        assert!(w.world_matrix(id).abs_diff_eq(expected, 0.001));
+        w.input(id, "SetParentAttachmentMaintainOffset", "LIGHTJOINT2", None, None);
+        assert!(w.world_matrix(id).abs_diff_eq(expected, 0.001));
+        let second = sk.attachment_world_matrix("lightJoint2", &pose, w.world_matrix(car)).unwrap();
+        let offset = second.inverse() * expected;
+        w.ents[car].me.origin.z += 30.;
+        let shifted = sk.attachment_world_matrix("lightJoint2", &pose, w.world_matrix(car)).unwrap() * offset;
+        assert!(w.world_matrix(id).abs_diff_eq(shifted, 0.001));
+        w.input(car, "SetAnimation", "car_anim1", None, None);
+        w.events.clear();
+        w.tick(0.5);
+        let seq = sk.find_sequence("car_anim1").unwrap();
+        let pose = sk.pose_sequence(seq, 0.5, sk.sequences()[seq].looping());
+        let moved = sk.attachment_world_matrix("lightJoint2", &pose, w.world_matrix(car)).unwrap() * offset;
+        let snapped = sk.attachment_world_matrix("lightJoint1", &pose, w.world_matrix(car)).unwrap();
+        assert_ne!(moved, shifted);
+        assert!(w.world_matrix(id).abs_diff_eq(moved, 0.001), "actual {:?}, expected {moved:?}", w.world_matrix(id));
+        for &child in &children[1..] {
+            assert!(w.world_matrix(child).abs_diff_eq(snapped, 0.001));
+        }
+        assert!(w.events.iter().any(|event| matches!(event,
+            l4d2r_game_core::entities::EntEvent::Moved { ent, .. } if *ent == id)));
+        w.input(id, "ClearParent", "", None, None);
+        w.ents[car].me.origin.z += 30.;
+        assert!(w.world_matrix(id).abs_diff_eq(moved, 0.001));
+        assert!(w.camera_attachment(id, w.time).is_none());
+    }
+
+    #[test]
+    fn installed_hotel_camera_uses_the_intro_attachment_after_restart() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &root.join("left4dead2/maps/c1m1_hotel.bsp"), false).unwrap();
+        for restart in [false, true] {
+            if restart { logic.restart(); }
+            let w = &mut logic.world;
+            let setup = w.find("relay_intro_setup")[0];
+            w.fire_output(setup, "OnTrigger", None);
+            w.flush_io();
+            let camera = w.find("camera_intro_survivor_02")[0];
+            w.cine.view_control = Some(camera);
+            w.cine.view_movement = None;
+            let matrix = w.camera_attachment(camera, w.time).expect("Hotel camera not attached");
+            let expected = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+            let (transform, _) = logic.camera().unwrap();
+            assert_eq!(transform.translation, expected);
+        }
+    }
+
+    #[test]
     fn hotel_selects_each_survivor_camera_and_retains_it_through_handoff() {
         let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
-        if !root.exists() {
-            return;
-        }
+        assert!(root.exists(), "missing installed Hotel camera fixture");
         let bytes =
             crate::bsp::load_bytes(&root.join("left4dead2/maps/c1m1_hotel.bsp"), root).unwrap();
         let bsp = Arc::new(Bsp::parse(bytes).unwrap());
@@ -3224,6 +3639,15 @@ mod trigger_tests {
         w.ents[0].parent = Some(decorative);
         assert!(crate::collision::collider_move_is_relevant(&w, decorative));
         assert!(!crate::collision::collider_move_is_relevant(&w, 10000));
+        let mut w = world("prop_dynamic");
+        w.input(0, "SetParent", "!activator", Some(decorative), None);
+        assert!(crate::collision::collider_move_is_relevant(&w, decorative));
+        w.input(0, "DisableCollision", "", None, None);
+        assert!(!crate::collision::collider_move_is_relevant(&w, decorative));
+        w.input(0, "EnableCollision", "", None, None);
+        w.input(0, "ClearParent", "", None, None);
+        assert!(crate::collision::collider_move_is_relevant(&w, 0));
+        assert!(!crate::collision::collider_move_is_relevant(&w, decorative));
     }
     fn count(w: &EntityWorld) -> f32 {
         if let Kind::Counter { value, .. } = w.ents[1].kind {

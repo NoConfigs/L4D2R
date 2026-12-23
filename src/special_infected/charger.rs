@@ -1025,6 +1025,7 @@ struct ChargerDraw(usize);
 fn world_model(
     mut commands: Commands,
     state: Res<Match>,
+    map_clock: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     charger: Res<Charger>,
     body: Single<&Body>,
     models: Res<crate::viewer::RenderModels>,
@@ -1032,6 +1033,7 @@ fn world_model(
     mut meshes: ResMut<Assets<Mesh>>,
     mut draws: Query<(Entity, &ChargerDraw, &Mesh3d, &mut Transform)>,
 ) {
+    let sample_time = crate::l4d2r_animation::scripted_clock(map_clock.as_deref(), state.elapsed);
     let visible = state.infected_third_person() && state.special_class == SpecialClass::Charger;
     if !visible {
         for (entity, ..) in &draws {
@@ -1049,7 +1051,7 @@ fn world_model(
                 let Some(mut owned) = meshes.get(mesh).cloned() else {
                     continue;
                 };
-                library.scripted_params(MODEL, MODEL, index, label, time, world_params(label), &mut owned);
+                library.scripted_params(MODEL, MODEL, index, label, sample_time(time), world_params(label), &mut owned);
                 commands.spawn((
                     ChargerDraw(index),
                     Mesh3d(meshes.add(owned)),
@@ -1066,7 +1068,7 @@ fn world_model(
         *location = transform;
         if !state.paused {
             if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-                library.scripted_params(MODEL, MODEL, draw.0, label, time, world_params(label), &mut mesh);
+                library.scripted_params(MODEL, MODEL, draw.0, label, sample_time(time), world_params(label), &mut mesh);
             }
         }
     }

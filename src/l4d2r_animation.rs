@@ -21,15 +21,28 @@ use l4d2r_math::{Mat4 as XMat, Vec3 as XVec};
 /// InitBoneControllers' SetPoseParameter(i, 0.0) for every pose parameter
 /// `given` does not set, clamped into the parameter's range
 /// (Studio_SetPoseParameter).
-fn default_pose_parameters(sk: &Skeleton, given: &[(&str, f32)]) -> Vec<(String, f32)> {
+fn default_pose_parameters<'a>(
+    sk: &'a Skeleton,
+    given: &'a [(&str, f32)],
+) -> impl Iterator<Item = (&'a str, f32)> {
     sk.pose_params()
         .iter()
-        .filter(|p| !given.iter().any(|(n, _)| n.eq_ignore_ascii_case(&p.name)))
-        .map(|p| (p.name.clone(), 0_f32.clamp(p.start.min(p.end), p.start.max(p.end))))
-        .collect()
+        .filter(move |p| !given.iter().any(|(n, _)| n.eq_ignore_ascii_case(&p.name)))
+        .map(|p| (p.name.as_str(), 0_f32.clamp(p.start.min(p.end), p.start.max(p.end))))
 }
-/// mstudioseqdesc_t STUDIO_AUTOPLAY (studio.h).
-const STUDIO_AUTOPLAY: i32 = 0x0008;
+/// Sequence time can restart independently of SetupBones' currentTime.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScriptedTime {
+    pub local: f32,
+    pub world: f32,
+}
+pub(crate) fn scripted_clock(
+    logic: Option<&crate::l4d2r_cinematic::MapLogic>,
+    fallback: f32,
+) -> impl Fn(f32) -> ScriptedTime + use<> {
+    let world = logic.map_or(fallback, |logic| logic.world.time);
+    move |local| ScriptedTime { local, world }
+}
 use std::{cell::RefCell, collections::HashMap, io, path::Path};
 struct Draw {
     mesh: ModelMesh,
@@ -107,6 +120,22 @@ fn render_bone(matrix: XMat) -> Mat4 {
     );
     Mat4::from_cols_array(&(c * matrix * c.inverse()).to_cols_array())
 }
+fn world_attachment_frame(
+    root: &GlobalTransform,
+    bone: XMat,
+    attachment: &l4d2_formats::anim::Attachment,
+) -> (Vec3, Vec3, Vec3) {
+    let matrix = bone * attachment.local;
+    let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+    let position = root.transform_point(local);
+    if attachment.world_aligned() {
+        return (position, Vec3::X, Vec3::Y);
+    }
+    let rotation = render_bone(matrix);
+    let axis = |v| root.affine().transform_vector3(rotation.transform_vector3(v)).normalize_or_zero();
+    (position, axis(Vec3::X), axis(Vec3::Y))
+}
+
 fn merged_bones(draw: &Draw, pose: &HashMap<String, XMat>) -> Vec<XMat> {
     let mut bones = Vec::with_capacity(draw.bones.len());
     for b in &draw.bones {
@@ -389,6 +418,18 @@ impl Gesture {
     }
 }
 impl Playback {
+    // CCSPlayer::PostThink advances the existing pose in BaseClass::PostThink
+    // before the animstate writes movement parameters for the next interval.
+    fn advance_survivor_clock(&mut self, dt: f32, next_rate: f32, continuing: bool) {
+        let interval_rate = if continuing && self.initialized && self.looping {
+            self.rate
+        } else {
+            next_rate
+        };
+        self.clock += dt * interval_rate;
+        self.rate = next_rate;
+    }
+
     fn record_gore_pose(&mut self, root: &Transform, dt: f32) {
         if dt <= 0. || !dt.is_finite() { return; }
         self.gore_clock += dt;
@@ -1385,19 +1426,7 @@ impl AnimationLibrary {
         } else {
             0
         })?;
-        let matrix = *pose.get(a.bone)? * a.local;
-        let local = Vec3::from_array(crate::binary::source_position(
-            matrix.w_axis.truncate().to_array(),
-        ));
-        let direction = root
-            .affine()
-            .transform_vector3(render_bone(matrix).transform_vector3(Vec3::X))
-            .normalize_or_zero();
-        let up = root
-            .affine()
-            .transform_vector3(render_bone(matrix).transform_vector3(Vec3::Y))
-            .normalize_or_zero();
-        Some((root.transform_point(local), direction, up))
+        Some(world_attachment_frame(root, *pose.get(a.bone)?, a))
     }
     /// A named attachment of a rendered model (e.g. the view model's
     /// "flashlight"): world position and its forward (+X) and up (+Z in
@@ -1413,11 +1442,7 @@ impl AnimationLibrary {
         let model = self.models.get(path)?;
         let pose = &playback.0.get(&entity)?.last_pose;
         let a = model.skeleton.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
-        let matrix = *pose.get(a.bone)? * a.local;
-        let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
-        let forward = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::X)).normalize_or_zero();
-        let up = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::Y)).normalize_or_zero();
-        Some((root.transform_point(local), forward, up))
+        Some(world_attachment_frame(root, *pose.get(a.bone)?, a))
     }
     /// `attachment_frame` for a model bone-merged onto `parent` (a
     /// survivor's world-model gun): the child's bones follow the parent's
@@ -1436,11 +1461,7 @@ impl AnimationLibrary {
         let pose = &playback.0.get(&entity)?.last_pose;
         let a = model.skeleton.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
         let merged = merge_skeleton_pose(&parent.skeleton, pose, &model.skeleton);
-        let matrix = *merged.get(a.bone)? * a.local;
-        let local = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
-        let forward = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::X)).normalize_or_zero();
-        let up = root.affine().transform_vector3(render_bone(matrix).transform_vector3(Vec3::Y)).normalize_or_zero();
-        Some((root.transform_point(local), forward, up))
+        Some(world_attachment_frame(root, *merged.get(a.bone)?, a))
     }
     /// CBaseAnimating::GetAttachment(name) on the last played pose, in
     /// world space (case-insensitive name).
@@ -1699,12 +1720,12 @@ impl AnimationLibrary {
     /// CPU-skinned triangle-list positions (the draw's own render space) and
     /// material of one draw of a model playing `name` at `time`, for CPU
     /// visibility queries against GPU-skinned scripted models.
-    pub(crate) fn scripted_triangles(&self, path: &str, draw: usize, name: &str, time: f32) -> Option<(Vec<[f32; 3]>, &str)> {
+    pub(crate) fn scripted_triangles(&self, path: &str, draw: usize, name: &str, time: ScriptedTime) -> Option<(Vec<[f32; 3]>, &str)> {
         let globals = self.scripted_globals(path, name, time, &[])?;
         let d = self.models.get(path)?.draws.get(draw)?;
         Some((skin(d, &globals).0, d.mesh.material.as_str()))
     }
-    pub fn scripted(&self, path: &str, draw: usize, name: &str, time: f32, mesh: &mut Mesh) {
+    pub fn scripted(&self, path: &str, draw: usize, name: &str, time: ScriptedTime, mesh: &mut Mesh) {
         self.scripted_merged(path, path, draw, name, time, mesh);
     }
     /// Duration and authored sound events (5004: seconds, soundscript) of
@@ -1774,12 +1795,11 @@ impl AnimationLibrary {
         &self,
         path: &str,
         name: &str,
-        time: f32,
+        time: ScriptedTime,
         attachment: &str,
     ) -> Option<Vec3> {
         let model = self.models.get(path)?;
-        let seq = model.skeleton.find_sequence(name)?;
-        let pose = model.skeleton.pose_sequence(seq, time, false);
+        let pose = Self::scripted_pose(&model.skeleton, name, time, &[])?;
         let matrix = model.skeleton.attachment_matrix(attachment, &pose)?;
         Some(Vec3::from_array(crate::binary::source_position(
             matrix.w_axis.truncate().to_array(),
@@ -1791,38 +1811,26 @@ impl AnimationLibrary {
         mesh_path: &str,
         draw: usize,
         name: &str,
-        time: f32,
+        time: ScriptedTime,
         mesh: &mut Mesh,
     ) {
         self.scripted_params(path, mesh_path, draw, name, time, &[], mesh);
     }
-    /// Bone pose (lowercase bone name -> model-space matrix) of a scripted
-    /// sequence at `time`.
-    fn scripted_globals(&self, path: &str, name: &str, time: f32, params: &[(&str, f32)]) -> Option<HashMap<String, XMat>> {
-        let model = self.models.get(path)?;
-        let seq = model.skeleton.find_sequence(name)?;
-        let looping = model.skeleton.sequences()[seq].looping();
+    fn scripted_pose(sk: &Skeleton, name: &str, time: ScriptedTime, params: &[(&str, f32)]) -> Option<Vec<XMat>> {
+        let seq = sk.find_sequence(name)?;
+        let looping = sk.sequences()[seq].looping();
         // CBaseAnimating::SetModel -> InitBoneControllers sets every pose
         // parameter to 0 (Studio_SetPoseParameter clamps it into range);
         // the caller's values override.
-        let defaults = default_pose_parameters(&model.skeleton, params);
-        let params: Vec<(&str, f32)> = params.iter().copied().chain(defaults.iter().map(|(n, v)| (n.as_str(), *v))).collect();
-        let params = params.as_slice();
-        // CalcAutoplaySequences: every STUDIO_AUTOPLAY sequence is
-        // accumulated over the pose (cycle from the clock, looping).
-        let autoplay: Vec<_> = model
-            .skeleton
-            .sequences()
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.flags & STUDIO_AUTOPLAY != 0)
-            .map(|(i, _)| (i, time, true))
-            .collect();
-        let pose = if autoplay.is_empty() {
-            model.skeleton.pose_sequence_params(seq, time, looping, params)
-        } else {
-            model.skeleton.pose_layers_params(seq, time, looping, &autoplay, params)
-        };
+        let mut values = Vec::with_capacity(sk.pose_params().len().max(params.len()));
+        values.extend_from_slice(params);
+        values.extend(default_pose_parameters(sk, params));
+        Some(sk.pose_scripted(seq, time.local, looping, &values, time.world))
+    }
+
+    fn scripted_globals(&self, path: &str, name: &str, time: ScriptedTime, params: &[(&str, f32)]) -> Option<HashMap<String, XMat>> {
+        let model = self.models.get(path)?;
+        let pose = Self::scripted_pose(&model.skeleton, name, time, params)?;
         Some(
             model
                 .skeleton
@@ -1848,7 +1856,7 @@ impl AnimationLibrary {
         bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
         mesh_handle: &Handle<Mesh>,
         (path, mesh_path, draw): (&str, &str, usize),
-        (name, time): (&str, f32),
+        (name, time): (&str, ScriptedTime),
     ) {
         let Some(globals) = self.scripted_globals(path, name, time, &[]) else {
             return;
@@ -1950,32 +1958,17 @@ impl AnimationLibrary {
         mesh_path: &str,
         draw: usize,
         name: &str,
-        time: f32,
+        time: ScriptedTime,
         params: &[(&str, f32)],
         mesh: &mut Mesh,
     ) {
-        let Some(model) = self.models.get(path) else {
-            return;
-        };
-        let Some(seq) = model.skeleton.find_sequence(name) else {
-            return;
-        };
         let Some(draw) = self.models.get(mesh_path).and_then(|m| m.draws.get(draw)) else {
             return;
         };
-        let pose = model.skeleton.pose_sequence_params(
-            seq,
-            time,
-            model.skeleton.sequences()[seq].looping(),
-            params,
-        );
-        let globals = model
-            .skeleton
-            .bones
-            .iter()
-            .zip(pose)
-            .map(|(b, mat)| (b.name.to_ascii_lowercase(), mat))
-            .collect();
+        // CPU and GPU draws need the same defaults and autoplay layers.
+        let Some(globals) = self.scripted_globals(path, name, time, params) else {
+            return;
+        };
         let (positions, normals) = skin(draw, &globals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
@@ -3366,7 +3359,7 @@ mod merge_tests {
     }
     /// Replays retail survivor-bot recordings (VScript m_flPoseParameter
     /// samples of Coach, see DEVELOPMENT.md) through SurvivorAnimState.
-    fn retail_replay_errors(path: &str, until: f32) -> Option<[f32; 6]> {
+    fn retail_replay_errors(path: &str, until: f32, sk: &Skeleton) -> Option<[f32; 6]> {
         let text = std::fs::read_to_string(path).ok()?;
         // Coach pose order: body_pitch body_yaw head_pitch head_yaw move_y move_x.
         let walk = [120, 242];
@@ -3415,7 +3408,10 @@ mod merge_tests {
             // body_yaw is [-180, 180] in the anim_*.mdl includes that the
             // engine's merged pose parameters use; the rest are [-90, 90].
             let expected = [degrees(pose[0]), -180. + 360. * pose[1], degrees(pose[2]), degrees(pose[3]), -1. + 2. * pose[4], -1. + 2. * pose[5]];
-            let actual = [s.body_pitch, s.body_yaw, s.head_pitch, s.head_yaw, result.2, result.1];
+            let rendered = s.parameters(sk, result.1, result.2);
+            let actual = ["body_pitch", "body_yaw", "head_pitch", "head_yaw", "move_y", "move_x"]
+                .map(|name| rendered.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .unwrap_or_else(|| panic!("missing Coach pose parameter {name}")).1);
             if std::env::var_os("L4D2R_REPLAY_TRACE").is_some() {
                 println!("TRACE t{t:.2} seq{seq} eye{:.1} feet{:.1} goal{:.1} by {:.1}/{:.1} hy {:.1}/{:.1} mx {:.2}/{:.2}", s.eye_yaw, s.feet_yaw, s.goal_feet, expected[1], actual[1], expected[3], actual[3], expected[5], actual[5]);
             }
@@ -3430,11 +3426,20 @@ mod merge_tests {
     fn survivor_animstate_replays_retail_bot_recordings() {
         // The catch-up recording ends where the player fell out of the map and
         // the bot entered a non-locomotion state (face-front special state).
-        for (path, until) in [
+        let recordings = [
             ("local-research/parity/2026-10-22-retail-bot-animstate.log", f32::INFINITY),
             ("local-research/parity/2026-10-22-retail-bot-animstate-catchup.log", 504.9),
-        ] {
-            let Some(rms) = retail_replay_errors(path, until) else { continue };
+        ];
+        let missing: Vec<_> = recordings.iter().filter_map(|(path, _)|
+            (!Path::new(path).is_file()).then_some(*path)).collect();
+        assert!(missing.is_empty(), "missing retail animation recordings: {missing:?}");
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = Skeleton::load_with("models/survivors/survivor_coach.mdl",
+            |p| assets.borrow_mut().read(p).ok()).expect("Coach model fixture missing");
+        for (path, until) in recordings {
+            let rms = retail_replay_errors(path, until, &sk)
+                .unwrap_or_else(|| panic!("unreadable, malformed or empty animation recording: {path}"));
             println!("RETAIL REPLAY {path}: rms body_pitch {:.2} body_yaw {:.2} head_pitch {:.2} head_yaw {:.2} (deg) move_y {:.3} move_x {:.3}", rms[0], rms[1], rms[2], rms[3], rms[4], rms[5]);
             assert!(rms[0] < 1.5 && rms[2] < 1.5, "pitch {rms:?}");
             assert!(rms[1] < 6. && rms[3] < 4., "yaw {rms:?}");
@@ -3469,10 +3474,17 @@ mod merge_tests {
                             let dur = sk.sequence_anim(seq).map_or(0., |i| sk.anims()[i].duration());
                             let dp = if s.looping() { (phase - pp).rem_euclid(1.) } else { phase - pp };
                             if dp > 0. && dp < 0.1 && dur > 0. {
-                                for (i, (mx, my)) in [(px, py), (x, y)].into_iter().enumerate() {
-                                    let expected = sk.sequence_rate_scale_params(seq, &[("move_x", mx), ("move_y", my)]) / dur;
-                                    errors[i] += (expected - dp / dt).powi(2);
-                                }
+                                let rate = |mx, my| sk.sequence_rate_scale_params(
+                                    seq, &[("move_x", mx), ("move_y", my)]
+                                );
+                                let mut playback = Playback::default();
+                                playback.initialized = true;
+                                playback.looping = s.looping();
+                                playback.rate = rate(px, py);
+                                let current = rate(x, y);
+                                playback.advance_survivor_clock(dt, current, true);
+                                errors[0] += (playback.clock / dur / dt - dp / dt).powi(2);
+                                errors[1] += (current / dur - dp / dt).powi(2);
                                 count += 1;
                             }
                         }
@@ -3480,10 +3492,10 @@ mod merge_tests {
                 }
                 previous = Some((t, seq, phase, speed, x, y));
             }
-            if count > 0 {
-                println!("RETAIL CPS {name}: {count} checks, RMS previous/current blend {:.5}/{:.5} cycles per second",
-                    (errors[0] / count as f32).sqrt(), (errors[1] / count as f32).sqrt());
-            }
+            assert!(count > 0, "missing comparable retail intervals for {name}");
+            println!("RETAIL CPS {name}: {count} checks, RMS playback/current blend {:.5}/{:.5} cycles per second",
+                (errors[0] / count as f32).sqrt(), (errors[1] / count as f32).sqrt());
+            assert!(errors[0] < errors[1], "{name}: playback must outperform current-blend timing");
             compared += count;
         }
         assert!(compared >= 20, "not enough comparable retail samples");
@@ -3748,6 +3760,25 @@ mod merge_tests {
         println!("largest helper twist from rigid follow: {turned:.1} deg");
         assert!(turned > 5., "helpers are driven by their control bones");
     }
+    #[test]
+    fn survivor_clock_uses_the_rate_at_the_start_of_each_interval() {
+        let mut p = Playback::default();
+        p.advance_survivor_clock(0.25, 0.5, true);
+        assert_eq!(p.clock, 0.125);
+        p.initialized = true;
+        p.looping = true;
+        p.advance_survivor_clock(0.25, 2., true);
+        assert_eq!(p.clock, 0.25);
+        p.advance_survivor_clock(0.25, 0., true);
+        assert_eq!(p.clock, 0.75);
+        p.advance_survivor_clock(0.25, 1., true);
+        assert_eq!(p.clock, 0.75);
+        // A fresh sequence must not inherit the old rate.
+        p.clock = 0.;
+        p.advance_survivor_clock(0.25, 0.5, false);
+        assert_eq!(p.clock, 0.125);
+    }
+
     #[test]
     fn survivor_motion_uses_full_steps_and_ignores_teleports() {
         let mut s = SurvivorMotionSample::default();
@@ -4721,7 +4752,11 @@ pub fn update(
         Option<Res<Time<Fixed>>>,
         Local<RagdollWorkers>,
         Query<&crate::special_infected::witch::WitchActivity>,
-        Query<(&crate::special_infected::ai::AiActivity, Option<&crate::special_infected::ai::AiFlinch>)>,
+        Query<(
+            &crate::special_infected::ai::AiActivity,
+            Option<&crate::special_infected::ai::AiFlinch>,
+            Option<&crate::special_infected::ai::AiSpecial>,
+        )>,
         Query<Entity, With<crate::test_lab::ImpactTarget>>,
         Option<Res<crate::source_director::Director>>,
         Query<&crate::game::mind::Mind>,
@@ -4844,6 +4879,7 @@ pub fn update(
         })
         .collect();
     let map_generation = map_logic.as_ref().map_or(0, |l| l.generation);
+    let world_time = map_logic.as_ref().map_or(state.elapsed, |l| l.world.time);
     for (entity, transform, companion, enemy, weapon, _) in &roots {
         let path = if let Some(c) = companion {
             &squad.0[c.0].model
@@ -5062,6 +5098,17 @@ pub fn update(
             actor_parameters(sk, transform, p.motion_velocity, look)
         };
         if on_ladder { ladder_parameters(&mut values); }
+        if let Ok((_, _, Some(brain))) = ai.get(entity) {
+            if let Some((vertical, horizontal)) = brain.airborne_pose() {
+                for (name, value) in &mut values {
+                    if name.eq_ignore_ascii_case("vert_vel") {
+                        *value = vertical;
+                    } else if name.eq_ignore_ascii_case("horiz_vel") {
+                        *value = horizontal;
+                    }
+                }
+            }
+        }
         let parameters = values
             .iter()
             .map(|(name, value)| (name.as_str(), *value))
@@ -5641,7 +5688,7 @@ pub fn update(
             } else if let Ok(witch) = witches.get(entity) {
                 // Witch behaviour activity (special_infected/witch.rs).
                 witch.0
-            } else if let Ok((special, flinch)) = ai.get(entity) {
+            } else if let Ok((special, flinch, _)) = ai.get(entity) {
                 // Hit flinch in gesture slot 4 (server SetGesture flinch
                 // slot), over whatever the special is doing.
                 if let Some(flinch) = flinch {
@@ -5805,8 +5852,13 @@ pub fn update(
         } else {
             1.
         };
-        p.clock += dt * playback_rate * cycle_scale;
-        p.rate = playback_rate * cycle_scale;
+        if survivor_sequence == Some(sequence) && layer_gestures && sk.sequences()[sequence].looping() {
+            let continuing = old_sequence == sequence && !(p.clock == 0. && old_clock != 0.);
+            p.advance_survivor_clock(dt, playback_rate * cycle_scale, continuing);
+        } else {
+            p.clock += dt * playback_rate * cycle_scale;
+            p.rate = playback_rate * cycle_scale;
+        }
         // `L4D2R_COMMON_LOG=1`: the retail parity probe's line
         // (l4d2r_common_anim_1112.nut) for every common, ten times a second.
         let dying_common = enemy.is_some_and(|e| e.health <= 0.) && path.contains("/common_");
@@ -5991,7 +6043,7 @@ pub fn update(
                     || sk.sequences()[sequence].weight_list.iter().any(|w| *w < 0.99)))
         {
             faded = true;
-            sk.pose_transition_layers_params(sequence, p.clock, looping, &fading, &gestures, &parameters)
+            sk.pose_transition_at(sequence, p.clock, looping, &fading, &gestures, &parameters, world_time)
         } else if weapon.is_some() {
             let activity = &sk.sequences()[sequence].activity_name;
             if activity.starts_with("ACT_TERROR_HEAL") || activity == "ACT_TERROR_USE_DEFIBRILLATOR" {
@@ -6048,14 +6100,14 @@ pub fn update(
                 &[("body_pitch", 0.), ("body_yaw", 0.)],
             )
         } else {
-            sk.pose_sequence_params(sequence, p.clock, looping, &parameters)
+            sk.pose_sequence_at(sequence, p.clock, looping, &parameters, world_time)
         };
         // Branches that compose their own base (an infected flinch over its
         // locomotion, the pounced survivor) take the outgoing sequences over
         // the finished pose.
         if !faded {
             for &(seq, time, seq_looping, weight) in &fading {
-                let mut old = sk.pose_sequence_params(seq, time, seq_looping, &parameters);
+                let mut old = sk.pose_sequence_at(seq, time, seq_looping, &parameters, world_time);
                 blend_local_pose(sk, &pose, &mut old, weight);
                 pose = old;
             }
@@ -6543,14 +6595,297 @@ mod pose_default_tests {
     use super::*;
 
     #[test]
+    fn francis_and_louis_resolve_forward_declared_pistol_layers() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        for (model, counts, index, clip, layers) in [
+            ("biker", (1016, 2461), 19, 140, [17, 18, 275, 3]),
+            ("manager", (1013, 2442), 16, 38, [14, 15, 273, 2]),
+        ] {
+            let path = format!("models/survivors/survivor_{model}.mdl");
+            let sk = Skeleton::load_with(&path, |p| assets.borrow_mut().read(p).ok()).unwrap();
+            assert_eq!((sk.sequences().len(), sk.anims().len()), counts, "{model}");
+            assert!(sk.sequences().iter().all(|s| s.flags & 0x0800 == 0), "{model}");
+            assert_eq!(sk.find_sequence("Idle_Standing_Pistol"), Some(index));
+            let seq = &sk.sequences()[index];
+            assert_eq!(seq.blend_anims, [clip]);
+            assert_eq!(seq.autolayers.iter().map(|l| l.sequence).collect::<Vec<_>>(), layers);
+            let pose = sk.pose_sequence(index, 0.25, true);
+            assert!(!pose.is_empty() && pose.iter().all(|m| m.is_finite()), "{model}");
+        }
+    }
+
+    #[test]
+    fn included_body_yaw_extends_all_twelve_installed_model_ranges() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let survivors = ["coach", "gambler", "mechanic", "producer", "biker", "manager", "namvet", "teenangst"];
+        let infected = ["hunter", "hunter_l4d1", "witch", "witch_bride"];
+        let paths = survivors.map(|n| format!("models/survivors/survivor_{n}.mdl")).into_iter()
+            .chain(infected.map(|n| format!("models/infected/{n}.mdl")));
+        let state = SurvivorAnimState { body_yaw: 135., ..Default::default() };
+        for path in paths {
+            let header = Skeleton::parse(&assets.borrow_mut().read(&path).unwrap(), None).unwrap();
+            let sk = Skeleton::load_with(&path, |p| assets.borrow_mut().read(p).ok()).unwrap();
+            let index = header.pose_params().iter().position(|p| p.name == "body_yaw").unwrap();
+            let original = &header.pose_params()[index];
+            let merged = &sk.pose_params()[index];
+            assert_eq!((original.start, original.end), (-90., 90.), "{path}");
+            assert_eq!((merged.start, merged.end), (-180., 180.), "{path}");
+            assert_eq!((&merged.name, merged.flags, merged.loop_),
+                (&original.name, original.flags, original.loop_), "{path}");
+            if path.starts_with("models/survivors/") {
+                assert_eq!(state.parameters(&sk, 0., 0.)[index].1, 135., "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn included_attachments_use_the_rendered_skeleton() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        for (path, name, bone) in [
+            ("models/infected/jockey.mdl", "lfoot", "bip_foot_L"),
+            ("models/survivors/survivor_coach.mdl", "armR", "ValveBiped.Bip01_R_Forearm"),
+            ("models/v_models/v_pistol.mdl", "fowardnode", "ValveBiped.weapon_bone"),
+        ] {
+            let mdl = assets.borrow_mut().read(path).unwrap();
+            let base = Skeleton::parse(&mdl, None).unwrap();
+            let sk = Skeleton::load_with(path, |p| assets.borrow_mut().read(p).ok()).unwrap();
+            assert!(base.attachments.iter().all(|a| !a.name.eq_ignore_ascii_case(name)));
+            let a = sk.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name)).unwrap();
+            assert_eq!(sk.bones[a.bone].name, bone);
+            let pose = sk.bind_pose();
+            let expected = pose[a.bone] * a.local;
+            assert_eq!(sk.attachment_matrix(&name.to_ascii_uppercase(), &pose), Some(expected));
+            for (original, merged) in base.attachments.iter().zip(&sk.attachments) {
+                assert_eq!((&original.name, original.bone, original.local), (&merged.name, merged.bone, merged.local));
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_attachment_keeps_world_axes_on_a_rotated_entity() {
+        let root = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_y(1.)));
+        let mut a = l4d2_formats::anim::Attachment {
+            name: "fixture".into(), bone: 0, flags: 0x10000,
+            local: XMat::from_translation(XVec::X),
+        };
+        let bone = XMat::from_rotation_z(0.25);
+        let (position, forward, up) = world_attachment_frame(&root, bone, &a);
+        assert_eq!((forward, up), (Vec3::X, Vec3::Y));
+        a.flags = 0;
+        let ordinary = world_attachment_frame(&root, bone, &a);
+        assert_eq!(position, ordinary.0);
+        assert_ne!(forward, ordinary.1);
+    }
+
+    #[test]
+    fn scripted_draws_and_visibility_use_the_requested_world_time() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut assets = SourceAssets::new(root, vec![]).expect("retail VPK fixture missing");
+        let path = "models/props_vehicles/boat_fishing02.mdl";
+        let mut library = AnimationLibrary::default();
+        library.ensure_model(&mut assets, path);
+        let model = library.models.get(path).expect("boat model fixture missing");
+        let name = "layer_idleMotion";
+        let first = scripted_clock(None, 0.)(0.);
+        let next = scripted_clock(None, 1.)(0.);
+        let mut moved = false;
+        for i in 0..model.draws.len() {
+            let sample = |time| library.scripted_triangles(path, i, name, time).unwrap().0;
+            let original = sample(first);
+            let updated = sample(next);
+            assert_eq!(sample(first), original);
+            moved |= original != updated;
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD);
+            library.scripted(path, i, name, next, &mut mesh);
+            assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                Some(&VertexAttributeValues::Float32x3(updated)));
+        }
+        assert!(moved, "world time must animate the boat with its local clock held");
+    }
+
+    #[test]
+    fn scripted_mouth_follows_the_rendered_bone_across_loop_boundaries() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut assets = SourceAssets::new(root, vec![]).expect("retail VPK fixture missing");
+        let path = "models/infected/smoker.mdl";
+        let mut library = AnimationLibrary::default();
+        library.ensure_model(&mut assets, path);
+        let sk = library.skeleton(path).expect("Smoker model fixture missing");
+        let name = "tongue_attack_drag_survivor_idle";
+        let seq = sk.find_sequence(name).unwrap();
+        assert!(sk.sequences()[seq].looping());
+        let duration = sk.anims()[sk.sequence_anim(seq).unwrap()].duration();
+        let mouth = sk.attachments.iter().find(|a| a.name.eq_ignore_ascii_case("smoker_mouth")).unwrap();
+        for local in [0., duration * 0.25, duration * 1.25] {
+            let time = ScriptedTime { local, world: 10. };
+            let globals = library.scripted_globals(path, name, time, &[]).unwrap();
+            let matrix = globals[&sk.bones[mouth.bone].name.to_ascii_lowercase()] * mouth.local;
+            let expected = Vec3::from_array(crate::binary::source_position(matrix.w_axis.truncate().to_array()));
+            assert_eq!(library.scripted_attachment(path, name, time, "smoker_mouth"), Some(expected));
+        }
+    }
+
+    #[test]
+    fn cycle_pose_uses_the_included_models_vertical_controller() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = Skeleton::load_with("models/infected/hunter.mdl",
+            |p| assets.borrow_mut().read(p).ok()).expect("Hunter model fixture missing");
+        for label in ["lunge_nav_idle_high_02", "lunge_nav_idle_low_02", "pounce_idle_high", "pounce_idle_low"] {
+            let seq = sk.find_sequence(label).expect("missing airborne layer");
+            let pose = |t, v| sk.pose_sequence_at(seq, t, false, &[("VERT_VEL", v)], 3.);
+            assert_eq!(pose(0., 0.5), pose(0.35, 0.5), "{label}");
+            assert_eq!(pose(0., 1.), pose(0., 2.), "{label}");
+            assert_ne!(pose(0., 0.), pose(0., 1.), "{label}");
+        }
+        let seq = sk.find_sequence("lunge_nav_idle_01").unwrap();
+        let pose = |v, h| sk.pose_sequence_at(seq, 0.2, true,
+            &[("vert_vel", v), ("horiz_vel", h)], 1.);
+        assert_ne!(pose(0., 0.), pose(1., 0.));
+        assert_ne!(pose(0.5, 0.), pose(0.5, 1.));
+    }
+
+    #[test]
+    fn realtime_layer_uses_world_clock_across_sequence_restarts() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = Skeleton::load_with("models/props_vehicles/boat_fishing02.mdl",
+            |p| assets.borrow_mut().read(p).ok()).expect("boat model fixture missing");
+        let layer = sk.find_sequence("layer_idleMotion").unwrap();
+        let sample = |local, world| sk.pose_scripted(layer, local, true, &[], world);
+        assert_eq!(sample(0., 1.), sample(2., 1.));
+        assert_eq!(sample(0., 0.), sample(0., 5.));
+        assert_ne!(sample(0., 0.), sample(0., 1.));
+    }
+
+    #[test]
+    fn sequence_lock_keeps_foot_orientation_and_saved_knee_plane() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        let sk = Skeleton::load_with("models/survivors/survivor_coach.mdl",
+            |p| assets.borrow_mut().read(p).ok()).expect("Coach model fixture missing");
+        let seq = sk.sequences().iter().position(|s| s.activity_name == "ACT_RUN_RIFLE").unwrap();
+        let layer = sk.find_sequence("Idlenoise").expect("missing locked idle layer");
+        let locks = &sk.sequences()[layer].ik_locks;
+        assert_eq!(locks.len(), 2);
+        let values = [("move_x", 1.), ("move_y", 0.)];
+        let base = sk.pose_sequence_params(seq, 0.125, true, &values);
+        for weight in [0.5, 1.] {
+            let posed = sk.pose_weighted_layers_params(
+                seq, 0.125, true, &[(layer, 0.5, true, weight)], &values,
+            );
+            for lock in locks {
+                let chain = &sk.ik_chains[lock.chain];
+                let [a, b, c] = chain.bones;
+                assert_eq!((lock.position_weight, lock.local_rotation_weight), (1., 0.));
+                assert!(posed[c].abs_diff_eq(base[c], 1e-4), "{}", chain.name);
+                let root = posed[a].w_axis.truncate();
+                let axis = (posed[c].w_axis.truncate() - root).normalize();
+                let pole = base[a].transform_vector3(chain.knee_direction);
+                let bend = posed[b].w_axis.truncate() - root;
+                let lengths = bend.length() + posed[c].w_axis.distance(posed[b].w_axis);
+                let target = pole * (lengths * 100.) - root;
+                let projected = |v: XVec| (v - axis * v.dot(axis)).normalize();
+                assert!(projected(bend).abs_diff_eq(projected(target), 1e-4), "{}", chain.name);
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_survivors_keep_one_autoplay_lock_per_foot() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("retail VPK fixture missing"));
+        for name in ["coach", "mechanic", "producer", "gambler", "biker", "manager", "namvet", "teenangst"] {
+            let path = format!("models/survivors/survivor_{name}.mdl");
+            let mut sk = Skeleton::load_with(&path, |p| assets.borrow_mut().read(p).ok()).unwrap();
+            assert_eq!(sk.ik_autoplay_locks.len(), 2, "{name}");
+            let seq = sk.sequences().iter().position(|s| s.activity_name == "ACT_RUN_RIFLE")
+                .expect("missing survivor run sequence");
+            let values = [("move_x", 1.), ("move_y", 0.)];
+            let base = sk.pose_sequence_params(seq, 0.125, true, &values);
+            let posed = sk.pose_scripted(seq, 0.125, true, &values, 0.5);
+            assert!(posed.iter().all(|m| m.is_finite()), "{name}");
+            let locks = std::mem::take(&mut sk.ik_autoplay_locks);
+            let unlocked = sk.pose_scripted(seq, 0.125, true, &values, 0.5);
+            for foot in ["rfoot", "lfoot"] {
+                let lock = locks.iter()
+                    .find(|l| sk.ik_chains[l.chain].name.eq_ignore_ascii_case(foot))
+                    .expect("missing foot lock");
+                let [a, b, c] = sk.ik_chains[lock.chain].bones;
+                assert_eq!(lock.position_weight, 1.);
+                // The layer can move the hip beyond the reach of the original foot
+                // (manager and namvet). Derive the limit from the unsolved pose.
+                let hip = unlocked[a].w_axis.truncate();
+                let upper = hip.distance(unlocked[b].w_axis.truncate());
+                let lower = unlocked[b].w_axis.distance(unlocked[c].w_axis);
+                let offset = base[c].w_axis.truncate() - hip;
+                let expected = hip + offset.clamp_length_max((upper + lower) * 0.9998);
+                let drift = posed[c].w_axis.truncate().distance(expected);
+                assert!(drift < 1e-4, "{name} {foot} drifted {drift} Source units");
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_animation_includes_contribute_missing_locks_only_once() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut assets = SourceAssets::new(root, vec![]).expect("retail VPK fixture missing");
+        let mdl = assets.read("models/survivors/survivor_coach.mdl").unwrap();
+        let mut sk = Skeleton::parse(&mdl, None).unwrap();
+        let original = std::mem::take(&mut sk.ik_autoplay_locks);
+        assert_eq!(original.len(), 2);
+        for path in ["models/survivors/anim_coach.mdl", "models/survivors/gestures_coach.mdl"] {
+            sk.add_include(path, &assets.read(path).unwrap(), None).unwrap();
+            assert_eq!(sk.ik_autoplay_locks.len(), original.len());
+            for (lock, expected) in sk.ik_autoplay_locks.iter().zip(&original) {
+                assert_eq!(lock.chain, expected.chain);
+                assert_eq!(lock.position_weight, expected.position_weight);
+                assert_eq!(lock.local_rotation_weight, expected.local_rotation_weight);
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_cpu_skinning_applies_autoplay_with_partial_parameters() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let mut assets = SourceAssets::new(root, vec![]).expect("retail VPK fixture missing");
+        let path = crate::mounted_gun::FIFTY_MODEL;
+        let mut library = AnimationLibrary::default();
+        library.ensure_model(&mut assets, path);
+        let model = library.models.get(path).expect("missing .50 cal model fixture");
+        // The idle sequence alone ignores yaw. Only the autoplay aim layer turns it.
+        let time = ScriptedTime { local: 0., world: 0. };
+        let rest = library.scripted_globals(path, "idle", time, &[]).unwrap();
+        let yaw = [("minigun_horizontal", 45.)];
+        let aimed = library.scripted_globals(path, "idle", time, &yaw).unwrap();
+        let mut moved = false;
+        for (i, draw) in model.draws.iter().enumerate() {
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD);
+            library.scripted_params(path, path, i, "idle", time, &yaw, &mut mesh);
+            let (positions, normals) = skin(draw, &aimed);
+            moved |= positions != skin(draw, &rest).0;
+            assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                Some(&VertexAttributeValues::Float32x3(positions)));
+            assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
+                Some(&VertexAttributeValues::Float32x3(normals)));
+        }
+        assert!(moved, "expected at least one draw to turn with the aim layer");
+    }
+
+    #[test]
     fn unset_pose_parameters_start_at_zero_in_range() {
         let root = std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
         assert!(root.join("left4dead2/pak01_dir.vpk").exists(), "retail L4D2 install fixture missing");
         let assets = RefCell::new(SourceAssets::new(root, vec![]).unwrap());
         let sk = Skeleton::load_with(crate::mounted_gun::FIFTY_MODEL, |p| assets.borrow_mut().read(p).ok()).unwrap();
-        let defaults = default_pose_parameters(&sk, &[("minigun_horizontal", 30.)]);
+        let defaults: Vec<_> = default_pose_parameters(&sk, &[("minigun_horizontal", 30.)]).collect();
         // The given value wins (case-insensitive); the other starts at 0.
-        assert_eq!(defaults, vec![("MiniGun_Vertical".to_string(), 0.)]);
+        assert_eq!(defaults, vec![("MiniGun_Vertical", 0.)]);
         // Every survivor/infected parameter default lies inside its range.
         let sk = Skeleton::load_with("models/infected/hulk.mdl", |p| assets.borrow_mut().read(p).ok()).unwrap();
         for (name, value) in default_pose_parameters(&sk, &[]) {

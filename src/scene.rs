@@ -12,6 +12,15 @@ use std::{
     path::Path,
 };
 pub type ModelKey = (String, usize, usize);
+
+fn initial_prop_animation(entity: &std::collections::BTreeMap<String, String>) -> Option<&str> {
+    let get = |key: &str| entity.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str());
+    if get("RandomAnimation").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0) != 0 {
+        return None;
+    }
+    get("DefaultAnim").filter(|name| !name.is_empty())
+}
 /// Pickup geometry uses the dropped model, which can differ from the model
 /// attached to a survivor's hand. Key order in the script is not precedence.
 pub fn pickup_model(script: &str) -> Option<String> {
@@ -490,8 +499,8 @@ impl Scene {
             .map(|p| (p.model.clone(), p.skin, p.body)).collect();
         let initial_sequences: HashMap<ModelKey,String> = scene.world.props.iter().filter_map(|p| {
             let id=p.entity_index?;
-            let name=scene.world.entities.get(id)?.iter().find(|(k,_)|k.eq_ignore_ascii_case("DefaultAnim"))?.1;
-            (!name.is_empty()).then(||((p.model.clone(),p.skin,p.body),name.clone()))
+            let name = initial_prop_animation(scene.world.entities.get(id)?)?;
+            Some(((p.model.clone(), p.skin, p.body), name.to_owned()))
         }).collect();
         let model_lod = crate::graphics_options::Graphics::default().model_lod();
         for p in &scene.world.props {
@@ -700,6 +709,16 @@ impl Scene {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+    #[test]
+    fn random_prop_does_not_bake_its_default_flyby_into_spawn_geometry() {
+        let mut keys = std::collections::BTreeMap::from([
+            ("defaultanim".into(), "flyby1".into()),
+            ("RandomAnimation".into(), "1".into()),
+        ]);
+        assert_eq!(initial_prop_animation(&keys), None);
+        keys.insert("RandomAnimation".into(), "0".into());
+        assert_eq!(initial_prop_animation(&keys), Some("flyby1"));
+    }
     #[test]
     fn streets_props_use_native_spawn_pose_instead_of_bind_geometry() {
         let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");

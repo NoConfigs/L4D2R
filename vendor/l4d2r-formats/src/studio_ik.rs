@@ -191,41 +191,130 @@ fn error_pose(r: &Rd, rule: usize, frame: f32) -> Result<Option<Mat4>> {
     Ok(Some(Mat4::from_rotation_translation(q, p)))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LockSource {
+    Sequence,
+    Autoplay,
+}
+
+// A lock uses the bend plane captured before the layer. A live contact
+// instead derives its bend from the current animation in solve_chain.
+fn locked_limb(
+    before: &[Mat4],
+    after: &[Mat4],
+    chain: &IkChain,
+    weight: f32,
+    source: LockSource,
+) -> Option<[Mat4; 3]> {
+    let [a, b, c] = chain.bones;
+    let root = after[a].w_axis.truncate();
+    let middle = after[b].w_axis.truncate();
+    let tip = after[c].w_axis.truncate();
+    let upper = root.distance(middle);
+    let lower = middle.distance(tip);
+    let mut reach = tip * (1. - weight) + before[c].w_axis.truncate() * weight - root;
+    let max_reach = (upper + lower) * 0.9998;
+    let (knee_offset, bend) = if chain.knee_direction.length_squared() > 0. {
+        // AddSequenceLocks leaves the position in the zero-initialized rule.
+        // AddAutoplayLocks also records the knee in model space.
+        let knee = match source {
+            LockSource::Sequence => Vec3::ZERO,
+            LockSource::Autoplay => before[b].w_axis.truncate(),
+        };
+        (knee - root, before[a].transform_vector3(chain.knee_direction))
+    } else {
+        let length = tip.distance(root);
+        if length > max_reach || length == 0. {
+            return None;
+        }
+        let offset = middle - root;
+        (offset, (offset - (tip - root) * (upper / length)).try_normalize()?)
+    };
+    let scale = (upper + lower).max(reach.length() - upper.min(lower)) * 100.;
+    let pole = knee_offset + bend * scale;
+    let min_reach = ((upper - lower).abs() * 1.15).max(upper.min(lower) * 0.15);
+    if reach.length() > max_reach {
+        reach = reach.try_normalize()? * max_reach;
+    }
+    if reach.length() < min_reach {
+        reach = (tip - root).try_normalize()? * min_reach;
+    }
+    let x = reach.try_normalize()?;
+    let y = (pole - x * pole.dot(x)).try_normalize()?;
+    let distance = reach.length();
+    let along = (distance + (upper * upper - lower * lower) / distance) * 0.5;
+    if !(along > distance - lower && along < upper) {
+        return None;
+    }
+    let knee = x * along + y * (upper * upper - along * along).sqrt();
+    let align = |bone: Mat4, origin: Vec3, axis: Vec3| -> Option<Mat4> {
+        let x = axis.try_normalize()?;
+        let y = bone.z_axis.truncate().cross(x).try_normalize()?;
+        Some(Mat4::from_cols(
+            x.extend(0.), y.extend(0.), x.cross(y).extend(0.), origin.extend(1.),
+        ))
+    };
+    let mut end = before[c];
+    end.w_axis = (root + reach).extend(1.);
+    Some([
+        align(after[a], root, knee)?,
+        align(after[b], root + knee, reach - knee)?,
+        end,
+    ])
+}
+
 impl Skeleton {
+    pub(super) fn solve_pose_locks(
+        &self,
+        before: &[Mat4],
+        locals: &mut [(Vec3, Quat)],
+        locks: &[IkLock],
+        source: LockSource,
+    ) {
+        let mut after = self.world_from_local(locals);
+        for lock in locks {
+            let Some(chain) = self.ik_chains.get(lock.chain) else { continue };
+            let [a, b, c] = chain.bones;
+            let original = locals[c].1;
+            if let Some([root, middle, end]) = locked_limb(before, &after, chain, lock.position_weight, source) {
+                after[a] = root;
+                after[b] = middle;
+                after[c] = end;
+            } else {
+                let position = after[c].w_axis;
+                after[c] = before[c];
+                after[c].w_axis = position;
+            }
+            for i in [a, b, c] {
+                let parent = self.bones[i].parent;
+                let local = if parent < 0 {
+                    after[i]
+                } else {
+                    after[parent as usize].inverse() * after[i]
+                };
+                let (_, q, p) = local.to_scale_rotation_translation();
+                locals[i] = (p, q.normalize());
+            }
+            locals[c].1 = locals[c].1.slerp(original, lock.local_rotation_weight).normalize();
+        }
+    }
+
     /// Preserve endpoints captured before a sequence layer changes the rig.
     pub fn apply_ik_locks(&self, before: &[Mat4], after: &mut [Mat4], locks: &[IkLock]) {
-        if before.len() != self.bones.len() || after.len() != self.bones.len() {
+        if locks.is_empty() || before.len() != self.bones.len() || after.len() != self.bones.len() {
             return;
         }
-        for lock in locks {
-            let Some(chain) = self.ik_chains.get(lock.chain) else {
-                continue;
+        let mut locals: Vec<_> = self.bones.iter().enumerate().map(|(i, bone)| {
+            let local = if bone.parent < 0 {
+                after[i]
+            } else {
+                after[bone.parent as usize].inverse() * after[i]
             };
-            let end = chain.bones[2];
-            let parent = chain.bones[1];
-            let original_local = after[parent].inverse() * after[end];
-            self.solve_ik(after, lock.chain, before[end], lock.position_weight);
-            let (_, locked_q, _) = before[end].to_scale_rotation_translation();
-            let (_, current_q, _) =
-                (after[parent] * original_local).to_scale_rotation_translation();
-            let old = after[end];
-            after[end] = Mat4::from_rotation_translation(
-                locked_q
-                    .slerp(current_q, lock.local_rotation_weight)
-                    .normalize(),
-                old.w_axis.truncate(),
-            );
-            let delta = after[end] * old.inverse();
-            for i in end + 1..after.len() {
-                let mut p = self.bones[i].parent;
-                while p > end as i32 {
-                    p = self.bones[p as usize].parent;
-                }
-                if p == end as i32 {
-                    after[i] = delta * after[i];
-                }
-            }
-        }
+            let (_, rotation, position) = local.to_scale_rotation_translation();
+            (position, rotation.normalize())
+        }).collect();
+        self.solve_pose_locks(before, &mut locals, locks, LockSource::Sequence);
+        after.copy_from_slice(&self.world_from_local(&locals));
     }
     /// Strict diagnostic sampling; unlike playback, reports malformed tracks.
     pub fn animation_ik_rules_checked(&self, anim: usize, cycle: f32) -> Result<Vec<IkRule>> {
@@ -299,15 +388,7 @@ impl Skeleton {
         let Some(s) = self.sequences.get(seq) else {
             return;
         };
-        let p = self.blend_axes(seq, values);
-        let axis = |p: f32, g: i32| {
-            let g = g.max(1) as usize;
-            let x = p.clamp(0., 1.) * (g - 1) as f32;
-            let a = (x.floor() as usize).min(g - 1);
-            (a, (a + 1).min(g - 1), x - a as f32)
-        };
-        let (x0, x1, xw) = axis(p[0], s.group_size[0]);
-        let (y0, y1, yw) = axis(p[1], s.group_size[1]);
+        let [(x0, x1, xw), (y0, y1, yw)] = self.blend_axes(seq, values);
         let mut blended: Vec<IkRule> = Vec::new();
         for (x, wx) in [(x0, 1. - xw), (x1, xw)] {
             for (y, wy) in [(y0, 1. - yw), (y1, yw)] {
@@ -349,7 +430,7 @@ impl Skeleton {
         }
         out.extend(blended);
         for layer in &s.autolayers {
-            if let Some((phase, w)) = layer.sample(cycle, weight, values) {
+            if let Some((phase, w)) = layer.sample(cycle, weight, values, &self.pose_params) {
                 self.collect_ik(layer.sequence, phase, w, values, depth + 1, out);
             }
         }
@@ -569,6 +650,78 @@ mod tests {
         bytes[189] = 0;
         assert!(error_pose(&Rd(&bytes), 0, 0.).is_err());
     }
+    #[test]
+    fn sequence_lock_captures_direction_without_autoplay_knee_position() {
+        let chain = IkChain {
+            name: "leg".into(), bones: [0, 1, 2], knee_direction: Vec3::Y,
+        };
+        let before = [Mat4::IDENTITY, Mat4::from_translation(Vec3::Z),
+            Mat4::from_translation(Vec3::X)];
+        let after = [Mat4::IDENTITY, Mat4::from_translation(Vec3::NEG_Y),
+            Mat4::from_translation(Vec3::NEG_Y + Vec3::X)];
+        let solve = |kind| locked_limb(&before, &after, &chain, 1., kind).unwrap();
+        let sequence = solve(LockSource::Sequence);
+        let autoplay = solve(LockSource::Autoplay);
+        let expected = Vec3::new(0.5, 0.75_f32.sqrt(), 0.);
+        assert!(sequence[1].w_axis.truncate().abs_diff_eq(expected, 1e-6));
+        assert!(autoplay[1].w_axis.z > 0.);
+        assert_eq!(sequence[2], autoplay[2]);
+    }
+
+    #[test]
+    fn lock_uses_saved_bend_plane_and_reach_limits() {
+        let mut chain = IkChain {
+            name: "leg".into(), bones: [0, 1, 2], knee_direction: Vec3::Y,
+        };
+        let after = [Mat4::IDENTITY, Mat4::from_translation(Vec3::NEG_Y),
+            Mat4::from_translation(Vec3::X - Vec3::Y)];
+        let mut before = [Mat4::IDENTITY, Mat4::from_translation(Vec3::Y),
+            Mat4::from_translation(Vec3::X + Vec3::Y)];
+        let [_, knee, foot] = locked_limb(&before, &after, &chain, 1., LockSource::Autoplay).unwrap();
+        assert!(knee.w_axis.truncate().abs_diff_eq(Vec3::Y, 1e-5));
+        assert_eq!(foot, before[2]);
+        let half = locked_limb(&before, &after, &chain, 0.5, LockSource::Autoplay).unwrap();
+        assert_eq!(half[2].w_axis.truncate(), Vec3::X);
+        before[2] = Mat4::from_translation(Vec3::X * 4.);
+        let far = locked_limb(&before, &after, &chain, 1., LockSource::Autoplay).unwrap();
+        assert_eq!(far[2].w_axis.x, 2. * 0.9998);
+        before[2] = Mat4::IDENTITY;
+        let near = locked_limb(&before, &after, &chain, 1., LockSource::Autoplay).unwrap();
+        assert!(near[2].w_axis.truncate().abs_diff_eq((Vec3::X - Vec3::Y).normalize() * 0.15, 1e-6));
+        chain.knee_direction = Vec3::ZERO;
+        let straight = [Mat4::IDENTITY, Mat4::from_translation(Vec3::X),
+            Mat4::from_translation(2. * Vec3::X)];
+        assert!(locked_limb(&before, &straight, &chain, 1., LockSource::Autoplay).is_none());
+    }
+
+    #[test]
+    fn autoplay_blends_the_end_rotation_in_parent_space() {
+        let bones = (0..3).map(|i| Bone {
+            name: i.to_string(), parent: i - 1, pos: Vec3::ZERO,
+            quat: Quat::IDENTITY, rot: Vec3::ZERO, pos_scale: Vec3::ONE,
+            rot_scale: Vec3::ONE, pose_to_bone: Mat4::IDENTITY, flags: 0,
+            proc_type: 0, quat_interp: None,
+        }).collect();
+        let sk = Skeleton {
+            bones, hitboxes: vec![], attachments: vec![], sources: vec![],
+            sequences: vec![], anims: vec![], pose_params: vec![],
+            ik_chains: vec![IkChain {
+                name: "leg".into(), bones: [0, 1, 2], knee_direction: Vec3::Y,
+            }],
+            ik_autoplay_locks: vec![IkLock {
+                chain: 0, position_weight: 1., local_rotation_weight: 0.25, flags: 0,
+            }],
+        };
+        let before = [Mat4::IDENTITY, Mat4::from_translation(Vec3::Y),
+            Mat4::from_translation(Vec3::X + Vec3::Y)];
+        let mut locals = [(Vec3::ZERO, Quat::IDENTITY), (Vec3::NEG_Y, Quat::IDENTITY),
+            (Vec3::X, Quat::from_rotation_z(1.))];
+        sk.solve_pose_locks(&before, &mut locals, &sk.ik_autoplay_locks, LockSource::Autoplay);
+        let pose = sk.world_from_local(&locals);
+        let expected = Mat4::from_rotation_translation(Quat::from_rotation_z(0.25), Vec3::X + Vec3::Y);
+        assert!(pose[2].abs_diff_eq(expected, 1e-5));
+    }
+
     #[test]
     fn solver_reaches_preserves_lengths_and_descendants_without_nan() {
         let bones: Vec<_> = (0..5)

@@ -26,8 +26,6 @@ enum Request {
     RemoveAll(String),
 }
 static REQUESTS: std::sync::Mutex<Vec<Request>> = std::sync::Mutex::new(Vec::new());
-/// Entities created by console commands (presentation picks them up).
-pub static SPAWNED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 static STARTUP: std::sync::Mutex<Option<std::collections::VecDeque<String>>> = std::sync::Mutex::new(None);
 
 /// Source launch arguments: `-dev` (developer 1), `+cmd args...` queued as
@@ -185,10 +183,19 @@ fn requests(
             Request::Fire { target, input, param, delay } => {
                 logic.world.queue_input(&target, &input, &param, delay, None);
             }
-            Request::Create { class, model, keys } => {
+            Request::Create { class, model, mut keys } => {
                 // Retail prop_dynamic refuses breakable models.
                 if let (Some(path), true, Some(source)) = (model.as_ref(), class == "prop_dynamic", source.as_ref()) {
                     if let Ok(mut assets) = crate::source_assets::SourceAssets::new(&source.0, vec![]) {
+                        if assets.read(path).is_err() { continue; }
+                        let solid = assets.read(&path.replace(".mdl", ".phy")).ok()
+                            .and_then(|b| l4d2_formats::phy::parse_phy(&b).ok())
+                            .is_some_and(|solids| !solids.is_empty());
+                        if let Some((_, value)) = keys.iter_mut().find(|(k, _)| k == "solid") {
+                            *value = if solid { "6" } else { "2" }.into();
+                        }
+                        keys.extend([("fademindist", "-1"), ("fademaxdist", "0"), ("fadescale", "1"),
+                            ("MinAnimTime", "5"), ("MaxAnimTime", "10")].map(|(k, v)| (k.into(), v.into())));
                         if crate::source_breakables::model_health(&mut assets, path) > 0. {
                             l4d2r_game_core::entities::dev_msg(0, format!("prop_dynamic has a health specified in model '{path}'. Use prop_physics or prop_dynamic instead."));
                             continue;
@@ -199,12 +206,17 @@ fn requests(
                 let Some(c) = camera.iter().next() else { continue };
                 let (eye, forward) = (c.translation(), c.forward().as_vec3());
                 let s = |v: Vec3| [v.x / crate::collision::UNIT, -v.z / crate::collision::UNIT, v.y / crate::collision::UNIT];
-                let end = eye + forward * 200.;
-                let (at, normal) = collision.as_ref()
-                    .and_then(|col| col.source_ray_normal(s(eye), s(end), 0x1 | 0x2 | 0x8))
-                    .map_or((s(end), [0., 0., 1.]), |(_, p, n)| (p, n));
-                let id = logic.world.create_entity(&class, &keys, l4d2r_math::Vec3::from_array(at), l4d2r_math::Vec3::from_array(surface_angles(normal)), model);
-                SPAWNED.lock().unwrap().push(id);
+                let dynamic = class == "prop_dynamic" && model.is_some();
+                let (distance, mask) = if dynamic {
+                    const MAX_TRACE_LENGTH: f32 = (1.732050807569_f64 * 32768.) as f32;
+                    (MAX_TRACE_LENGTH * crate::collision::UNIT, l4d2r_game_core::trace::MASK_NPCSOLID)
+                } else {
+                    (200., 0x1 | 0x2 | 0x8)
+                };
+                let end = eye + forward * distance;
+                let hit = collision.as_ref().and_then(|col| col.source_ray_normal(s(eye), s(end), mask));
+                let Some((at, normal)) = creation_surface(dynamic, hit, s(end)) else { continue };
+                logic.world.create_entity(&class, &keys, l4d2r_math::Vec3::from_array(at), l4d2r_math::Vec3::from_array(surface_angles(normal)), model);
             }
             Request::KeyValue { target, pairs } => {
                 // A number is a HammerId (retail testscripts), else a name
@@ -269,6 +281,9 @@ fn requests(
                 }
             }
         }
+    }
+    if let Some(collision) = collision.as_deref() {
+        if logic.prepare_runtime_geometry() { collision.sync_entities(logic); }
     }
 }
 
@@ -381,6 +396,18 @@ fn ent_text(index: usize, e: &l4d2r_game_core::entities::Ent) -> String {
     s
 }
 
+fn creation_surface(
+    dynamic: bool,
+    hit: Option<(f32, [f32; 3], [f32; 3])>,
+    end: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    match hit {
+        Some((fraction, point, normal)) if !dynamic || fraction < 1. => Some((point, normal)),
+        _ if dynamic => None,
+        _ => Some((end, [0., 0., 1.])),
+    }
+}
+
 /// Retail prop_*_create stands the model on the surface it hit: model up =
 /// hit normal, yaw 0 whatever the view yaw (measured on c1m1: floor (0 0 0),
 /// a wall facing -y (0 0 90), +y (0 0 -90), -x (-90 0 0)).
@@ -395,6 +422,17 @@ fn surface_angles(n: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod surface_angle_tests {
+    #[test]
+    fn dynamic_create_requires_a_surface_before_the_end_of_the_trace() {
+        let point = [3., 4., 5.];
+        let normal = [0., -1., 0.];
+        let end = [100., 0., 0.];
+        assert_eq!(super::creation_surface(true, None, end), None);
+        assert_eq!(super::creation_surface(true, Some((1., end, normal)), end), None);
+        assert_eq!(super::creation_surface(true, Some((0.5, point, normal)), end), Some((point, normal)));
+        assert_eq!(super::creation_surface(false, None, end), Some((end, [0., 0., 1.])));
+    }
+
     #[test]
     fn prop_create_angles_match_retail_surface_alignment() {
         let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);

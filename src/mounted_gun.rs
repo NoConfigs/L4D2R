@@ -574,13 +574,17 @@ pub fn gun_pose(sk: &l4d2_formats::anim::Skeleton, pose: [f32; 2]) -> Option<Vec
 /// `origin`/`angles` are the gun's abs origin and [pitch, yaw, roll].
 pub fn muzzle(sk: &l4d2_formats::anim::Skeleton, pose: [f32; 2], origin: Vec3, angles: [f32; 3]) -> Option<(Vec3, [f32; 2])> {
     let bones = gun_pose(sk, pose)?;
-    let m = sk.attachment_matrix("muzzle_flash", &bones)?;
     // AngleMatrix: yaw about Z, pitch about Y, roll about X.
     let rotation = Quat::from_rotation_z(angles[1].to_radians())
         * Quat::from_rotation_y(angles[0].to_radians())
         * Quat::from_rotation_x(angles[2].to_radians());
-    let position = origin + rotation * Vec3::from_array(m.w_axis.truncate().to_array());
-    let forward = (rotation * Vec3::from_array(m.x_axis.truncate().to_array())).normalize_or_zero();
+    let root = l4d2r_math::Mat4::from_rotation_translation(
+        l4d2r_math::Quat::from_array(rotation.to_array()),
+        l4d2r_math::Vec3::from_array(origin.to_array()),
+    );
+    let m = sk.attachment_world_matrix("muzzle_flash", &bones, root)?;
+    let position = Vec3::from_array(m.w_axis.truncate().to_array());
+    let forward = Vec3::from_array(m.x_axis.truncate().to_array()).normalize_or_zero();
     let pitch = (-forward.z).atan2(forward.truncate().length()).to_degrees();
     let yaw = forward.y.atan2(forward.x).to_degrees();
     Some((position, [pitch, yaw]))

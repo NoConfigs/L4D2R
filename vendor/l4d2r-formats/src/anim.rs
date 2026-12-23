@@ -50,6 +50,21 @@ impl<'a> Rd<'a> {
     fn f32(&self, off: usize) -> Result<f32> {
         Ok(f32::from_le_bytes(self.bytes(off, 4)?.try_into().unwrap()))
     }
+    fn pose_keys(&self, seq: usize, groups: [i32; 2], axis: usize) -> Result<Box<[f32]>> {
+        let offset = self.i32(seq + 160)?;
+        if offset == 0 || groups[axis] <= 1 {
+            return Ok(Box::default());
+        }
+        // mstudioseqdesc_t::pPoseKey stores the second axis after the first.
+        let base = Self::rel(seq, offset)?;
+        let first = axis * groups[0] as usize;
+        let count = groups[axis] as usize;
+        ensure!(
+            base <= self.0.len() && first + count <= (self.0.len() - base) / 4,
+            "invalid pose key table"
+        );
+        (first..first + count).map(|i| self.f32(base + i * 4)).collect()
+    }
     fn vec3(&self, off: usize) -> Result<Vec3> {
         Ok(Vec3::new(
             self.f32(off)?,
@@ -90,6 +105,9 @@ pub const STUDIO_DELTA: i32 = 0x0004;
 pub const STUDIO_SNAP: i32 = 0x0002;
 pub const STUDIO_POST: i32 = 0x0010;
 pub const STUDIO_LOCAL: i32 = 0x0200;
+const STUDIO_CYCLEPOSE: i32 = 0x0080;
+const STUDIO_REALTIME: i32 = 0x0100;
+const STUDIO_OVERRIDE: i32 = 0x0800;
 const AL_SPLINE: i32 = 0x0040;
 const AL_XFADE: i32 = 0x0080;
 const AL_NOBLEND: i32 = 0x0200;
@@ -228,7 +246,7 @@ pub struct AutoLayer {
 }
 
 impl AutoLayer {
-    fn sample(&self, cycle: f32, parent_weight: f32, values: &[(&str, f32)]) -> Option<(f32, f32)> {
+    fn sample(&self, cycle: f32, parent_weight: f32, values: &[(&str, f32)], params: &[PoseParam]) -> Option<(f32, f32)> {
         if self.start == self.end {
             return Some((cycle, parent_weight));
         }
@@ -236,8 +254,8 @@ impl AutoLayer {
         let index = if pose_driven {
             self.pose
                 .as_ref()
-                .and_then(|name| values.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
-                .map_or(0., |(_, value)| *value)
+                .and_then(|name| params.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
+                .map_or(0., |p| p.control(values) * (p.end - p.start) + p.start)
         } else {
             cycle
         };
@@ -309,6 +327,10 @@ pub struct Sequence {
     /// Pose parameter driving each blend-grid axis (name, start, end), if any. A parameter value `v` maps to the
     /// grid axis as `(v - start) / (end - start)` (0..1).
     pub blend_params: [Option<(String, f32, f32)>; 2],
+    // Virtual-model parameter indices and optional irregular sampling points.
+    pose_indices: [Option<usize>; 2],
+    cycle_pose: Option<usize>,
+    pose_keys: [Box<[f32]>; 2],
 }
 
 /// `mstudioposeparamdesc_t`
@@ -319,6 +341,140 @@ pub struct PoseParam {
     pub start: f32,
     pub end: f32,
     pub loop_: f32,
+}
+
+/// Map this group's local pose indices to the virtual skeleton. Earlier
+/// groups own the descriptor, but each include can extend its range.
+fn append_pose_parameters(
+    shared: &mut Vec<PoseParam>,
+    group: impl IntoIterator<Item = PoseParam>,
+) -> Vec<usize> {
+    let previous = shared.len();
+    group.into_iter().map(|local| {
+        if let Some(index) = shared[..previous].iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&local.name))
+        {
+            let p = &mut shared[index];
+            let low = p.start.min(p.end).min(local.start).min(local.end);
+            let high = p.start.max(p.end).max(local.start).max(local.end);
+            p.start = low;
+            p.end = high;
+            index
+        } else {
+            shared.push(local);
+            shared.len() - 1
+        }
+    }).collect()
+}
+
+// Only earlier groups participate in name lookup. Resolve the entire group
+// before rewriting references so layers may point forward or back.
+fn merge_group<T>(
+    shared: &mut Vec<T>,
+    group: Vec<T>,
+    name: impl Fn(&T) -> &str,
+    replace: impl Fn(&T) -> bool,
+    remap: impl Fn(&mut T, &[usize]),
+) -> Vec<usize> {
+    if shared.is_empty() {
+        *shared = group;
+        return (0..shared.len()).collect();
+    }
+    if group.is_empty() {
+        return Vec::new();
+    }
+    let mut prior = std::collections::HashMap::with_capacity(shared.len());
+    for (index, item) in shared.iter().enumerate() {
+        prior.entry(name(item).to_ascii_lowercase()).or_insert(index);
+    }
+    let mut next = shared.len();
+    let master: Vec<_> = group.iter().map(|item| {
+        prior.get(&name(item).to_ascii_lowercase()).copied().unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        })
+    }).collect();
+    shared.reserve(next - shared.len());
+    for (mut item, &index) in group.into_iter().zip(&master) {
+        if index == shared.len() {
+            remap(&mut item, &master);
+            shared.push(item);
+        } else if replace(&shared[index]) {
+            remap(&mut item, &master);
+            shared[index] = item;
+        }
+    }
+    master
+}
+
+// Keep the local fraction separate to avoid rounding at irregular key boundaries.
+type BlendAxis = (usize, usize, f32);
+
+#[derive(Clone, Copy)]
+struct PoseInputs<'a> {
+    values: &'a [(&'a str, f32)],
+    world_time: f32,
+}
+
+fn autoplay_cycle(seconds: f32, cycles_per_second: f32) -> f32 {
+    (seconds * cycles_per_second).fract()
+}
+
+fn uniform_axis(setting: f32, count: usize) -> BlendAxis {
+    if count <= 1 {
+        return (0, 0, 0.);
+    }
+    let position = setting.clamp(0., 1.) * (count - 1) as f32;
+    let first = (position as usize).min(count - 2);
+    (first, first + 1, position - first as f32)
+}
+
+impl PoseParam {
+    fn normalized(&self, value: f32) -> f32 {
+        if self.start == self.end {
+            return 0.;
+        }
+        ((self.wrap(value) - self.start) / (self.end - self.start)).clamp(0., 1.)
+    }
+
+    fn control(&self, values: &[(&str, f32)]) -> f32 {
+        let value = values.iter().find(|(n, _)| n.eq_ignore_ascii_case(&self.name))
+            .map_or(0., |(_, v)| *v);
+        self.normalized(value)
+    }
+
+    fn wrap(&self, value: f32) -> f32 {
+        if self.loop_ == 0. {
+            return value;
+        }
+        let upper = (self.start + self.end) * 0.5 + self.loop_ * 0.5;
+        let shift = self.loop_ - upper;
+        value - self.loop_ * ((value + shift) / self.loop_).floor()
+    }
+
+    // Studio_SetPoseParameter stores a normalized controller. Studio_LocalPoseParameter
+    // then maps that controller to the selected sequence's own range or key table.
+    fn local_axis(&self, value: f32, start: f32, end: f32, count: usize, keys: &[f32]) -> BlendAxis {
+        let span = self.end - self.start;
+        if count <= 1 || span == 0. {
+            return uniform_axis(0., count);
+        }
+        let control = self.wrap(self.normalized(value));
+        if keys.is_empty() {
+            let low = (start - self.start) / span;
+            let high = (end - self.start) / span;
+            return uniform_axis(if high == low { 0. } else { (control - low) / (high - low) }, count);
+        }
+        let position = control * span + self.start;
+        for (i, pair) in keys.windows(2).enumerate() {
+            let delta = pair[1] - pair[0];
+            let t = if delta == 0. { (position > pair[0]) as u8 as f32 } else { (position - pair[0]) / delta };
+            if t <= 1. || i + 2 == count {
+                return (i, i + 1, t.clamp(0., 1.));
+            }
+        }
+        uniform_axis(0., count)
+    }
 }
 
 impl Sequence {
@@ -385,8 +541,23 @@ fn shared_bytes(name: &str, bytes: &[u8]) -> std::sync::Arc<[u8]> {
 pub struct Attachment {
     pub name: String,
     pub bone: usize,
+    pub flags: u32,
     /// Attachment-to-bone transform.
     pub local: Mat4,
+}
+
+impl Attachment {
+    pub fn world_aligned(&self) -> bool {
+        self.flags & 0x10000 != 0
+    }
+
+    pub fn world_matrix(&self, bone_to_world: Mat4) -> Mat4 {
+        if self.world_aligned() {
+            Mat4::from_translation(bone_to_world.transform_point3(self.local.w_axis.truncate()))
+        } else {
+            bone_to_world * self.local
+        }
+    }
 }
 
 pub struct Skeleton {
@@ -459,22 +630,23 @@ fn check_header(mdl: &[u8]) -> Result<Rd<'_>> {
     Ok(m)
 }
 
-fn parse_attachments(m: &Rd) -> Vec<Attachment> {
-    let (Ok(n), Ok(idx)) = (m.i32(240), m.i32(244)) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for i in 0..n.max(0) as usize {
-        let b = idx as usize + i * 92;
-        let (Ok(ni), Ok(bone)) = (m.i32(b), m.i32(b + 8)) else {
-            break;
-        };
-        let Ok(name) = Rd::rel(b, ni).and_then(|o| m.cstr(o)) else {
-            break;
-        };
+fn parse_attachments(m: &Rd, bone_count: usize) -> Result<Vec<Attachment>> {
+    let n = usize::try_from(m.i32(240)?)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let idx = usize::try_from(m.i32(244)?)?;
+    ensure!(idx > 0 && idx <= m.0.len() && n <= (m.0.len() - idx) / 92, "invalid attachment table");
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = idx + i * 92;
+        let bone = usize::try_from(m.i32(b + 8)?)?;
+        ensure!(bone < bone_count, "invalid attachment bone");
+        let name = m.cstr(Rd::rel(b, m.i32(b)?)?)?;
         let mut r = [0f32; 12];
         for (k, v) in r.iter_mut().enumerate() {
-            *v = m.f32(b + 12 + k * 4).unwrap_or(0.0);
+            *v = m.f32(b + 12 + k * 4)?;
+            ensure!(v.is_finite(), "nonfinite attachment transform");
         }
         let local = Mat4::from_cols_array(&[
             r[0], r[4], r[8], 0.0, r[1], r[5], r[9], 0.0, r[2], r[6], r[10], 0.0, r[3], r[7],
@@ -482,11 +654,29 @@ fn parse_attachments(m: &Rd) -> Vec<Attachment> {
         ]);
         out.push(Attachment {
             name,
-            bone: bone.max(0) as usize,
+            bone,
+            flags: m.i32(b + 4)? as u32,
             local,
         });
     }
-    out
+    Ok(out)
+}
+
+fn append_attachments(
+    root: &mut Vec<Attachment>,
+    group: Vec<Attachment>,
+    main_bone: impl Fn(usize) -> Option<usize>,
+) {
+    // AppendAttachments checks names against earlier groups only.
+    let previous = root.len();
+    for mut attachment in group {
+        let Some(bone) = main_bone(attachment.bone) else { continue };
+        if root[..previous].iter().any(|a| a.name.eq_ignore_ascii_case(&attachment.name)) {
+            continue;
+        }
+        attachment.bone = bone;
+        root.push(attachment);
+    }
 }
 
 /// STUDIO_PROC_QUATINTERP (2) data at `procindex` (relative to the bone).
@@ -598,13 +788,157 @@ pub fn anim_block_name(mdl: &[u8]) -> Result<Option<String>> {
     })
 }
 
+/// A prop's sequence graph, independent of its mesh and animation blocks.
+pub struct TransitionGraph {
+    clips: Vec<TransitionClip>,
+    nodes: usize,
+    table: Option<Vec<u8>>,
+}
+
+struct TransitionClip {
+    label: String,
+    activity: String,
+    weight: i32,
+    entry: usize,
+    exit: usize,
+    reversible: bool,
+    looping: bool,
+    rate: f32,
+}
+
+impl TransitionGraph {
+    /// Named prop requests prefer a direct label. Only activity resolution
+    /// consumes the game's random stream.
+    pub fn lookup_weighted(&self, name: &str, roll: impl FnOnce(i32) -> i32) -> Option<usize> {
+        self.clips.iter().position(|s| s.label.eq_ignore_ascii_case(name))
+            .or_else(|| self.select_activity(name, None, roll))
+    }
+
+    pub fn select_activity(&self, activity: &str, current: Option<usize>,
+                           roll: impl FnOnce(i32) -> i32) -> Option<usize> {
+        if activity.is_empty() { return None; }
+        let matches = |s: &TransitionClip| s.activity.eq_ignore_ascii_case(activity);
+        if self.clips.len() == 1 {
+            return matches(&self.clips[0]).then_some(0);
+        }
+        if let Some(i) = current {
+            if self.clips.get(i).is_some_and(|s| matches(s) && s.weight < 0) {
+                return Some(i);
+            }
+        }
+        let mut entries = self.clips.iter().enumerate().filter(|(_, s)| matches(s));
+        let mut weights = entries.clone().map(|(_, s)| s.weight.saturating_abs());
+        let total = weights.next()?.checked_add(weights.try_fold(0_i32, i32::checked_add)?)?;
+        // Studio's total uses raw magnitudes, but each tuple has minimum weight one.
+        let mut value = if total > 0 { roll(total - 1) } else { 0 };
+        entries.find_map(|(index, s)| {
+            let weight = s.weight.saturating_abs().max(1);
+            if value < weight { return Some(index); }
+            value -= weight;
+            None
+        })
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<usize> {
+        self.clips.iter().position(|s| s.label.eq_ignore_ascii_case(name)).or_else(|| {
+            // Use the same activity fallback as Skeleton::find_sequence.
+            self.clips.iter().enumerate().rev()
+                .filter(|(_, s)| !s.activity.is_empty() && s.activity.eq_ignore_ascii_case(name))
+                .max_by_key(|(_, s)| s.weight).map(|(i, _)| i)
+        })
+    }
+
+    pub fn clip(&self, index: usize) -> (&str, bool, f32) {
+        let s = &self.clips[index];
+        (&s.label, s.looping, s.rate)
+    }
+
+    /// GotoSequence returns no change while crossing an edge. Direction is
+    /// negative only when traversing an explicitly reversible edge backwards.
+    pub fn goto_sequence(&self, current: usize, cycle: f32, rate: f32, goal: usize) -> Option<(usize, i8)> {
+        let s = self.clips.get(current)?;
+        let target = self.clips.get(goal)?.entry;
+        if s.entry == 0 || target == 0 {
+            return Some((goal, 1));
+        }
+        let end = if s.entry == s.exit || (rate > 0. && f64::from(cycle) >= 0.999) {
+            s.exit
+        } else if rate < 0. && f64::from(cycle) <= 0.001 {
+            s.entry
+        } else {
+            return None;
+        };
+        if end == target || end == 0 {
+            return Some((goal, 1));
+        }
+        let next = match &self.table {
+            Some(table) => table[(end - 1) * self.nodes + target - 1] as usize,
+            None => target, // Virtual headers route directly to the destination node.
+        };
+        if next == 0 {
+            return Some((goal, 1));
+        }
+        self.clips.iter().enumerate().find_map(|(i, edge)| {
+            if edge.entry == end && edge.exit == next {
+                Some((i, 1))
+            } else if edge.reversible && edge.exit == end && edge.entry == next {
+                Some((i, -1))
+            } else {
+                None
+            }
+        })
+    }
+}
+
 impl Skeleton {
+    pub fn transition_graph(&self) -> Result<Option<TransitionGraph>> {
+        // Even models without transition edges have looping flags and cycle
+        // rates that drive prop outputs and the return to a default sequence.
+        if self.sequences.is_empty() {
+            return Ok(None);
+        }
+        let mut names = Vec::new();
+        let mut maps = Vec::new();
+        for source in &self.sources {
+            let m = Rd(&source.mdl);
+            let count = usize::try_from(m.i32(248)?)?;
+            let base = usize::try_from(m.i32(256)?)?;
+            let mut local = Vec::new();
+            for i in 0..count {
+                local.push(m.cstr(usize::try_from(m.i32(base + 4 * i)?)?)?);
+            }
+            maps.push(merge_group(&mut names, local, |s| s.as_str(), |_| false, |_, _| {}));
+        }
+        let nodes = names.len();
+        let main = Rd(&self.sources[0].mdl);
+        let table = if main.i32(336)? == 0 {
+            Some(main.bytes(usize::try_from(main.i32(252)?)?, nodes.checked_mul(nodes)
+                .ok_or_else(|| anyhow!("transition table overflow"))?)?.to_vec())
+        } else {
+            None
+        };
+        let mut clips = Vec::new();
+        for (index, s) in self.sequences.iter().enumerate() {
+            let node = |id: i32| -> Result<usize> {
+                if id == 0 { return Ok(0); }
+                maps[s.source].get(usize::try_from(id)? - 1).map(|v| v + 1)
+                    .ok_or_else(|| anyhow!("invalid node {} in {}", id, s.label))
+            };
+            clips.push(TransitionClip {
+                activity: s.activity_name.clone(), weight: s.activity_weight,
+                label: s.label.clone(), entry: node(s.local_entry_node)?,
+                exit: node(s.local_exit_node)?, reversible: s.node_flags != 0,
+                looping: s.looping(), rate: self.studio_cps(index, &[]).unwrap_or(0.),
+            });
+        }
+        Ok(Some(TransitionGraph { clips, nodes, table }))
+    }
     /// Parse a single MDL (no `$includemodel` resolution). `ani` = bytes of its `.ani` file, if it uses anim blocks.
     pub fn parse(mdl: &[u8], ani: Option<&[u8]>) -> Result<Skeleton> {
         let m = check_header(mdl)?;
         let bones = parse_bones(&m)?;
         let hitboxes = parse_hitboxes(&m, bones.len())?;
-        let attachments = parse_attachments(&m);
+        let attachments = parse_attachments(&m, bones.len())?;
         let ik_chains = ik::parse_chains(&m, bones.len())?;
         let ik_autoplay_locks = ik::parse_locks(
             &m,
@@ -710,6 +1044,22 @@ impl Skeleton {
             .collect();
 
         let local_chains = ik::parse_chains(&m, own_bones.len())?;
+        let included_attachments = if source != 0 {
+            parse_attachments(&m, own_bones.len())?
+        } else {
+            Vec::new()
+        };
+        if source != 0 {
+            // Virtual models keep the first group supplying each lock.
+            let existing = self.ik_autoplay_locks.len();
+            for lock in ik::parse_locks(
+                &m, m.i32(320)?, m.i32(324)? as usize, &local_chains, &self.ik_chains,
+            )? {
+                if !self.ik_autoplay_locks[..existing].iter().any(|l| l.chain == lock.chain) {
+                    self.ik_autoplay_locks.push(lock);
+                }
+            }
+        }
         // anim blocks
         let nblocks = m.i32(352)?.max(0) as usize;
         let bidx = m.i32(356)?.max(0) as usize;
@@ -725,10 +1075,10 @@ impl Skeleton {
         // anim descs
         let nanim = m.i32(180)?.max(0) as usize;
         let aidx = m.i32(184)?.max(0) as usize;
-        let anim_base = self.anims.len();
+        let mut animations = Vec::new();
         for i in 0..nanim {
             let a = aidx + i * 100;
-            self.anims.push(AnimDesc {
+            animations.push(AnimDesc {
                 name: m.cstr(Rd::rel(a, m.i32(a + 4)?)?)?,
                 source,
                 fps: m.f32(a + 8)?,
@@ -742,24 +1092,19 @@ impl Skeleton {
             });
         }
 
+        let master_anim = merge_group(
+            &mut self.anims, animations, |a| &a.name, |_| false, |_, _| {},
+        );
+
         // pose parameters (of this MDL; sequences refer to them by index)
         let nposeparams = m.i32(300)?.max(0) as usize;
         let pp_idx = m.i32(304)?.max(0) as usize;
         ensure!(nposeparams <= 1024, "invalid pose parameter count");
+        let mut local_params = Vec::with_capacity(nposeparams);
         for i in 0..nposeparams {
             let pd = pp_idx + i * 20;
             let name = m.cstr(Rd::rel(pd, m.i32(pd)?)?)?;
-            // Virtual-model includes can introduce movement/lean axes
-            // absent from the root MDL. Preserve the main/first descriptor
-            // when later includes share a parameter name.
-            if self
-                .pose_params
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-            self.pose_params.push(PoseParam {
+            local_params.push(PoseParam {
                 name,
                 flags: m.i32(pd + 4)?,
                 start: m.f32(pd + 8)?,
@@ -768,10 +1113,12 @@ impl Skeleton {
             });
         }
 
+        let master_pose = append_pose_parameters(&mut self.pose_params, local_params);
+
         // sequences
         let nseq = m.i32(188)?.max(0) as usize;
         let sidx = m.i32(192)?.max(0) as usize;
-        let sequence_base = self.sequences.len();
+        let mut sequences = Vec::new();
         for i in 0..nseq {
             let s = sidx + i * 212;
             let label = m.cstr(Rd::rel(s, m.i32(s + 4)?)?)?;
@@ -782,13 +1129,13 @@ impl Skeleton {
                 String::new()
             };
             let gs = [m.i32(s + 68)?.max(1), m.i32(s + 72)?.max(1)];
-            let nblend_total = (gs[0] * gs[1]) as usize;
+            let nblend_total = (gs[0] as usize).checked_mul(gs[1] as usize).ok_or_else(|| anyhow!("blend grid overflow"))?;
             let ai_idx = Rd::rel(s, m.i32(s + 60)?)?;
             let mut blend_anims = Vec::new();
             for k in 0..nblend_total.min(1024) {
                 let a = m.i16(ai_idx + k * 2)?;
                 blend_anims.push(if a >= 0 && (a as usize) < nanim {
-                    anim_base + a as usize
+                    master_anim[a as usize]
                 } else {
                     usize::MAX
                 });
@@ -807,12 +1154,21 @@ impl Skeleton {
                     }
                 }
             }
+            let mut pose_indices = [None; 2];
+            let cycle_pose = if m.i32(s + 12)? & STUDIO_CYCLEPOSE != 0 {
+                let index = m.i32(s + 180)?;
+                master_pose.get(index as usize).copied()
+            } else {
+                None
+            };
+            let mut pose_keys: [Box<[f32]>; 2] = Default::default();
             let mut blend_params: [Option<(String, f32, f32)>; 2] = [None, None];
             for ax in 0..2 {
                 let pi = m.i32(s + 76 + ax * 4)?;
-                if pi >= 0 && (pi as usize) < nposeparams {
-                    let pd = pp_idx + pi as usize * 20;
-                    let name = m.cstr(Rd::rel(pd, m.i32(pd)?)?)?;
+                if let Some(&index) = master_pose.get(pi as usize) {
+                    let name = self.pose_params[index].name.clone();
+                    pose_indices[ax] = Some(index);
+                    pose_keys[ax] = m.pose_keys(s, gs, ax)?;
                     blend_params[ax] =
                         Some((name, m.f32(s + 84 + ax * 4)?, m.f32(s + 92 + ax * 4)?));
                 }
@@ -860,14 +1216,9 @@ impl Skeleton {
                         continue;
                     }
                     let pi = m.i16(at + 2)?;
-                    let pose = if pi >= 0 && (pi as usize) < nposeparams {
-                        let pd = pp_idx + pi as usize * 20;
-                        Some(m.cstr(Rd::rel(pd, m.i32(pd)?)?)?)
-                    } else {
-                        None
-                    };
+                    let pose = master_pose.get(pi as usize).map(|&i| self.pose_params[i].name.clone());
                     autolayers.push(AutoLayer {
-                        sequence: sequence_base + target as usize,
+                        sequence: target as usize,
                         pose,
                         flags: m.i32(at + 4)?,
                         start: m.f32(at + 8)?,
@@ -877,7 +1228,7 @@ impl Skeleton {
                     });
                 }
             }
-            self.sequences.push(Sequence {
+            sequences.push(Sequence {
                 label,
                 activity_name,
                 activity: m.i32(s + 16)?,
@@ -907,9 +1258,22 @@ impl Skeleton {
                     &self.ik_chains,
                 )?,
                 blend_params,
+                pose_indices,
+                cycle_pose,
+                pose_keys,
             });
         }
 
+        merge_group(
+            &mut self.sequences, sequences, |s| &s.label,
+            |s| s.flags & STUDIO_OVERRIDE != 0,
+            |s, master| {
+                for layer in &mut s.autolayers {
+                    layer.sequence = master[layer.sequence];
+                }
+            },
+        );
+        append_attachments(&mut self.attachments, included_attachments, |i| bones[i].main);
         self.sources.push(Source {
             name: name.to_string(),
             mdl: shared_bytes(name, mdl),
@@ -933,6 +1297,12 @@ impl Skeleton {
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(name))?;
         Some(*pose.get(a.bone)? * a.local)
+    }
+
+    /// Apply world alignment only after including the entity transform.
+    pub fn attachment_world_matrix(&self, name: &str, pose: &[Mat4], root: Mat4) -> Option<Mat4> {
+        let a = self.attachments.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
+        Some(a.world_matrix(root * *pose.get(a.bone)?))
     }
 
     pub fn sequences(&self) -> &[Sequence] {
@@ -1165,14 +1535,8 @@ impl Skeleton {
             return self.sequence_ground_speed(seq);
         }
         let params = self.blend_axes(seq, values);
-        let (g0, g1) = (s.group_size[0].max(1) as usize, s.group_size[1].max(1) as usize);
-        let axis = |p: f32, g: usize| -> (usize, usize, f32) {
-            let x = p.clamp(0.0, 1.0) * (g - 1) as f32;
-            let i = (x.floor() as usize).min(g - 1);
-            (i, (i + 1).min(g - 1), x - i as f32)
-        };
-        let (c0, c1, fu) = axis(params[0], g0);
-        let (r0, r1, fv) = axis(params[1], g1);
+        let g0 = s.group_size[0] as usize;
+        let [(c0, c1, fu), (r0, r1, fv)] = params;
         let (mut displacement, mut rate) = (Vec3::ZERO, 0.);
         for (c, r, w) in [
             (c0, r0, (1.0 - fu) * (1.0 - fv)),
@@ -1203,27 +1567,47 @@ impl Skeleton {
         looping: bool,
         values: &[(&str, f32)],
     ) -> Vec<Mat4> {
-        let p = self.blend_axes(seq, values);
-        self.layered_pose(seq, self.sequence_cycle(seq, time, looping), p, values)
+        self.pose_sequence_at(seq, time, looping, values, time)
     }
 
-    fn blend_axes(&self, seq: usize, values: &[(&str, f32)]) -> [f32; 2] {
+    pub fn pose_sequence_at(&self, seq: usize, time: f32, looping: bool, values: &[(&str, f32)], world_time: f32) -> Vec<Mat4> {
+        self.layered_pose(seq, self.sequence_cycle(seq, time, looping), self.blend_axes(seq, values),
+            PoseInputs { values, world_time }, false)
+    }
+
+    /// Scripted draws have a sequence clock and a separate world clock for autoplay.
+    pub fn pose_scripted(
+        &self,
+        seq: usize,
+        time: f32,
+        looping: bool,
+        values: &[(&str, f32)],
+        world_time: f32,
+    ) -> Vec<Mat4> {
+        self.layered_pose(
+            seq,
+            self.sequence_cycle(seq, time, looping),
+            self.blend_axes(seq, values),
+            PoseInputs { values, world_time },
+            true,
+        )
+    }
+
+    fn blend_axes(&self, seq: usize, values: &[(&str, f32)]) -> [BlendAxis; 2] {
         let Some(s) = self.sequences.get(seq) else {
-            return [0.5; 2];
+            return [(0, 0, 0.); 2];
         };
-        let mut p = [0.5f32; 2];
-        for ax in 0..2 {
+        std::array::from_fn(|ax| {
+            let count = s.group_size[ax] as usize;
             if let Some((name, start, end)) = &s.blend_params[ax] {
                 if let Some((_, v)) = values.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-                    p[ax] = if (end - start).abs() > 1e-6 {
-                        (v - start) / (end - start)
-                    } else {
-                        0.0
-                    };
+                    if let Some(i) = s.pose_indices[ax] {
+                        return self.pose_params[i].local_axis(*v, *start, *end, count, &s.pose_keys[ax]);
+                    }
                 }
             }
-        }
-        p
+            uniform_axis(0.5, count)
+        })
     }
 
     /// 2D blend over the sequence's blend grid. `params` are the two pose-parameter values normalized to
@@ -1249,8 +1633,12 @@ impl Skeleton {
         self.layered_pose(
             seq,
             self.sequence_cycle(seq, time, looping),
-            params,
-            &values,
+            std::array::from_fn(|ax| {
+                let count = self.sequences.get(seq).map_or(1, |s| s.group_size[ax] as usize);
+                uniform_axis(params[ax], count)
+            }),
+            PoseInputs { values: &values, world_time: time },
+            false,
         )
     }
 
@@ -1267,19 +1655,23 @@ impl Skeleton {
         }
     }
 
-    fn sample_blend(&self, seq: usize, phase: f32, params: [f32; 2]) -> Option<Vec<(Vec3, Quat)>> {
+    // CalcPoseSingle changes only the sampled frame. Child layer envelopes
+    // still use the incoming cycle of AccumulatePose.
+    fn sample_cycle(&self, seq: usize, cycle: f32, input: PoseInputs<'_>) -> f32 {
+        let Some(s) = self.sequences.get(seq) else { return cycle };
+        if s.flags & STUDIO_REALTIME != 0 {
+            autoplay_cycle(input.world_time, self.studio_cps(seq, input.values).unwrap_or(0.))
+        } else if s.flags & STUDIO_CYCLEPOSE != 0 {
+            s.cycle_pose.map_or(0., |i| self.pose_params[i].control(input.values))
+        } else {
+            cycle
+        }
+    }
+
+    fn sample_blend(&self, seq: usize, phase: f32, params: [BlendAxis; 2]) -> Option<Vec<(Vec3, Quat)>> {
         let s = self.sequences.get(seq)?;
-        let (g0, g1) = (
-            s.group_size[0].max(1) as usize,
-            s.group_size[1].max(1) as usize,
-        );
-        let axis = |p: f32, g: usize| -> (usize, usize, f32) {
-            let x = p.clamp(0.0, 1.0) * (g - 1) as f32;
-            let i = (x.floor() as usize).min(g - 1);
-            (i, (i + 1).min(g - 1), x - i as f32)
-        };
-        let (c0, c1, fu) = axis(params[0], g0);
-        let (r0, r1, fv) = axis(params[1], g1);
+        let g0 = s.group_size[0] as usize;
+        let [(c0, c1, fu), (r0, r1, fv)] = params;
         let mut cells: Vec<(usize, f32)> = Vec::new();
         for (c, r, w) in [
             (c0, r0, (1.0 - fu) * (1.0 - fv)),
@@ -1329,14 +1721,33 @@ impl Skeleton {
         &self,
         seq: usize,
         cycle: f32,
-        params: [f32; 2],
-        values: &[(&str, f32)],
+        params: [BlendAxis; 2],
+        input: PoseInputs<'_>,
+        autoplay: bool,
     ) -> Vec<Mat4> {
-        let Some(mut locals) = self.sample_blend(seq, cycle, params) else {
+        let phase = self.sample_cycle(seq, cycle, input);
+        let Some(mut locals) = self.sample_blend(seq, phase, params) else {
             return self.bind_pose();
         };
-        self.add_layers(&mut locals, seq, cycle, 1., values, &mut vec![seq], true);
-        self.add_layers(&mut locals, seq, cycle, 1., values, &mut vec![seq], false);
+        self.add_layers(&mut locals, seq, cycle, 1., input, &mut vec![seq], true);
+        self.add_layers(&mut locals, seq, cycle, 1., input, &mut vec![seq], false);
+        if autoplay {
+            const STUDIO_AUTOPLAY: i32 = 0x0008;
+            let mut layers = self.sequences.iter().enumerate()
+                .filter(|(_, layer)| layer.flags & STUDIO_AUTOPLAY != 0)
+                .peekable();
+            let locked = (!self.ik_autoplay_locks.is_empty() && layers.peek().is_some())
+                .then(|| self.world_from_local(&locals));
+            let mut path = Vec::new();
+            for (index, _) in layers {
+                let rate = self.studio_cps(index, input.values).unwrap_or(0.);
+                let phase = autoplay_cycle(input.world_time, rate);
+                self.accumulate_sequence(&mut locals, index, phase, 1., input, &mut path);
+            }
+            if let Some(before) = locked {
+                self.solve_pose_locks(&before, &mut locals, &self.ik_autoplay_locks, ik::LockSource::Autoplay);
+            }
+        }
         self.world_from_local(&locals)
     }
 
@@ -1349,7 +1760,7 @@ impl Skeleton {
         seq: usize,
         cycle: f32,
         weight: f32,
-        values: &[(&str, f32)],
+        input: PoseInputs<'_>,
         path: &mut Vec<usize>,
         local: bool,
     ) {
@@ -1361,8 +1772,8 @@ impl Skeleton {
             if (layer.flags & AL_LOCAL != 0) != local {
                 continue;
             }
-            if let Some((phase, strength)) = layer.sample(cycle, weight, values) {
-                self.accumulate_sequence(locals, layer.sequence, phase, strength, values, path);
+            if let Some((phase, strength)) = layer.sample(cycle, weight, input.values, &self.pose_params) {
+                self.accumulate_sequence(locals, layer.sequence, phase, strength, input, path);
             }
         }
     }
@@ -1373,17 +1784,18 @@ impl Skeleton {
         seq: usize,
         cycle: f32,
         weight: f32,
-        values: &[(&str, f32)],
+        input: PoseInputs<'_>,
         path: &mut Vec<usize>,
     ) {
         if weight <= 0. || path.len() >= 16 || path.contains(&seq) {
             return;
         }
-        let Some(mut overlay) = self.sample_blend(seq, cycle, self.blend_axes(seq, values)) else {
+        let phase = self.sample_cycle(seq, cycle, input);
+        let Some(mut overlay) = self.sample_blend(seq, phase, self.blend_axes(seq, input.values)) else {
             return;
         };
         path.push(seq);
-        self.add_layers(&mut overlay, seq, cycle, 1., values, path, true);
+        self.add_layers(&mut overlay, seq, cycle, 1., input, path, true);
         let s = &self.sequences[seq];
         let locked_pose = if s.ik_locks.is_empty() {
             None
@@ -1410,19 +1822,9 @@ impl Skeleton {
                 *rotation = rotation.slerp(lq, strength);
             }
         }
-        self.add_layers(locals, seq, cycle, weight, values, path, false);
+        self.add_layers(locals, seq, cycle, weight, input, path, false);
         if let Some(before) = locked_pose {
-            let mut after = self.world_from_local(locals);
-            self.apply_ik_locks(&before, &mut after, &s.ik_locks);
-            for (i, bone) in self.bones.iter().enumerate() {
-                let local = if bone.parent < 0 {
-                    after[i]
-                } else {
-                    after[bone.parent as usize].inverse() * after[i]
-                };
-                let (_, q, p) = local.to_scale_rotation_translation();
-                locals[i] = (p, q.normalize());
-            }
+            self.solve_pose_locks(&before, locals, &s.ik_locks, ik::LockSource::Sequence);
         }
         path.pop();
     }
@@ -1539,14 +1941,8 @@ impl Skeleton {
             return 0.;
         };
         let params = self.blend_axes(seq, values);
-        let (g0, g1) = (s.group_size[0].max(1) as usize, s.group_size[1].max(1) as usize);
-        let axis = |p: f32, g: usize| -> (usize, usize, f32) {
-            let x = p.clamp(0.0, 1.0) * (g - 1) as f32;
-            let i = (x.floor() as usize).min(g - 1);
-            (i, (i + 1).min(g - 1), x - i as f32)
-        };
-        let (c0, c1, fu) = axis(params[0], g0);
-        let (r0, r1, fv) = axis(params[1], g1);
+        let g0 = s.group_size[0] as usize;
+        let [(c0, c1, fu), (r0, r1, fv)] = params;
         let (mut rate, mut total) = (0., 0.);
         for (c, r, w) in [
             (c0, r0, (1.0 - fu) * (1.0 - fv)),
@@ -1588,14 +1984,8 @@ impl Skeleton {
     fn studio_cps(&self, seq: usize, values: &[(&str, f32)]) -> Option<f32> {
         let s = self.sequences.get(seq)?;
         let params = self.blend_axes(seq, values);
-        let (g0, g1) = (s.group_size[0].max(1) as usize, s.group_size[1].max(1) as usize);
-        let axis = |p: f32, g: usize| -> (usize, usize, f32) {
-            let x = p.clamp(0.0, 1.0) * (g - 1) as f32;
-            let i = (x.floor() as usize).min(g - 1);
-            (i, (i + 1).min(g - 1), x - i as f32)
-        };
-        let (c0, c1, fu) = axis(params[0], g0);
-        let (r0, r1, fv) = axis(params[1], g1);
+        let g0 = s.group_size[0] as usize;
+        let [(c0, c1, fu), (r0, r1, fv)] = params;
         let (mut cps, mut found) = (0., false);
         for (c, r, w) in [
             (c0, r0, (1.0 - fu) * (1.0 - fv)),
@@ -1606,8 +1996,8 @@ impl Skeleton {
             let Some(anim) = s.blend_anims.get(c + r * g0).copied()
                 .filter(|&a| a != usize::MAX).and_then(|a| self.anims.get(a)) else { continue };
             found = true;
-            if w > 0. && anim.num_frames > 1 && anim.fps > 0. {
-                cps += w * anim.fps / (anim.num_frames - 1) as f32;
+            if w > 0. && anim.num_frames > 1 {
+                cps += (anim.fps / (anim.num_frames - 1) as f32) * w;
             }
         }
         (found && cps.is_finite()).then_some(cps)
@@ -1640,16 +2030,18 @@ impl Skeleton {
         if Some(base_seq) != idle {
             return self.pose_view_sequence(seq, time, looping);
         }
-        let Some(mut locals) = self.sample_blend(base_seq, idle_cycle, self.blend_axes(base_seq, values)) else {
+        let input = PoseInputs { values, world_time: time };
+        let phase = self.sample_cycle(base_seq, idle_cycle, input);
+        let Some(mut locals) = self.sample_blend(base_seq, phase, self.blend_axes(base_seq, values)) else {
             return self.pose_view_sequence(seq, time, looping);
         };
         let mut path = vec![base_seq];
-        self.add_layers(&mut locals, base_seq, idle_cycle, 1., values, &mut path, true);
-        self.add_layers(&mut locals, base_seq, idle_cycle, 1., values, &mut path, false);
+        self.add_layers(&mut locals, base_seq, idle_cycle, 1., input, &mut path, true);
+        self.add_layers(&mut locals, base_seq, idle_cycle, 1., input, &mut path, false);
         if let Some(layer) = action_layer.filter(|_| seq != base_seq) {
             if !self.sequences[base_seq].autolayers.iter().any(|a| a.sequence == layer) {
                 let cycle = self.sequence_cycle(seq, time, looping);
-                self.accumulate_sequence(&mut locals, layer, cycle, 1., values, &mut path);
+                self.accumulate_sequence(&mut locals, layer, cycle, 1., input, &mut path);
             }
         }
         self.world_from_local(&locals)
@@ -1696,8 +2088,9 @@ impl Skeleton {
             return self.pose_sequence(seq, time, looping);
         };
         let mut path = vec![base_seq];
-        self.add_layers(&mut locals, base_seq, cycle, 1., &[], &mut path, true);
-        self.add_layers(&mut locals, base_seq, cycle, 1., &[], &mut path, false);
+        let input = PoseInputs { values: &[], world_time: time };
+        self.add_layers(&mut locals, base_seq, cycle, 1., input, &mut path, true);
+        self.add_layers(&mut locals, base_seq, cycle, 1., input, &mut path, false);
         if let Some(layer) = action_layer {
             // Paired arm tracks are a viewmodel convention. An explicitly
             // declared native autolayer already contributes the same track.
@@ -1706,7 +2099,7 @@ impl Skeleton {
                 .iter()
                 .any(|a| a.sequence == layer)
             {
-                self.accumulate_sequence(&mut locals, layer, cycle, 1., &[], &mut path);
+                self.accumulate_sequence(&mut locals, layer, cycle, 1., input, &mut path);
             }
         }
         self.world_from_local(&locals)
@@ -1777,7 +2170,20 @@ impl Skeleton {
         layers: &[(usize, f32, bool, f32)],
         values: &[(&str, f32)],
     ) -> Vec<Mat4> {
-        let base_pose = self.pose_sequence_params(base, base_time, looping, values);
+        self.pose_transition_at(base, base_time, looping, fading, layers, values, base_time)
+    }
+
+    pub fn pose_transition_at(
+        &self,
+        base: usize,
+        base_time: f32,
+        looping: bool,
+        fading: &[(usize, f32, bool, f32)],
+        layers: &[(usize, f32, bool, f32)],
+        values: &[(&str, f32)],
+        world_time: f32,
+    ) -> Vec<Mat4> {
+        let base_pose = self.pose_sequence_at(base, base_time, looping, values, world_time);
         let mut locals = Vec::with_capacity(self.bones.len());
         for (i, b) in self.bones.iter().enumerate() {
             let local = if b.parent >= 0 {
@@ -1794,7 +2200,7 @@ impl Skeleton {
                 sequence,
                 self.sequence_cycle(sequence, time, looping),
                 weight,
-                values,
+                PoseInputs { values, world_time },
                 &mut vec![],
             );
         }
@@ -2140,6 +2546,181 @@ fn own_bones_len(m: &Rd) -> Result<usize> {
 #[cfg(test)]
 mod frame_animation_tests {
     use super::*;
+
+    #[test]
+    fn attachment_header_preserves_flags_and_rejects_corrupt_records() {
+        let mut bytes = vec![0u8; 248 + 92];
+        let put = |data: &mut [u8], at: usize, value: i32| {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, 240, 1);
+        put(&mut bytes, 244, 248);
+        put(&mut bytes, 248, 92);
+        put(&mut bytes, 252, 0x10000);
+        bytes.extend_from_slice(b"origin\0");
+        let mut a = parse_attachments(&Rd(&bytes), 1).unwrap().remove(0);
+        assert_eq!(a.name, "origin");
+        assert!(a.world_aligned());
+        a.local = Mat4::from_rotation_translation(Quat::from_rotation_y(0.5), Vec3::X);
+        let bone = Mat4::from_rotation_translation(Quat::from_rotation_z(1.), Vec3::Y);
+        let world = a.world_matrix(bone);
+        assert_eq!(world, Mat4::from_translation(bone.transform_point3(Vec3::X)));
+        a.flags = 0;
+        assert_eq!(a.world_matrix(bone), bone * a.local);
+        assert!(parse_attachments(&Rd(&bytes[..339]), 1).is_err());
+        put(&mut bytes, 256, -1);
+        assert!(parse_attachments(&Rd(&bytes), 1).is_err());
+        put(&mut bytes, 256, 1);
+        assert!(parse_attachments(&Rd(&bytes), 1).is_err());
+    }
+
+    #[test]
+    fn included_attachments_follow_main_bones_and_preserve_group_precedence() {
+        let make = |name: &str, bone| Attachment {
+            name: name.into(), bone, flags: 0, local: Mat4::IDENTITY,
+        };
+        let mut root = vec![make("Primary", 1)];
+        let group = vec![make("PRIMARY", 0), make("missing", 1), make("tip", 2), make("tip", 0)];
+        append_attachments(&mut root, group, |i| [Some(7), None, Some(4)][i]);
+        assert_eq!(root.iter().map(|a| (a.name.as_str(), a.bone)).collect::<Vec<_>>(),
+            [("Primary", 1), ("tip", 4), ("tip", 7)]);
+    }
+
+    #[test]
+    fn virtual_group_resolves_forward_layers_and_preserves_existing_definitions() {
+        let mut shared = vec![("idle", false, 0), ("aim", true, 0)];
+        let local = vec![("AIM", false, 2), ("Idle", true, 0), ("fire", false, 0),
+                         ("fire", false, 1), ("aim", false, 1)];
+        let map = merge_group(&mut shared, local, |s| s.0, |s| s.1, |s, map| s.2 = map[s.2]);
+        assert_eq!(map, [1, 0, 2, 3, 1]);
+        assert_eq!(shared, [("idle", false, 0), ("AIM", false, 2),
+                            ("fire", false, 1), ("fire", false, 0)]);
+        let mut animations = vec!["pistol"];
+        let map = merge_group(&mut animations, vec!["PISTOL", "walk"], |a| *a, |_| false, |_, _| {});
+        assert_eq!(map, [0, 1]);
+        assert_eq!(animations, ["pistol", "walk"]);
+    }
+
+    #[test]
+    fn prop_activity_selection_preserves_weight_order_and_negative_locks() {
+        let clip = |label: &str, weight| TransitionClip {
+            label: label.into(), activity: "ACT_IDLE".into(), weight,
+            entry: 0, exit: 0, reversible: false, looping: false, rate: 1.,
+        };
+        let graph = TransitionGraph {
+            nodes: 0, table: None, clips: vec![clip("idle", 2), clip("variant", -3), clip("end", 1)],
+        };
+        let no_roll = |_| panic!("unexpected use of random stream");
+        assert_eq!(graph.lookup_weighted("IDLE", no_roll), Some(0));
+        assert_eq!(graph.select_activity("ACT_IDLE", Some(1), no_roll), Some(1));
+        assert_eq!(graph.select_activity("ACT_RUN", None, no_roll), None);
+        for (roll, expected) in [0, 0, 1, 1, 1, 2].into_iter().enumerate() {
+            assert_eq!(graph.lookup_weighted("act_idle", |max| {
+                assert_eq!(max, 5);
+                roll as i32
+            }), Some(expected));
+        }
+    }
+
+    #[test]
+    fn transition_graph_honors_direction_thresholds_and_table_order() {
+        let clip = |entry, exit, reversible| TransitionClip {
+            activity: String::new(), weight: 0,
+            label: String::new(), entry, exit, reversible, looping: false, rate: 1.,
+        };
+        let mut graph = TransitionGraph {
+            nodes: 3, table: Some(vec![0,2,2, 1,0,0, 0,0,0]),
+            clips: vec![clip(1,1,false), clip(2,1,true), clip(1,2,false),
+                        clip(3,3,false), clip(0,0,false), clip(2,2,false)],
+        };
+        assert_eq!(graph.goto_sequence(0, 0., 1., 3), Some((1,-1)));
+        assert_eq!(graph.goto_sequence(1, 0.001, -1., 3), None);
+        assert_eq!(graph.goto_sequence(1, 0., -1., 3), Some((3,1)));
+        assert_eq!(graph.goto_sequence(2, 0.998, 1., 5), None);
+        assert_eq!(graph.goto_sequence(2, 0.999, 1., 5), Some((5,1)));
+        assert_eq!(graph.goto_sequence(2, 0.5, 0., 4), Some((4,1)));
+        graph.table = None;
+        assert_eq!(graph.goto_sequence(0, 0., 1., 3), None);
+        assert_eq!(graph.goto_sequence(0, 0., 1., 5), Some((1,-1)));
+    }
+
+    fn parameter(start: f32, end: f32, loop_: f32) -> PoseParam {
+        PoseParam { name: "axis".into(), flags: 0, start, end, loop_ }
+    }
+
+    #[test]
+    fn shared_pose_ranges_expand_without_changing_local_blend_limits() {
+        let mut shared = vec![PoseParam { flags: 1, ..parameter(-90., 90., 360.) }];
+        let local = [
+            PoseParam { name: "new".into(), ..parameter(1., -1., 0.) },
+            PoseParam { name: "AXIS".into(), ..parameter(180., -120., 0.) },
+        ];
+        assert_eq!(append_pose_parameters(&mut shared, local), [1, 0]);
+        assert_eq!((shared[0].start, shared[0].end), (-120., 180.));
+        assert_eq!((shared[1].start, shared[1].end), (1., -1.));
+        assert_eq!(append_pose_parameters(&mut shared, [parameter(-180., 0., 0.)]), [0]);
+        let p = &shared[0];
+        assert_eq!((p.name.as_str(), p.flags, p.loop_), ("axis", 1, 360.));
+        assert_eq!((p.start, p.end), (-180., 180.));
+        assert_eq!(p.local_axis(135., -180., 180., 3, &[]), (1, 2, 0.75));
+        assert_eq!(p.local_axis(135., -90., 90., 3, &[]), (1, 2, 1.));
+        assert_eq!(p.local_axis(225., -180., 180., 3, &[]), (0, 1, 0.25));
+    }
+
+    #[test]
+    fn autoplay_uses_fraction_of_world_time_at_blended_rate() {
+        assert_eq!(autoplay_cycle(17.5, 0.), 0.);
+        assert_eq!(autoplay_cycle(4., 0.75), 0.);
+        assert_eq!(autoplay_cycle(5., 0.75), 0.75);
+        assert_eq!(autoplay_cycle(5., 1.5), 0.5);
+    }
+
+    #[test]
+    fn cyclic_pose_wraps_both_directions_before_local_mapping() {
+        let yaw = parameter(-180., 180., 360.);
+        let axis = |angle| yaw.local_axis(angle, -180., 180., 5, &[]);
+        assert_eq!(axis(180.), (0, 1, 0.));
+        assert_eq!(axis(540.), axis(-180.));
+        assert_eq!(axis(-225.), (3, 4, 0.5));
+        assert_eq!(axis(405.), (2, 3, 0.5));
+        let shifted = parameter(0., 360., 360.);
+        assert_eq!(shifted.local_axis(-90., 0., 360., 3, &[]), (1, 2, 0.5));
+    }
+
+    #[test]
+    fn key_tables_are_relative_to_sequence_and_use_first_axis_stride() {
+        let mut bytes = vec![0u8; 220];
+        let seq = 8;
+        assert!(Rd(&bytes).pose_keys(seq, [3, 2], 0).unwrap().is_empty());
+        bytes[168..172].copy_from_slice(&212i32.to_le_bytes());
+        for key in [-20f32, 10., 80., 30., 60.] {
+            bytes.extend(key.to_le_bytes());
+        }
+        assert_eq!(&*Rd(&bytes).pose_keys(seq, [3, 2], 0).unwrap(), &[-20., 10., 80.]);
+        assert_eq!(&*Rd(&bytes).pose_keys(seq, [3, 2], 1).unwrap(), &[30., 60.]);
+        bytes.pop();
+        assert!(Rd(&bytes).pose_keys(seq, [3, 2], 1).is_err());
+    }
+
+    #[test]
+    fn nonuniform_keys_preserve_boundary_and_local_fraction() {
+        let p = parameter(0., 128., 0.);
+        let sample = |x| p.local_axis(x, 0., 128., 4, &[0., 16., 48., 128.]);
+        assert_eq!(sample(-5.), (0, 1, 0.));
+        assert_eq!(sample(16.), (0, 1, 1.));
+        assert_eq!(sample(32.), (1, 2, 0.5));
+        assert_eq!(sample(68.), (2, 3, 0.25));
+        assert_eq!(sample(150.), (2, 3, 1.));
+        assert_eq!(p.local_axis(80., 128., 0., 3, &[128., 32., 0.]), (0, 1, 0.5));
+    }
+
+    #[test]
+    fn controller_clamps_before_sequence_range_conversion() {
+        let p = parameter(-64., 64., 0.);
+        assert_eq!(p.local_axis(128., -128., 128., 3, &[]), (1, 2, 0.5));
+        assert_eq!(p.local_axis(-16., 32., -32., 2, &[]), (0, 1, 0.75));
+        assert_eq!(p.local_axis(0., 0., 0., 1, &[]), (0, 0, 0.));
+    }
     #[test]
     fn autolayer_envelopes_remap_cycles_and_preserve_pose_driven_phase() {
         let mut layer = AutoLayer {
@@ -2151,24 +2732,26 @@ mod frame_animation_tests {
             tail: 0.6,
             end: 0.8,
         };
-        assert!(layer.sample(0.1, 0.5, &[]).is_none());
-        assert!(layer.sample(0.8, 0.5, &[]).is_none());
-        let (cycle, weight) = layer.sample(0.3, 0.5, &[]).unwrap();
+        assert!(layer.sample(0.1, 0.5, &[], &[]).is_none());
+        assert!(layer.sample(0.8, 0.5, &[], &[]).is_none());
+        let (cycle, weight) = layer.sample(0.3, 0.5, &[], &[]).unwrap();
         assert!((cycle - 1. / 6.).abs() < 0.0001 && (weight - 0.25).abs() < 0.0001);
         layer.flags = AL_SPLINE;
-        let (_, weight) = layer.sample(0.25, 1., &[]).unwrap();
+        let (_, weight) = layer.sample(0.25, 1., &[], &[]).unwrap();
         assert!((weight - 0.15625).abs() < 0.0001);
         layer.flags = AL_XFADE;
-        let (_, weight) = layer.sample(0.7, 0.5, &[]).unwrap();
+        let (_, weight) = layer.sample(0.7, 0.5, &[], &[]).unwrap();
         assert!((weight - 1. / 3.).abs() < 0.0001);
         layer.flags = AL_NOBLEND;
-        assert!((layer.sample(0.3, 0.1, &[]).unwrap().1 - 0.5).abs() < 0.0001);
+        assert!((layer.sample(0.3, 0.1, &[], &[]).unwrap().1 - 0.5).abs() < 0.0001);
         layer.flags = AL_POSE;
-        let (cycle, weight) = layer.sample(0.1, 0.5, &[("body_pitch", 0.5)]).unwrap();
+        let desc = [PoseParam { name: "body_pitch".into(), ..parameter(0., 0.5, 0.) }];
+        let (cycle, weight) = layer.sample(0.1, 0.5, &[("body_pitch", 0.5)], &desc).unwrap();
+        assert_eq!(layer.sample(0.1, 0.5, &[("BODY_PITCH", 2.)], &desc), Some((0.1, 0.5)));
         assert_eq!((cycle, weight), (0.1, 0.5));
         layer.start = 0.;
         layer.end = 0.;
-        assert_eq!(layer.sample(0.9, 0.2, &[]), Some((0.9, 0.2)));
+        assert_eq!(layer.sample(0.9, 0.2, &[], &[]), Some((0.9, 0.2)));
     }
     #[test]
     fn float_position_tracks_do_not_shift_following_rotations() {

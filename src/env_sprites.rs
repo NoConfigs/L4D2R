@@ -27,11 +27,9 @@ struct SpriteDraw;
 
 struct Glow {
     entity: Entity,
-    /// Map entity index, whether it is named (so inputs can change it) and
-    /// whether it is parented.
+    /// Map entity index and whether it is named (so inputs can change it).
     id: usize,
     named: bool,
-    parented: bool,
     /// Texture width in texels: the quad is this times the scale.
     width: f32,
     /// rendercolor, renderamt and scale last used.
@@ -148,7 +146,7 @@ fn sync(
         // Traced again before it lights up.
         (glow.seen, glow.target) = (None, 0.);
     }
-    if glow.parented {
+    if world.ents[glow.id].parent.is_some() || world.changed_parent(glow.id) {
         let at = world.world_matrix(glow.id).w_axis;
         let at = Vec3::from_array(crate::binary::source_position([at.x, at.y, at.z]));
         if at != glow.position {
@@ -248,7 +246,6 @@ fn update(
             state.glows.push(Glow {
                 id,
                 named: key("targetname").is_some(),
-                parented: key("parentname").is_some(),
                 width,
                 look: (key("rendercolor").cloned().unwrap_or_default(), number("renderamt", 255.), scale),
                 hdr: number("HDRColorScale", 0.7).max(0.),

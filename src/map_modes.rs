@@ -153,6 +153,163 @@ mod tests {
         assert!(!w.ents[w.find("child")[0]].alive);
     }
     #[test]
+    fn maker_uses_original_local_pose_and_fresh_internal_outputs_each_time() {
+        let mut w = fixture(r#"
+            {"classname" "point_template" "targetname" "group" "origin" "10 0 0" "Template01" "sender" "Template02" "receiver" "OnEntitySpawned" "wrong,Add,1,0,-1"}
+            {"classname" "env_entity_maker" "targetname" "maker" "EntityTemplate" "group" "origin" "20 30 0" "angles" "0 90 0" "OnEntitySpawned" "right,Add,1,0,-1"}
+            {"classname" "logic_relay" "targetname" "sender" "origin" "12 0 0" "OnTrigger" "receiver,Add,1,0,1"}
+            {"classname" "math_counter" "targetname" "receiver" "parentname" "sender" "origin" "13 0 0" "max" "10"}
+            {"classname" "math_counter" "targetname" "wrong" "max" "10"}
+            {"classname" "math_counter" "targetname" "right" "max" "10"}
+        "#);
+        let maker = w.find("maker")[0];
+        let counter = |w: &EntityWorld, name: &str| match w.ents[w.find(name)[0]].kind {
+            Kind::Counter { value, .. } => value,
+            _ => panic!("missing counter {name}"),
+        };
+        for n in 1..=2 {
+            w.input(maker, "ForceSpawn", "", None, None);
+            w.flush_io();
+            assert_eq!(counter(&w, "right"), n as f32);
+            assert_eq!(counter(&w, "wrong"), 0.);
+            let sender = w.find(&format!("sender&{n:04}"))[0];
+            let name = format!("receiver&{n:04}");
+            let receiver = w.find(&name)[0];
+            assert_eq!(w.ents[receiver].parent, Some(sender));
+            assert_eq!(w.ents[receiver].me.kv("parentname"), Some(w.ents[sender].me.targetname.as_str()));
+            let pos = w.world_matrix(receiver).w_axis.truncate();
+            assert!((pos - l4d2r_math::Vec3::new(20., 33., 0.)).length() < 1e-5);
+            assert_eq!(counter(&w, &name), 0.);
+            w.fire_output_pub(sender, "OnTrigger");
+            w.fire_output_pub(sender, "OnTrigger");
+            w.flush_io();
+            assert_eq!(counter(&w, &name), 1.);
+            assert_eq!(counter(&w, "receiver&0001"), 1.);
+        }
+    }
+
+    #[test]
+    fn installed_coaster_and_barns_dispatch_parent_inputs() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let load = |map: &str| {
+            let path = root.join("left4dead2/maps").join(map);
+            let bytes = crate::bsp::load_bytes_for_mode(&path, root, MapMode::Campaign).unwrap();
+            let bsp = Arc::new(l4d2_formats::bsp::Bsp::parse(bytes).unwrap());
+            let mut w = EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1);
+            w.map_spawn(MapMode::Campaign.output());
+            w.tick(0.1);
+            w
+        };
+        let w = load("c2m3_coaster.bsp");
+        for n in 1..=4 {
+            let car = w.find(&format!("dynamic_coaster_car_{n:02}"))[0];
+            let children = w.find(&format!("coaster_damage_{n}"));
+            assert!(!children.is_empty());
+            for child in children {
+                assert_eq!(w.ents[child].parent, Some(car), "car {n} child {child}");
+            }
+        }
+        drop(w);
+        let mut w = load("c2m4_barns.bsp");
+        let props = w.find("minifinale_gates_slide_door_props");
+        assert!(!props.is_empty());
+        let gate = w.find("minifinale_gates_slide_door")[0];
+        assert!(props.iter().all(|&id| w.ents[id].parent == Some(gate)));
+        let relay = w.find("relay_minifinale_gates_open")[0];
+        w.fire_output(relay, "OnTrigger", None);
+        w.tick(0.1);
+        assert!(props.iter().all(|&id| w.ents[id].parent.is_none()));
+    }
+
+    #[test]
+    fn parent_inputs_preserve_world_pose_and_independent_child_offsets() {
+        use l4d2r_math::Vec3;
+        let mut w = fixture(r#"
+            {"classname" "info_target" "targetname" "lift" "origin" "10 0 0"}
+            {"classname" "prop_dynamic" "targetname" "sibling" "origin" "15 0 0" "parentname" "lift"}
+            {"classname" "prop_dynamic" "targetname" "child" "origin" "22 0 0"}
+            {"classname" "info_target" "targetname" "tip" "origin" "23 0 0" "parentname" "child"}
+            {"classname" "info_target" "targetname" "other" "origin" "90 0 0"}
+        "#);
+        let at = |w: &EntityWorld, id| w.world_matrix(id).w_axis.truncate();
+        w.ents[0].me.origin.x = 20.;
+        w.input(2, "SetParent", "lift", None, None);
+        assert_eq!(at(&w, 2), Vec3::X * 22.);
+        assert_eq!(at(&w, 1), Vec3::X * 25.);
+        w.ents[0].me.angles.y = 90.;
+        assert!((at(&w, 3) - Vec3::new(20., 3., 0.)).length() < 0.00001);
+        let rotated = w.world_matrix(2);
+        w.input(2, "SetParent", "missing", None, None);
+        w.input(2, "SetParent", "tip", None, None);
+        assert_eq!(w.ents[2].parent, Some(0));
+        w.input(2, "SetParent", "!activator", Some(4), None);
+        assert!(w.world_matrix(2).abs_diff_eq(rotated, 0.00001));
+        w.ents[4].me.origin.z = 8.;
+        let detached = w.world_matrix(2);
+        assert_eq!(detached.w_axis.z, 8.);
+        w.input(2, "ClearParent", "", None, None);
+        w.ents[4].me.origin.z = 99.;
+        assert!(w.world_matrix(2).abs_diff_eq(detached, 0.00001));
+        assert_eq!(at(&w, 3).z, 8.);
+    }
+
+    #[test]
+    fn visibility_inputs_respect_brush_modes_and_dynamic_prop_collision() {
+        use l4d2r_game_core::entities::EntEvent;
+        let mut w = fixture(r#"
+            {"classname" "func_brush" "targetname" "toggle" "solidity" "0" "StartDisabled" "1"}
+            {"classname" "func_brush" "targetname" "never" "solidity" "1" "StartDisabled" "1"}
+            {"classname" "func_brush" "targetname" "always" "solidity" "2" "StartDisabled" "1"}
+            {"classname" "prop_dynamic" "targetname" "prop" "model" "models/test.mdl" "solid" "2" "StartDisabled" "1" "angles" "0 90 0"}
+            {"classname" "prop_dynamic_override" "targetname" "override" "model" "models/test.mdl" "solid" "3" "StartDisabled" "1" "angles" "0 90 0"}
+            {"classname" "prop_dynamic" "targetname" "decor" "model" "models/test.mdl" "solid" "0"}
+        "#);
+        let maps = mapents::collect(&w.bsp);
+        let boxes = l4d2r_game_core::propcol::build_obbs(&w.bsp, &maps,
+            &mut |_| Some((-l4d2r_math::Vec3::ONE, l4d2r_math::Vec3::ONE)), &mut |_| None);
+        assert_eq!(boxes.iter().map(|b| b.owner).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(boxes[0].rot.x_axis, l4d2r_math::Vec3::X);
+        assert!((boxes[1].rot.x_axis - l4d2r_math::Vec3::Y).length() < 1e-6);
+        for (name, hidden, shown) in [("toggle", false, true), ("never", false, false),
+            ("always", true, true), ("prop", true, true), ("override", true, true)] {
+            let id = w.find(name)[0];
+            assert_eq!(w.ents[id].collision_active(), hidden, "{name}");
+            w.events.clear();
+            for (input, expected) in [("Enable", shown), ("Disable", hidden)] {
+                w.input(id, input, "", None, None);
+                assert_eq!(w.ents[id].collision_active(), expected, "{name} {input}");
+            }
+            let solids: Vec<_> = w.events.iter().filter_map(|ev| match ev {
+                EntEvent::Solid { solid, .. } => Some(*solid), _ => None,
+            }).collect();
+            if name == "toggle" { assert_eq!(solids, [true, false]); }
+            else { assert!(solids.is_empty(), "{name}"); }
+        }
+        let decor = w.find("decor")[0];
+        w.input(decor, "EnableCollision", "", None, None);
+        assert!(!w.ents[decor].collision_active());
+    }
+
+    #[test]
+    fn retained_template_copies_preserve_original_and_empty_groups_do_not_fire() {
+        let mut w = fixture(r#"
+            {"classname" "point_template" "targetname" "empty" "Template01" "missing" "OnEntitySpawned" "count,Add,1,0,-1"}
+            {"classname" "point_template" "targetname" "copy" "spawnflags" "3" "Template01" "part" "OnEntitySpawned" "count,Add,1,0,-1"}
+            {"classname" "prop_dynamic" "targetname" "part" "StartDisabled" "1" "solid" "0" "model" "models/test.mdl"}
+            {"classname" "math_counter" "targetname" "count" "max" "10"}
+        "#);
+        for name in ["empty", "copy", "copy"] {
+            let id = w.find(name)[0];
+            w.input(id, "ForceSpawn", "", None, None);
+            w.flush_io();
+        }
+        let parts = w.find("part");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(w.cine.pending_draws, parts[1..]);
+        assert!(parts.iter().all(|&i| matches!(w.ents[i].kind, Kind::Brush {enabled:false, solid:false})));
+        assert!(matches!(w.ents[w.find("count")[0]].kind, Kind::Counter { value: 2., .. }));
+    }
+    #[test]
     fn installed_dead_center_campaign_and_holdout_patches_are_distinct() {
         let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
         if !root.exists() {

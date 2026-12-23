@@ -561,12 +561,7 @@ impl Director {
         {
             let vm = vm.lock().unwrap();
             for (id, e) in world.ents.iter().enumerate() {
-                let p = if e.parent.is_some() {
-                    world.world_matrix(id).w_axis.truncate()
-                } else {
-                    e.me.origin
-                };
-                let a = e.me.angles;
+                let (p, a) = world.absolute_pose(id);
                 let state = (e.alive, p.to_array(), a.to_array());
                 if self.entity_cache.get(&id) == Some(&state) {
                     continue;
@@ -2468,6 +2463,31 @@ mod tests {
         assert!(d.tank_due(true, false));
         assert!(!d.tank_due(true, false));
     }    #[test]
+    fn script_handles_read_absolute_pose_after_clear_parent() {
+        use l4d2r_math::Vec3;
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let w = &mut logic.world;
+        let p = w.create_entity("info_target", &[], Vec3::ZERO, Vec3::ZERO, None);
+        let child = w.create_entity("info_target", &[], Vec3::X * 10., Vec3::ZERO, None);
+        w.input(child, "SetParent", "!activator", Some(p), None);
+        w.ents[p].me.angles.y = 90.;
+        let mut d = Director::default();
+        d.vm_sources.insert("keep_vm".into(), "".into());
+        d.initialize_vm().unwrap();
+        for detached in [false, true] {
+            if detached {
+                w.input(child, "ClearParent", "", None, None);
+                w.ents[p].me.angles.y = 180.;
+            }
+            assert!(d.sync_world(w));
+            d.vm.as_ref().unwrap().lock().unwrap().eval(0, "absolute pose", &format!(
+                "local h=__EntityHandle({child}); local y=h.GetOrigin().y; local yaw=h.GetAngles().y; Assert(y>9.99999 && y<10.00001); Assert(yaw>89.99999 && yaw<90.00001);"
+            )).unwrap();
+        }
+    }
+
+    #[test]
     fn failed_entity_snapshots_retry_without_running_map_callbacks_early() {
         let root=Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
         if !root.exists() { return; }

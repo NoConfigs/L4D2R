@@ -313,6 +313,18 @@ fn mode_label(mode: &Mode) -> &'static str {
     }
 }
 impl AiSpecial {
+    /// Pose inputs from the simulated velocity, before render interpolation.
+    pub(crate) fn airborne_pose(&self) -> Option<(f32, f32)> {
+        if self.class != SpecialClass::Hunter || !matches!(self.mode, Mode::Airborne(_)) {
+            return None;
+        }
+        let velocity = self.velocity / UNIT;
+        let speed = velocity.xz().length().clamp(10., 600.);
+        let range = 750. + (350. - 750.) * ((speed - 10.) / (600. - 10.));
+        let vertical = 1. - (velocity.y + range) / (range + range);
+        Some((vertical.clamp(0., 1.), (speed / 500.).clamp(0., 1.)))
+    }
+
     fn begin_wall_pound(&mut self, model: &str, dt: f32) {
         let slam = super::charger::slam_delay(true);
         if self.slam_wall && self.clock >= slam && self.pound.is_empty() {
@@ -2791,6 +2803,7 @@ pub(crate) fn backpack_activity(kind: u8, crouched: bool) -> &'static str {
 fn player_pin_body(
     mut commands: Commands,
     state: Res<Match>,
+    map_clock: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     body: Single<&Body>,
     squad: Res<Squad>,
     rules: Res<crate::game_state::Rules>,
@@ -2814,6 +2827,7 @@ fn player_pin_body(
     mut clock: Local<(f32, &'static str, Option<f32>, String)>,
     skate: Option<Res<crate::skate_mod::Skate>>,
 ) {
+    let sample_time = crate::l4d2r_animation::scripted_clock(map_clock.as_deref(), state.elapsed);
     let riding = skate.as_ref().is_some_and(|s| s.riding) && !state.pinned;
     let session = session.filter(|_| state.survivor_third_person() || riding);
     // (activity, rotation, pose time, held item model)
@@ -2948,7 +2962,7 @@ fn player_pin_body(
                 library.scripted_gpu(
                     &mut commands, entity, None, &mut joints, &mut meshes, &mut bindposes, mesh,
                     (&model, &model, index),
-                    (activity, t),
+                    (activity, sample_time(t)),
                 );
             }
         }
@@ -2959,7 +2973,7 @@ fn player_pin_body(
                 library.scripted_gpu(
                     &mut commands, entity, gpu, &mut joints, &mut meshes, &mut bindposes, &mesh.0,
                     (&model, &model, draw.0),
-                    (activity, t),
+                    (activity, sample_time(t)),
                 );
             }
         }
@@ -2991,7 +3005,7 @@ fn player_pin_body(
                 library.scripted_gpu(
                     &mut commands, entity, None, &mut joints, &mut meshes, &mut bindposes, mesh,
                     (&model, &item, index),
-                    (activity, t),
+                    (activity, sample_time(t)),
                 );
             }
         }
@@ -3003,7 +3017,7 @@ fn player_pin_body(
             library.scripted_gpu(
                 &mut commands, entity, gpu, &mut joints, &mut meshes, &mut bindposes, &mesh.0,
                 (&model, &item, draw.0),
-                (activity, t),
+                (activity, sample_time(t)),
             );
         }
     }
@@ -3358,6 +3372,23 @@ mod tests {
         // Facing +X keeps the model's +X forward.
         assert!((k.facing * Vec3::X - Vec3::X).length() < 1e-5);
     }
+    #[test]
+    fn airborne_pose_tracks_ascent_apex_and_fall_without_affecting_other_modes() {
+        let mut ai = AiSpecial::new(SpecialClass::Hunter);
+        assert_eq!(ai.airborne_pose(), None);
+        ai.mode = Mode::Airborne(Vec3::ZERO);
+        ai.velocity = Vec3::new(0., 750., 0.) * UNIT;
+        assert_eq!(ai.airborne_pose(), Some((0., 0.02)));
+        ai.velocity = Vec3::new(150., 0., 200.) * UNIT;
+        let (vertical, horizontal) = ai.airborne_pose().unwrap();
+        assert_eq!(vertical, 0.5);
+        assert!((horizontal - 0.5).abs() < 1e-6);
+        ai.velocity = Vec3::new(0., -350., -600.) * UNIT;
+        assert_eq!(ai.airborne_pose(), Some((1., 1.)));
+        ai.class = SpecialClass::Jockey;
+        assert_eq!(ai.airborne_pose(), None);
+    }
+
     #[test]
     fn activities_follow_the_mode() {
         let mut ai = AiSpecial::new(SpecialClass::Hunter);

@@ -42,6 +42,8 @@ pub struct Collision {
     brushes: Vec<Brush>,
     terrain: Vec<[Vec3; 3]>,
     native: Option<std::sync::Arc<std::sync::Mutex<l4d2r_game_core::trace::Tracer>>>,
+    // Model-space geometry for map props which can acquire a parent at runtime.
+    dynamic_geometry: std::sync::Arc<std::collections::HashMap<usize, l4d2r_game_core::trace::ColliderShape>>,
     movement_team: u8,
     clip_filters: std::sync::Arc<std::sync::Mutex<[std::collections::HashSet<usize>; 5]>>,
     checkpoints: std::sync::Arc<Vec<l4d2_formats::nav::NavArea>>,
@@ -85,6 +87,9 @@ pub fn collider_move_is_relevant(
             )
         } else {
             e.me.classname.starts_with("prop_physics") || matches!(e.kind, Kind::Door(_))
+                || (matches!(e.me.classname.as_str(), "prop_dynamic" | "prop_dynamic_override")
+                    && (e.parent.is_some() || world.changed_parent(id))
+                    && e.collision_active())
         };
         if !collider {
             return false;
@@ -117,6 +122,7 @@ impl Collision {
         let mut view = if self.native.is_some() {
             Self {
                 native: self.native.clone(),
+                dynamic_geometry: self.dynamic_geometry.clone(),
                 clip_filters: self.clip_filters.clone(),
                 contact_surfaces: self.contact_surfaces.clone(),
                 checkpoints: self.checkpoints.clone(),
@@ -216,6 +222,7 @@ impl Collision {
                 ))),
                 clip_filters: self.clip_filters.clone(),
                 contact_surfaces: self.contact_surfaces.clone(),
+                dynamic_geometry: self.dynamic_geometry.clone(),
                 ..default()
             }
         } else {
@@ -539,6 +546,22 @@ impl Collision {
         };
         let mapents = mapents::collect(&logic.world.bsp);
         let obbs = propcol::build_obbs(&logic.world.bsp, &mapents, &mut bounds, &mut physics);
+        use l4d2r_game_core::trace::ColliderShape;
+        use l4d2r_math::Mat4;
+        self.dynamic_geometry = std::sync::Arc::new(obbs.iter().filter_map(|o| {
+            let e = mapents.get(o.owner)?;
+            if !matches!(e.classname.as_str(), "prop_dynamic" | "prop_dynamic_override") {
+                return None;
+            }
+            let geometry = if let Some(shape) = &o.shape {
+                ColliderShape::Convexes { shape: shape.clone(), matrix: Mat4::IDENTITY, contents: o.contents }
+            } else {
+                let center = o.rot.transpose() * (o.center - e.origin);
+                ColliderShape::OrientedBox { mins: center - o.half, maxs: center + o.half,
+                    matrix: Mat4::IDENTITY, contents: o.contents }
+            };
+            Some((o.owner, geometry))
+        }).collect());
         println!(
             "l4d2r physics: {} prop collision instances (native PHY where available)",
             obbs.len()
@@ -599,6 +622,7 @@ impl Collision {
                 }
             }
         };
+        let moving = |id: usize| logic.world.ents[id].parent.is_some() || logic.world.changed_parent(id);
         let colliders = logic
             .world
             .ents
@@ -619,11 +643,53 @@ impl Collision {
                 let model = if let Some(model) = e.me.brush {
                     model
                 } else {
+                    let dynamic = matches!(e.me.classname.as_str(), "prop_dynamic" | "prop_dynamic_override");
+                    let runtime = dynamic && id >= logic.world.bsp.entities.len();
+                    if dynamic && !runtime && moving(id) {
+                        // Use the original model-space geometry even for a prop that
+                        // had no parent (and thus no live bounds) at map load.
+                        if let Some(original) = self.dynamic_geometry.get(&id) {
+                            let mut shape = original.clone();
+                            let world = logic.world.world_matrix(id);
+                            match &mut shape {
+                                ColliderShape::Convexes { matrix, .. } => {
+                                    *matrix = world * logic.prop_collision_pose.get(&id).copied()
+                                        .unwrap_or(l4d2r_math::Mat4::IDENTITY);
+                                }
+                                ColliderShape::OrientedBox { matrix, .. } => {
+                                    *matrix = if e.me.kv_i32("solid") == Some(2) {
+                                        l4d2r_math::Mat4::from_translation(world.w_axis.truncate())
+                                    } else { world };
+                                }
+                                _ => unreachable!(),
+                            }
+                            return Some((id, Collider { shape, active: e.collision_active() }));
+                        }
+                        if e.me.kv_i32("solid").unwrap_or(6) == 6 && !logic.prop_shapes.contains_key(&id) {
+                            return None;
+                        }
+                    }
+                    if dynamic && matches!(e.me.kv_i32("solid"), Some(2 | 3)) {
+                        // Static placements already have an owned box. Moving
+                        // and newly spawned props need the current transform.
+                        if !moving(id) && !runtime { return None; }
+                        let (mins, maxs) = *logic.prop_bounds.get(&id)?;
+                        let scale = e.me.kv_f32("modelscale").unwrap_or(1.);
+                        let mut matrix = logic.world.world_matrix(id);
+                        if e.me.kv_i32("solid") == Some(2) {
+                            matrix = l4d2r_math::Mat4::from_translation(matrix.w_axis.truncate());
+                        }
+                        return Some((id, Collider {
+                            shape: ColliderShape::OrientedBox { mins: mins * scale, maxs: maxs * scale, matrix, contents: CONTENTS_SOLID },
+                            active: e.collision_active(),
+                        }));
+                    }
                     if e.me.classname.starts_with("prop_physics")
+                        || (runtime && logic.prop_shapes.contains_key(&id))
                         || logic.prop_collision_pose.contains_key(&id)
                         || matches!(e.kind, Kind::CarAlarm { .. })
                         || (e.me.classname == "prop_car_glass" && logic.prop_shapes.contains_key(&id))
-                        || (e.parent.is_some() && e.me.classname.starts_with("prop_dynamic")) {
+                        || (dynamic && moving(id)) {
                         let (mins, maxs) = *logic.prop_bounds.get(&id)?;
                         let debris = retail_nonblocking_clutter(&e.me)
                             || e.me.classname.starts_with("prop_physics") && (e.me.spawnflags() & 4 != 0
@@ -641,8 +707,7 @@ impl Collision {
                                         CONTENTS_SOLID
                                     },
                                 ),
-                                active: e.alive && e.me.kv_i32("solid") != Some(0)
-                                    && !matches!(e.kind, Kind::Brush { enabled: false, .. } | Kind::Brush { solid: false, .. }),
+                                active: e.collision_active(),
                             },
                         ));
                     }
@@ -670,17 +735,10 @@ impl Collision {
                 ) {
                     return None;
                 }
-                let active = e.alive
-                    && match &e.kind {
-                        Kind::Brush { enabled, solid } => {
-                            *enabled && *solid && e.me.kv_i32("solidity") != Some(1)
-                        }
-                        Kind::Door(d) => !d.passable,
-                        _ => e.me.kv_i32("solid") != Some(0),
-                    };
+                let active = e.collision_active();
                 let matrix = logic.world.world_matrix(id);
                 let angles = e.me.angles;
-                let rotating = matches!(&e.kind,Kind::Door(d) if d.rotating)
+                let rotating = moving(id) || matches!(&e.kind,Kind::Door(d) if d.rotating)
                     || angles.length_squared() > 0.001;
                 // Rotated brush models keep their real brushes: an oriented
                 // box around them turned the mall's sloped escalator ramps
@@ -702,12 +760,8 @@ impl Collision {
         // Template props otherwise leave invisible collision in campaign maps.
         tracer.sync_obb_owner_activity(|id| {
             logic.world.ents.get(id).is_some_and(|e| {
-                e.alive
-                    && e.me.kv_i32("solid") != Some(0)
-                    && !matches!(
-                        e.kind,
-                        Kind::Brush { enabled: false, .. } | Kind::Brush { solid: false, .. }
-                    )
+                let moving_box = moving(id) && self.dynamic_geometry.contains_key(&id);
+                !moving_box && e.collision_active()
             })
         });
     }
@@ -2043,9 +2097,7 @@ mod tests {
         };
         let root =
             std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
-        if !root.exists() {
-            return;
-        }
+        assert!(root.exists(), "missing retail fixture for owned collision boxes");
         let mut logic =
             crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), true).unwrap();
         let owner = 0;
@@ -2081,10 +2133,55 @@ mod tests {
         logic.world.ents[owner].alive = true;
         collision.sync_entities(&logic);
         assert!(collision.trace(start, end, Vec3::ZERO).fraction < 1.);
-        logic.world.ents[owner].kind = Kind::Brush {
-            enabled: false,
-            solid: true,
-        };
+        logic.world.input(owner, "Disable", "", None, None);
+        collision.sync_entities(&logic);
+        assert!(collision.trace(start, end, Vec3::ZERO).fraction < 1.);
+        logic.world.input(owner, "DisableCollision", "", None, None);
+        collision.sync_entities(&logic);
+        assert_eq!(collision.trace(start, end, Vec3::ZERO).fraction, 1.);
+        logic.world.input(owner, "Enable", "", None, None);
+        collision.sync_entities(&logic);
+        assert_eq!(collision.trace(start, end, Vec3::ZERO).fraction, 1.);
+        logic.world.input(owner, "EnableCollision", "", None, None);
+        collision.sync_entities(&logic);
+        assert!(collision.trace(start, end, Vec3::ZERO).fraction < 1.);
+
+        // Parenting a map prop moves its only blocking shape. Detaching must
+        // keep that shape at the last world position even as the parent moves.
+        let mut collision = collision;
+        logic.world.ents[owner].me.origin = center;
+        logic.world.ents[owner].me.angles = l4d2r_math::Vec3::ZERO;
+        let extent = l4d2r_math::Vec3::splat(16.);
+        std::sync::Arc::make_mut(&mut collision.dynamic_geometry).insert(owner,
+            l4d2r_game_core::trace::ColliderShape::OrientedBox {
+                mins: -extent, maxs: extent, matrix: l4d2r_math::Mat4::IDENTITY, contents: CONTENTS_SOLID,
+            });
+        let lift = logic.world.create_entity("info_target", &[], center, l4d2r_math::Vec3::ZERO, None);
+        logic.world.input(owner, "SetParent", "!activator", Some(lift), None);
+        logic.world.ents[lift].me.origin.z += 80.;
+        let offset = Vec3::from_array(crate::binary::source_position([0., 0., 80.]));
+        for detach in [false, true] {
+            if detach {
+                logic.world.input(owner, "ClearParent", "", None, None);
+                logic.world.ents[lift].me.origin.z += 80.;
+            }
+            collision.sync_entities(&logic);
+            assert_eq!(collision.trace(start, end, Vec3::ZERO).fraction, 1.);
+            assert!(collision.trace(start + offset, end + offset, Vec3::ZERO).fraction < 1.);
+        }
+
+        // A created model has no initial BSP box. Exercise its live collider
+        // on the same ray after deactivating the original owner.
+        logic.world.ents[owner].alive = false;
+        let spawned = logic.world.create_entity("prop_dynamic",
+            &[("solid".into(), "2".into()), ("StartDisabled".into(), "1".into())],
+            center, l4d2r_math::Vec3::new(0., 90., 0.), Some("models/test.mdl".into()));
+        let half = l4d2r_math::Vec3::new(10., 2., 3.);
+        logic.prop_bounds.insert(spawned, (-half, half));
+        collision.sync_entities(&logic);
+        let hit = collision.trace(start, end, Vec3::ZERO);
+        assert!((hit.fraction - 0.45).abs() < 0.001, "world-aligned hit {}", hit.fraction);
+        logic.world.input(spawned, "DisableCollision", "", None, None);
         collision.sync_entities(&logic);
         assert_eq!(collision.trace(start, end, Vec3::ZERO).fraction, 1.);
     }

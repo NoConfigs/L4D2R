@@ -1219,6 +1219,7 @@ struct BodyMouth(Option<Vec3>);
 fn world_model(
     mut commands: Commands,
     state: Res<Match>,
+    map_clock: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     smoker: Res<Smoker>,
     squad: Res<Squad>,
     body: Single<&Body>,
@@ -1230,6 +1231,7 @@ fn world_model(
     mut clock: Local<(f32, &'static str)>,
     mut mouth: ResMut<BodyMouth>,
 ) {
+    let sample_time = crate::l4d2r_animation::scripted_clock(map_clock.as_deref(), state.elapsed);
     mouth.0 = None;
     if !(state.infected_third_person() && state.special_class == SpecialClass::Smoker) {
         for (entity, ..) in &draws {
@@ -1255,7 +1257,7 @@ fn world_model(
     let transform = Transform::from_translation(body.feet)
         .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2));
     mouth.0 = library
-        .scripted_attachment(MODEL, label, clock.0, "smoker_mouth")
+        .scripted_attachment(MODEL, label, sample_time(clock.0), "smoker_mouth")
         .map(|local| transform.transform_point(local));
     if draws.is_empty() {
         if let Some(parts) = models.0.get(&(MODEL.into(), 0, 0)) {
@@ -1266,7 +1268,7 @@ fn world_model(
                 let Some(mut owned) = meshes.get(mesh).cloned() else {
                     continue;
                 };
-                library.scripted(MODEL, index, label, clock.0, &mut owned);
+                library.scripted(MODEL, index, label, sample_time(clock.0), &mut owned);
                 commands.spawn((
                     SmokerDraw(index),
                     Mesh3d(meshes.add(owned)),
@@ -1283,7 +1285,7 @@ fn world_model(
         *location = transform;
         if !state.paused {
             if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-                library.scripted(MODEL, draw.0, label, clock.0, &mut mesh);
+                library.scripted(MODEL, draw.0, label, sample_time(clock.0), &mut mesh);
             }
         }
     }

@@ -4507,6 +4507,9 @@ fn director(
         }
     }
     flush_vscript_commands(native, cinematic.as_deref_mut(), &mut audio);
+    if let Some(logic) = cinematic.as_deref_mut() {
+        if logic.prepare_runtime_geometry() { c.sync_entities(logic); }
+    }
     // A dead infected player (e.g. an exploded Boomer awaiting respawn) does
     // not stop the survivors' Director.
     drop(_dir0);
@@ -4604,6 +4607,9 @@ fn director(
         }
     }
     flush_vscript_commands(native, cinematic.as_deref_mut(), &mut audio);
+    if let Some(logic) = cinematic.as_deref_mut() {
+        if logic.prepare_runtime_geometry() { c.sync_entities(logic); }
+    }
     // Online guests spawn nothing: the host's game runs the horde
     // (net_infected).
     drop(_dir2);
