@@ -286,6 +286,28 @@ fn touch_slider(
     }
 }
 
+fn slider_hit(local: Vec2) -> bool {
+    local.x.abs() <= 0.5 && local.y.abs() <= TALL / (2. * BAR.1)
+}
+
+/// Return the owner for this frame, including the final release sample.
+/// A press and release can both arrive before the next update.
+fn mouse_slider(
+    capture: &mut Option<u8>,
+    mouse: &ButtonInput<MouseButton>,
+    hit: impl FnOnce() -> Option<u8>,
+) -> Option<u8> {
+    if mouse.just_pressed(MouseButton::Left) {
+        *capture = hit();
+    }
+    if mouse.pressed(MouseButton::Left) {
+        *capture
+    } else {
+        let owner = capture.take();
+        owner.filter(|_| mouse.just_released(MouseButton::Left))
+    }
+}
+
 /// Sliders respond to mouse, touch or keyboard while the audio page is open.
 pub(crate) fn sliders(
     frontend: Res<Frontend>,
@@ -320,8 +342,7 @@ pub(crate) fn sliders(
                 let local = node.normalize_point(*transform, physical)?;
                 // The visible 10px bar is thin on a phone. Use its full
                 // row height as the touch target without changing its look.
-                let in_bar = local.x.abs() <= 0.5 && local.y.abs() <= TALL / (2. * BAR.1);
-                (active.is_some() || in_bar).then_some((bar.0, local.x))
+                (active.is_some() || slider_hit(local)).then_some((bar.0, local.x))
             })
         });
         if let Some((slider, value)) = result {
@@ -329,20 +350,38 @@ pub(crate) fn sliders(
             touch_owned_frame = true;
         }
     }
-    if touch_owned_frame || !mouse.pressed(MouseButton::Left) {
+    if touch_owned_frame {
         *dragging = None;
-    }
-    if !touch_owned_frame {
-        let cursor = windows.iter().next().and_then(|w| w.physical_cursor_position());
-        for (bar, interaction, node, transform, _) in &bars {
-            if *interaction == Interaction::Pressed && mouse.just_pressed(MouseButton::Left) {
-                *dragging = Some(bar.0);
+    } else {
+        let window = windows.iter().find(|w| w.focused);
+        let cursor = window.and_then(|w| w.physical_cursor_position());
+        let active = mouse_slider(&mut dragging, &mouse, || {
+            let point = cursor?;
+            bars.iter().find_map(|(bar, interaction, node, transform, visible)| {
+                if !visible.get() {
+                    return None;
+                }
+                let local = node.normalize_point(*transform, point)?;
+                // Allow the part of the row above and below the thin track,
+                // but never start a drag on a label or through an overlay.
+                let pressed = *interaction == Interaction::Pressed || rows.iter().any(|(action, state)| {
+                    matches!(action.0, ButtonAction::AudioSlider(id) if id == bar.0)
+                        && *state == Interaction::Pressed
+                });
+                (pressed && slider_hit(local)).then_some(bar.0)
+            })
+        });
+        if let (Some(id), Some(point)) = (active, cursor) {
+            for (bar, _, node, transform, visible) in &bars {
+                if bar.0 == id && visible.get()
+                    && let Some(local) = node.normalize_point(*transform, point)
+                {
+                    changed |= settings.set_slider(id, volume_fraction(local.x));
+                    break;
+                }
             }
-            if *dragging != Some(bar.0) {
-                continue;
-            }
-            let Some(local) = cursor.and_then(|p| node.normalize_point(*transform, p)) else { continue };
-            changed |= settings.set_slider(bar.0, volume_fraction(local.x));
+        } else if window.is_none() {
+            *dragging = None;
         }
     }
     let step = if keys.just_pressed(KeyCode::ArrowRight) {
@@ -368,6 +407,37 @@ pub(crate) fn sliders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_keeps_original_channel_through_release() {
+        let mut mouse = ButtonInput::default();
+        let mut capture = None;
+        for id in [0, 1] {
+            mouse.press(MouseButton::Left);
+            assert_eq!(mouse_slider(&mut capture, &mouse, || Some(id)), Some(id));
+            mouse.clear();
+            assert_eq!(mouse_slider(&mut capture, &mouse, || unreachable!()), Some(id));
+            mouse.release(MouseButton::Left);
+            assert_eq!(mouse_slider(&mut capture, &mouse, || unreachable!()), Some(id));
+            assert_eq!(capture, None);
+            mouse.clear();
+            assert_eq!(mouse_slider(&mut capture, &mouse, || unreachable!()), None);
+        }
+    }
+
+    #[test]
+    fn quick_click_samples_once_and_respects_bar_bounds() {
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        let mut capture = None;
+        assert_eq!(mouse_slider(&mut capture, &mouse, || Some(1)), Some(1));
+        assert_eq!(capture, None);
+        assert!(slider_hit(Vec2::new(-0.5, 1.0)));
+        assert!(slider_hit(Vec2::new(0.5, -1.0)));
+        assert!(!slider_hit(Vec2::new(-0.51, 0.)));
+        assert!(!slider_hit(Vec2::new(0., 1.2)));
+    }
 
     fn event(phase: TouchPhase, id: u64, window: Entity) -> TouchInput {
         TouchInput { phase, id, window, position: Vec2::ZERO, force: None }
