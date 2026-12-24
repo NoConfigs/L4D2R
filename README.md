@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Left 4 Dead 2, rebuilt from scratch in Rust, for PC and iPhone.</b><br>
-  <sub>Early testing · about 72% of the way to matching the original game</sub>
+  <sub>Early testing · development progress updated 24 December 2026</sub>
 </p>
 
 ---
@@ -26,21 +26,31 @@ Because the engine is new, the game also runs where Left 4 Dead 2 never did. The
 
 ## Progress
 
-| Area | Progress | |
-| --- | --- | --- |
-| Director (pacing, hordes, specials, bosses, finales) | 85% | `████████░░` |
-| Audio (sound, reverb, music, dialogue) | 82% | `████████░░` |
-| Engine core (maps, assets, collision, map logic) | 80% | `████████░░` |
-| Survivors (movement, weapons, items, bots) | 77% | `███████░░░` |
-| Menus and HUD | 69% | `██████░░░░` |
-| Rendering (lighting, particles, gore, glows) | 61% | `██████░░░░` |
-| Game modes (campaign, survival, versus, scavenge) | 69% | `███████░░░` |
-| Infected (commons, specials, Tank, Witch) | 56% | `█████░░░░░` |
-| Physics (props, ragdolls) | 50% | `█████░░░░░` |
-| Multiplayer | 50% | `█████░░░░░` |
-| **Overall** | **≈72%** | `███████░░░` |
+**Last updated: 24 December 2026.** Source baseline: [`c5e3000`](../../commit/c5e3000e746633cc803d194faf8f22a759e31afa).
 
-Each system counts as matched (100%), working but approximate (50%) or missing (0%). The percentage measures closeness to the original, not playability. Most of the game is already playable from start to finish.
+The percentages below are the previous rough project-wide parity estimates, retained for continuity. The latest evidence is shown separately: targeted tests demonstrate progress in particular behaviours, not an exact increase in whole-game parity. A fresh system-by-system audit is needed to recalculate the percentages.
+
+| Area | Previous estimate | | Latest status |
+| --- | --- | --- | --- |
+| Director (pacing, hordes, specials, bosses, finales) | 85% | `████████░░` | Existing pacing and finale support; broader retail scenarios remain unverified. |
+| Audio (sound, reverb, music, dialogue) | 82% | `████████░░` | Existing playback and mixing; cue timing needs further retail comparisons. |
+| Engine core (maps, assets, collision, map logic) | 80% | `████████░░` | Runtime entity initialization, animated attachments, collision independent of visibility, template spawning and map restart cleanup improved. |
+| Survivors (movement, weapons, items, bots) | 77% | `███████░░░` | Player/bot firearm penetration, explosive rounds, melee/shoves, chainsaw contacts and water-level checks improved. |
+| Menus and HUD | 69% | `██████░░░░` | Audio-slider touch/mouse interaction fixes on main; iPhone retest needed. |
+| Rendering (lighting, particles, gore, glows) | 61% | `██████░░░░` | Model pose and attachment updates; broader visual parity remains open. |
+| Game modes (campaign, survival, versus, scavenge) | 69% | `███████░░░` | Prop damage and force restrictions respect inactive Survival rounds; broader mode parity remains open. |
+| Infected (commons, specials, Tank, Witch) | 56% | `█████░░░░░` | Posture-specific collision hulls, explosive hit handling and local Charger victim timing improved. |
+| Physics (props, ragdolls) | 50% | `█████░░░░░` | Runtime physics initialization, mass/force rules, motion thresholds, damage profiles and collision tracing improved; full IVP integration still pending. |
+| Multiplayer | 50% | `█████░░░░░` | Existing PC/iPhone LAN support and Xbox System Link development; end-to-end Xbox interoperability still unverified. |
+| **Overall (historical estimate)** | **≈72%** | `███████░░░` | **New parity work landed; exact overall percentage not remeasured.** |
+
+### Latest development milestone
+
+- **23 December:** 56 focused tests passed for runtime entities, animation/bone attachment and collision changes. Windows build validated the Hotel map with all 2,251 prop instances and no diagnostics.
+- **24 December:** 240 selected gameplay tests passed with zero failures. Changes include model-derived prop health and damage/force filters, improved prop movement initialization and contact tracing, weapon-specific hit forces, bullet penetration, explosive damage absorption and shielding, and water checks.
+- **Charger animation:** a shared pound-cycle clock keeps the locally controlled Charger's pinned victim in phase across loop boundaries. Regression test passed; live pin/release/repin retest remains outstanding.
+- **Build status:** the latest source is on main. The current source-triggered [iOS workflow #112](../../actions/runs/51627323333) is separate from the earlier Windows playable build. No claim of a new playable Windows release or live retail/iPhone/Xbox verification for this latest source milestone.
+- **Next:** complete and validate the friendly-fire follow-up, profile gameplay and prop trajectories, and continue retail comparisons for animations, AI, physics, rendering and multiplayer.
 
 ### Done
 
