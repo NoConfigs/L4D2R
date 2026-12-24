@@ -112,6 +112,18 @@ pub fn angle_matrix(angles: Vec3) -> Mat4 {
         * Mat4::from_rotation_x(angles.z.to_radians())
 }
 
+/// Source MatrixAngles / MatrixToAngles, including the near-vertical branch.
+pub fn matrix_angles(m: Mat4) -> Vec3 {
+    let (f, l) = (m.x_axis, m.y_axis);
+    let xy = (f.x * f.x + f.y * f.y).sqrt();
+    let (yaw, roll) = if xy > 0.001 {
+        (f.y.atan2(f.x), l.z.atan2(m.z_axis.z))
+    } else {
+        ((-l.x).atan2(l.y), 0.)
+    };
+    Vec3::new((-f.z).atan2(xy).to_degrees(), yaw.to_degrees(), roll.to_degrees())
+}
+
 pub fn entity_matrix(origin: Vec3, angles: Vec3) -> Mat4 {
     Mat4::from_translation(origin) * angle_matrix(angles)
 }

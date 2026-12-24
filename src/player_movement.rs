@@ -91,9 +91,7 @@ pub fn wade_speed(player_zombies: bool) -> f32 {
 /// `CGameMovement::CheckWater` at WL_Feet: water or slime one unit above the
 /// feet at the hull's centre (the same point when incapacitated).
 pub(crate) fn feet_in_water(collision: &crate::collision::Collision, feet: Vec3) -> bool {
-    const MASK_WATER: u32 = 0x10 | 0x20; // CONTENTS_SLIME | CONTENTS_WATER
-    let point = [feet.x / UNIT, -feet.z / UNIT, feet.y / UNIT + 1.];
-    collision.source_point_contents(point, MASK_WATER) & MASK_WATER != 0
+    collision.world_water(feet + Vec3::Y * UNIT)
 }
 /// The wade speed for a survivor standing at `feet`, if water reaches them.
 pub(crate) fn wading(collision: &crate::collision::Collision, feet: Vec3) -> Option<f32> {

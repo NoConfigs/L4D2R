@@ -82,15 +82,10 @@ pub const DMG_DISMEMBER: u32 = 0x8000_0000;
 /// The owned ammo table (102cfef0) damage types by weapon class.
 pub fn bullet_damage_type(class: &str) -> u32 {
     match class {
-        "weapon_pistol_magnum" | "weapon_rifle" | "weapon_rifle_ak47" | "weapon_rifle_desert"
-        | "weapon_rifle_sg552" | "weapon_hunting_rifle" | "weapon_sniper_military"
-        | "weapon_sniper_scout" | "weapon_sniper_awp" => DMG_DISMEMBER | DMG_BULLET,
-        "weapon_pumpshotgun" | "weapon_shotgun_chrome" | "weapon_autoshotgun"
-        | "weapon_shotgun_spas" => DMG_DISMEMBER | DMG_BUCKSHOT | DMG_BULLET,
-        "weapon_rifle_m60" | "prop_minigun" | "prop_minigun_l4d1" | "prop_mounted_machine_gun" => {
+        "prop_minigun" | "prop_minigun_l4d1" | "prop_mounted_machine_gun" => {
             DMG_DISMEMBER | DMG_EXPLOSIVE_BULLET | DMG_BULLET
         }
-        _ => DMG_BULLET,
+        _ => crate::ballistics::BulletAmmo::lookup(class).map_or(DMG_BULLET, |ammo| ammo.flags),
     }
 }
 fn compass(name: &str) -> Option<u8> {
@@ -397,17 +392,9 @@ impl Hit {
 /// wound scaling and conversion to metres happen once when queuing a fragment.
 /// This is per pellet, independent of range falloff and health damage.
 pub(crate) fn bullet_damage_force_source(class: &str, direction: Vec3) -> Option<Vec3> {
-    let ammo_force = match class {
-        "weapon_smg" | "weapon_smg_silenced" | "weapon_smg_mp5" => 2000.,
-        "weapon_pumpshotgun" | "weapon_shotgun_chrome" | "weapon_autoshotgun"
-            | "weapon_shotgun_spas" => 800.,
-        "weapon_pistol" | "weapon_pistol_dual" | "weapon_pistol_magnum"
-            | "weapon_rifle" | "weapon_rifle_ak47" | "weapon_rifle_desert"
-            | "weapon_rifle_sg552" | "weapon_rifle_m60" | "weapon_hunting_rifle"
-            | "weapon_sniper_military" | "weapon_sniper_scout" | "weapon_sniper_awp" => 2400.,
-        _ => return None,
-    };
-    direction.try_normalize().filter(|v| v.is_finite()).map(|v| v * ammo_force * 0.4)
+    let ammo = crate::ballistics::BulletAmmo::lookup(class)?;
+    let force = ammo.impact(direction, None).1;
+    (force.is_finite() && force != Vec3::ZERO).then_some(force)
 }
 #[derive(Component, Default)]
 pub struct Wounds(pub Vec<usize>);

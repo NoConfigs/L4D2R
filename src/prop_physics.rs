@@ -8,12 +8,15 @@ pub struct Props(
     pub HashMap<usize, Body>,
     f32,
     Vec<crate::physics_data::Surface>,
+    Option<crate::physics_data::Surfaces>,
 );
 #[derive(Clone)]
 pub struct Body {
     pub velocity: Vec3,
     angular: Vec3,
     pub asleep: bool,
+    first_wake_pending: bool,
+    force_threshold: f32,
     disabled: bool,
     pub mass: f32,
     supported_sleep: bool,
@@ -64,6 +67,12 @@ fn rattle(watch: &mut (Vec3, f32), at: Vec3, dt: f32) -> f32 {
     if watch.1 > GRACE { 0.9f32.powf(dt * 60.) } else { 1. }
 }
 impl Body {
+    fn starts_disabled(me: &l4d2r_game_core::mapents::MapEnt) -> bool {
+        me.spawnflags() & 8 != 0
+            || me.kv_i32("damagetoenablemotion").is_some_and(|v| v > 0)
+            || me.kv_f32("forcetoenablemotion").is_some_and(|v| v > 0.)
+    }
+
     pub(crate) fn launch_debris(&mut self, velocity: Vec3, angular: Vec3, disabled: bool) {
         self.velocity = velocity;
         self.angular = angular;
@@ -92,6 +101,89 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_crates_use_authored_physics_and_follow_motion_inputs() {
+        use l4d2r_math::Vec3 as SourceVec;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let model = "models/props_junk/wood_crate001a.mdl";
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let profile = crate::physics_data::Profile::load(&mut assets, model).unwrap();
+        let solid = &profile.solids[0];
+        let origin = SourceVec::new(10000., 10000., 500.);
+        let counter = logic.world.spawn_from_keyvalues("math_counter", vec![
+            ("targetname".into(), "crate_motion_events".into()), ("max".into(), "100".into()),
+        ]);
+        let event_count = |logic: &crate::l4d2r_cinematic::MapLogic| {
+            let l4d2r_game_core::entities::Kind::Counter { value, .. } = &logic.world.ents[counter].kind
+                else { panic!("expected crate event counter") };
+            *value
+        };
+        let sleeping = logic.world.spawn_from_keyvalues("prop_physics", vec![
+            ("model".into(), model.into()), ("origin".into(), "10000 10000 500".into()),
+            ("spawnflags".into(), "1".into()), ("massscale".into(), "2".into()),
+            ("inertiascale".into(), "0.001".into()),
+            ("OnAwakened".into(), "crate_motion_events,Add,1,0,-1".into()),
+        ]);
+        let fixed = logic.world.create_entity("prop_physics_override",
+            &[("spawnflags".into(), "8".into()),
+              ("OnMotionEnabled".into(), "crate_motion_events,Add,10,0,-1".into())],
+            origin + SourceVec::X * 256.,
+            SourceVec::ZERO, Some(model.into()));
+        assert!(logic.prepare_runtime_geometry());
+        let body = &logic.physics.0[&sleeping];
+        assert_eq!(body.mass, solid.mass * 2.);
+        assert_eq!(body.damping, solid.damping);
+        assert_eq!(body.angular_damping, solid.angular_damping);
+        let shape = &profile.geometry[solid.index];
+        let (center, inverse) = crate::mass_properties::from_phy(shape, body.mass,
+            (solid.inertia * 0.001).max(0.5), 0.1).unwrap();
+        assert_eq!(body.center, center);
+        assert_eq!(body.inverse_inertia, Vec3::new(inverse.x_axis.x, inverse.y_axis.y, inverse.z_axis.z));
+        assert_eq!(body.hulls.len(), shape.convexes.len());
+        let surface = crate::physics_data::Surfaces::load(&mut assets).unwrap().get(&solid.surface);
+        assert_eq!(body.surface.friction, surface.friction);
+        assert_eq!(body.surface.elasticity, surface.elasticity);
+        assert!(body.asleep && logic.physics.0[&fixed].disabled);
+        collision.sync_entities(&logic);
+        let step = |logic: &mut crate::l4d2r_cinematic::MapLogic| {
+            if logic.physics.tick(&mut logic.world, &logic.prop_bounds, &collision, 1. / 60.) {
+                collision.sync_entities(logic);
+            }
+        };
+        logic.physics.impulse(fixed, Vec3::X, solid.mass, Vec3::ZERO);
+        step(&mut logic);
+        assert_eq!(logic.world.ents[sleeping].me.origin, origin);
+        assert_eq!(logic.physics.0[&fixed].velocity, Vec3::ZERO);
+        logic.world.flush_io();
+        assert_eq!(event_count(&logic), 0.);
+        logic.world.input(sleeping, "Wake", "", None, None);
+        logic.world.input(fixed, "EnableMotion", "", None, None);
+        step(&mut logic);
+        logic.world.flush_io();
+        assert_eq!(event_count(&logic), 11.);
+        assert_eq!(logic.world.ents[sleeping].me.spawnflags() & 1, 0);
+        for id in [sleeping, fixed] {
+            assert!(logic.world.ents[id].me.origin.z < origin.z);
+            assert!(logic.physics.0[&id].velocity.y < 0.);
+        }
+        logic.physics.impulse(sleeping, Vec3::X, 2. * solid.mass, Vec3::ZERO);
+        assert!((logic.physics.0[&sleeping].velocity.x - 1.).abs() < 1e-6);
+        logic.world.input(sleeping, "Sleep", "", None, None);
+        step(&mut logic);
+        assert!(logic.physics.0[&sleeping].asleep);
+        assert_eq!(logic.physics.0[&sleeping].velocity, Vec3::ZERO);
+        logic.world.input(sleeping, "Wake", "", None, None);
+        logic.world.input(fixed, "EnableMotion", "", None, None);
+        step(&mut logic);
+        logic.world.flush_io();
+        assert_eq!(event_count(&logic), 21., "only EnableMotion repeats");
+        logic.restart();
+        assert!(!logic.physics.0.contains_key(&sleeping));
+        assert!(!logic.physics.0.contains_key(&fixed));
+    }
     #[test]
     fn rattling_debris_loses_speed_only_after_staying_near_one_spot() {
         let mut watch = (Vec3::ZERO, 0.);
@@ -763,7 +855,7 @@ mod tests {
                     Body {
                         velocity: Vec3::ZERO,
                         angular: Vec3::ZERO,
-                        asleep: false,
+                        asleep: false, first_wake_pending: false, force_threshold: 0.,
                         disabled: false,
                         mass: 10.,
                         supported_sleep: false,
@@ -794,8 +886,530 @@ mod tests {
                 )
             })
             .collect();
-        (world, Props(bodies, 0., Vec::new()), bounds)
+        (world, Props(bodies, 0., Vec::new(), None), bounds)
     }
+    #[test]
+    fn installed_mall_mannequin_releases_its_torso_via_map_io() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root,
+            &root.join("left4dead2/maps/c1m3_mall.bsp"), false).unwrap();
+        let template = logic.world.find("@template_mannequin1")[0];
+        logic.world.input(template, "ForceSpawn", "", None, None);
+        logic.world.flush_io();
+        let base = logic.world.find_hammer_id("1523578")[0];
+        // The shared targetname resolves to a sleeping leg and a motion-
+        // disabled torso. Their order in the entity lump is not anatomical.
+        let leg = logic.world.find_hammer_id("1523582")[0];
+        let torso = logic.world.find_hammer_id("1523588")[0];
+        let targets = logic.world.find(&logic.world.ents[torso].me.targetname);
+        assert!(targets.contains(&leg) && targets.contains(&torso));
+        assert!(logic.physics.0[&leg].asleep && !logic.physics.0[&leg].disabled);
+        assert_eq!(logic.world.ents[base].me.kv_i32("damagetoenablemotion"), Some(100));
+        assert_eq!(logic.physics.0[&base].force_threshold, 1500.);
+        assert!(logic.physics.0[&base].disabled && logic.physics.0[&torso].disabled);
+        logic.physics.damage_hit(&mut logic.world,
+            PropHit { id: base, impulse: Vec3::X * (1501. * crate::collision::UNIT), offset: Vec3::ZERO },
+            1., l4d2r_game_core::entities::DamageKind::Bullet, false);
+        assert!(!logic.physics.0[&base].disabled);
+        assert_eq!(logic.physics.0[&base].force_threshold, 0.);
+        logic.world.flush_io();
+        logic.physics.tick(&mut logic.world, &logic.prop_bounds, &crate::collision::Collision::default(), 0.);
+        assert!(!logic.physics.0[&torso].disabled);
+        assert!(!logic.physics.0[&leg].asleep && !logic.physics.0[&torso].asleep);
+        logic.restart();
+        assert!(logic.physics.0[&leg].asleep && !logic.physics.0[&leg].disabled);
+        assert!(logic.physics.0[&base].disabled && logic.physics.0[&torso].disabled);
+        assert_eq!(logic.physics.0[&base].force_threshold, 1500.);
+    }
+
+    #[test]
+    fn firearm_script_gain_and_buckshot_impacts() {
+        use crate::collision::UNIT;
+        use crate::game_state::Weapon;
+        use crate::upgrades::Kind::Explosive;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let rifle = Weapon::load(&mut assets, "weapon_rifle").unwrap();
+        assert_eq!(rifle.gain_range, 1500.);
+        for (inches, gain) in [(1500., 1.), (2250., 0.5), (3000., 0.)] {
+            let expected = 33. * 0.97_f32.powf(inches / 500.) * gain;
+            assert!((rifle.damage_at(inches * UNIT) - expected).abs() < 0.0001);
+        }
+        for (class, slug) in [("weapon_pumpshotgun", 250.), ("weapon_shotgun_chrome", 248.),
+            ("weapon_autoshotgun", 253.), ("weapon_shotgun_spas", 252.)] {
+            let gun = Weapon::load(&mut assets, class).unwrap();
+            assert!(gun.buckshot());
+            assert_eq!(gun.direct_damage(0., Some(Explosive)), slug);
+        }
+        let mut gun = Weapon::load(&mut assets, "weapon_pumpshotgun").unwrap();
+        gun.range_modifier = 1.;
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let id = logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+            ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+            ("origin".into(), "10000 10000 500".into()), ("health".into(), "5000".into()),
+        ]);
+        assert!(logic.prepare_runtime_geometry());
+        collision.sync_entities(&logic);
+        let eye = logic.physics.center_world(id, &logic.world).unwrap() - Vec3::X * 3.;
+        use crate::bullet_penetration::{Target, walk, world_wall};
+        let walls = || world_wall(&collision, eye, Vec3::X, gun.range);
+        let path = walk::<()>(gun.penetration, gun.range, vec![], walls());
+        let [contact] = path.contacts.as_slice() else { panic!("expected a single crate contact") };
+        assert_eq!(contact.0, id);
+        let blocker = Target { distance: contact.1 / 2., tank: true, absorbs: false, value: () };
+        assert!(walk(gun.penetration, gun.range, vec![blocker], walls()).contacts.is_empty());
+        assert_eq!(logic.world.durability[&id].health, 5000.);
+        logic.mode = crate::bsp::MapMode::Survival;
+        let mut round = crate::survival::Round::default();
+        for (started, mass, upgrade, health, force) in [
+            (None, 400., None, 4975., 0.),
+            (Some(1.), 401., None, 4950., 0.),
+            (Some(1.), 400., None, 4925., 320.),
+            (Some(1.), 400., Some(Explosive), 4675., 3200.),
+        ] {
+            round.started = started;
+            logic.physics.0.get_mut(&id).unwrap().mass = mass;
+            let before = logic.physics.0[&id].velocity;
+            assert_eq!(logic.firearm_map_hit(eye, Vec3::X, *contact, &gun, upgrade, &collision,
+                Some(&round), true), Some(id));
+            assert_eq!(logic.world.durability[&id].health, health);
+            let delta = logic.physics.0[&id].velocity - before;
+            assert!((delta - Vec3::X * (force * UNIT / mass)).length() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn runtime_crate_shot_releases_at_post_damage_health_and_transfers_the_hit() {
+        use l4d2r_game_core::entities::DamageKind;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let id = logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+            ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+            ("origin".into(), "10000 10000 500".into()), ("health".into(), "100".into()),
+            ("damagetoenablemotion".into(), "90".into()),
+            ("nodamageforces".into(), "1".into()),
+        ]);
+        assert!(logic.prepare_runtime_geometry());
+        collision.sync_entities(&logic);
+        assert!(logic.physics.0[&id].disabled);
+        let center = logic.physics.center_world(id, &logic.world).unwrap();
+        let eye = center - Vec3::X * 3.;
+        let impulse = crate::ballistics::BulletAmmo::lookup("weapon_pistol").unwrap()
+            .impact(Vec3::X, None).1.x * crate::collision::UNIT;
+        // The installed crate halves bullets, even on an override. At
+        // exactly 90 health the 90-point release threshold still holds.
+        assert_eq!(logic.world.durability[&id].bullets, 0.5);
+        for (health, held) in [(95., true), (90., true), (85., false)] {
+            let hit = logic.shoot_prop(eye, Vec3::X, 6., impulse, &collision).expect("missing crate hit");
+            assert_eq!(hit.id, id);
+            assert!(logic.shoot_breakable_with_hit(eye, Vec3::X, 6., 10., DamageKind::Bullet,
+                &collision, false, Some(hit)).is_some());
+            let body = &logic.physics.0[&id];
+            assert_eq!(logic.world.durability[&id].health, health);
+            assert_eq!(body.disabled, held);
+            if held {
+                assert_eq!(body.velocity, Vec3::ZERO);
+            } else {
+                assert!((body.velocity.x - impulse / body.mass).abs() < 1e-6);
+            }
+        }
+        // Once mobile, nodamageforces suppresses a normal hit. Querying
+        // the trace itself must also be side effect free.
+        let before = logic.physics.0[&id].velocity;
+        for enabled in [false, true] {
+            if enabled { logic.world.input(id, "EnableDamageForces", "", None, None); }
+            let hit = logic.shoot_prop(eye, Vec3::X, 6., impulse, &collision).unwrap();
+            assert_eq!(logic.physics.0[&id].velocity, before);
+            logic.shoot_breakable_with_hit(eye, Vec3::X, 6., 10., DamageKind::Bullet,
+                &collision, false, Some(hit)).unwrap();
+            assert_eq!(logic.physics.0[&id].velocity, if enabled { before * 2. } else { before });
+        }
+    }
+
+    #[test]
+    fn runtime_prop_health_uses_model_unless_explicit_override_and_never_refills() {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let [regular, custom, inert] = [("prop_physics", "900"), ("prop_physics_override", "50"),
+            ("prop_physics_override", "0")].map(|(class, health)| logic.world.spawn_from_keyvalues(class, vec![
+            ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+            ("health".into(), health.into()),
+        ]));
+        assert!(logic.prepare_runtime_geometry());
+        for (id, health) in [(regular, 130.), (custom, 50.)] {
+            let d = &logic.world.durability[&id];
+            assert_eq!((d.maximum, d.health, d.bullets, d.club), (health, health, 0.5, 1.));
+            assert!(!logic.world.damage_entity(id, 20., DamageKind::Bullet));
+            logic.world.cine.pending_geometry.push(id);
+            assert!(logic.prepare_runtime_geometry());
+            assert_eq!(logic.world.durability[&id].health, health - 10.);
+        }
+        assert!(!logic.world.durability.contains_key(&inert));
+        assert!(!matches!(logic.world.ents[inert].kind, Kind::Breakable { .. }));
+        assert!(logic.world.damage_entity(custom, 40., DamageKind::Club));
+        assert!(logic.world.ents[regular].alive);
+        logic.restart();
+        assert!(!logic.world.durability.contains_key(&regular));
+    }
+
+    #[test]
+    fn melee_immune_prop_takes_force_and_preserves_health_until_other_damage() {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let (mut world, mut props, _) = pair_world();
+        let path = "custom/immune.mdl";
+        world.melee_immune_models.insert(path.into());
+        world.ents[0].me.mdl = Some(path.into());
+        world.ents[0].kind = Kind::Breakable { health: 50. };
+        world.set_keyvalue(0, "forcetoenablemotion", "100");
+        props.reset(&world);
+        let hit = PropHit {id: 0, impulse: Vec3::X * 10., offset: Vec3::ZERO};
+        for kind in [DamageKind::Club, DamageKind::Melee(128), DamageKind::Melee(4)] {
+            props.damage_hit(&mut world, hit, 175., kind, false);
+            assert!(world.ents[0].alive && !props.0[&0].disabled);
+            assert!(matches!(world.ents[0].kind, Kind::Breakable {health: 50.}));
+        }
+        assert_eq!(props.0[&0].velocity, Vec3::X * 2.);
+        assert!(!world.damage_entity(0, 10., DamageKind::Chainsaw));
+        assert!(world.damage_entity(0, 40., DamageKind::Bullet));
+    }
+
+    #[test]
+    fn installed_runtime_explosives_inherit_damage_force_flags() {
+        use l4d2r_game_core::entities::DamageKind;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        for model in ["models/props_junk/gascan001a.mdl", "models/props_junk/propanecanister001a.mdl"] {
+            let id = logic.world.spawn_from_keyvalues("prop_physics", vec![
+                ("model".into(), model.into()), ("health".into(), "20".into()),
+            ]);
+            assert!(logic.prepare_runtime_geometry(), "{model}");
+            assert!(logic.world.no_damage_force_models.contains(model), "{model}");
+            let hit = || PropHit { id, impulse: Vec3::X, offset: Vec3::ZERO };
+            logic.physics.damage_hit(&mut logic.world, hit(), 1., DamageKind::Bullet, false);
+            assert_eq!(logic.physics.0[&id].velocity, Vec3::ZERO);
+            logic.world.input(id, "EnableDamageForces", "", None, None);
+            logic.physics.damage_hit(&mut logic.world, hit(), 1., DamageKind::Bullet, false);
+            assert!(logic.physics.0[&id].velocity.x > 0., "{model}");
+        }
+    }
+
+    #[test]
+    fn melee_minimum_checks_raw_and_scaled_damage_and_keeps_zero_damage_force() {
+        use l4d2r_game_core::entities::{DamageKind, Durability};
+        let (mut world, mut props, _) = pair_world();
+        world.durability.insert(0, Durability {
+            maximum: 500., health: 500., club: 0.5, bullets: 1., fire: 1., explosive: 1., sound: String::new(),
+        });
+        let hit = PropHit {id: 0, impulse: Vec3::X * 10., offset: Vec3::ZERO};
+        world.set_keyvalue(0, "minhealthdmg", "100");
+        props.damage_hit(&mut world, hit, 175., DamageKind::Melee(128), false);
+        assert_eq!(world.durability[&0].health, 500.);
+        assert_eq!(props.0[&0].velocity, Vec3::ZERO);
+        props.damage_hit(&mut world, hit, 175., DamageKind::Melee(4), false);
+        assert_eq!(world.durability[&0].health, 325.);
+        assert_eq!(props.0[&0].velocity, Vec3::X);
+        world.durability.get_mut(&0).unwrap().club = 2.;
+        props.damage_hit(&mut world, hit, 99., DamageKind::Melee(128), false);
+        assert_eq!(world.durability[&0].health, 325.);
+        world.set_keyvalue(0, "minhealthdmg", "0");
+        props.damage_hit(&mut world, hit, 0., DamageKind::Melee(128), false);
+        assert_eq!(world.durability[&0].health, 325.);
+        assert_eq!(props.0[&0].velocity, Vec3::X * 2.);
+    }
+
+    #[test]
+    fn melee_mass_and_survival_force_restrictions_do_not_apply_to_chainsaw() {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let collision = crate::collision::Collision::default();
+        let id = logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+            ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+            ("health".into(), "1000".into()),
+        ]);
+        assert!(logic.prepare_runtime_geometry());
+        let center = logic.physics.center_world(id, &logic.world).unwrap();
+        for (mass, mode, moves) in [
+            (400., crate::bsp::MapMode::Campaign, true),
+            (401., crate::bsp::MapMode::Campaign, false),
+            (10., crate::bsp::MapMode::Survival, false),
+        ] {
+            logic.physics.0.get_mut(&id).unwrap().mass = mass;
+            logic.mode = mode;
+            logic.physics.input(id, "Sleep");
+            logic.melee_map_hit(id, center + Vec3::Y, center, Vec3::X * 100., true,
+                DamageKind::Melee(4), &collision, None);
+            assert_eq!(logic.physics.0[&id].velocity.x > 0., moves);
+            assert_eq!(logic.physics.0[&id].angular.z < 0., moves);
+        }
+        assert!(matches!(logic.world.ents[id].kind, Kind::Breakable { health: 475. }));
+        logic.physics.0.get_mut(&id).unwrap().mass = 500.;
+        logic.melee_map_hit(id, center, center, Vec3::X * 400., true, DamageKind::Chainsaw, &collision, None);
+        assert!(matches!(logic.world.ents[id].kind, Kind::Breakable { health: 375. }));
+        assert!((logic.physics.0[&id].velocity.x - 0.02032).abs() < 1e-7);
+    }
+
+    #[test]
+    fn melee_filters_distinguish_weapon_flags_from_shoves_and_chainsaws() {
+        use l4d2r_game_core::entities::{DamageKind::*, Kind};
+        let (mut world, _, _) = pair_world();
+        for (class, bits, pass) in [
+            ("filter_melee_damage", 0, [false, true, true, true]),
+            ("filter_melee_damage", 4, [false, true, false, false]),
+            ("filter_melee_damage", 128, [false, false, true, false]),
+            ("filter_damage_type", 128, [true, false, false, false]),
+            ("filter_damage_type", 4 | (1 << 21), [false, true, false, false]),
+        ] {
+            let name = format!("{class}_{bits}");
+            world.spawn_from_keyvalues(class, vec![("targetname".into(), name.clone()),
+                ("damagetype".into(), bits.to_string())]);
+            world.input(0, "SetDamageFilter", &name, None, None);
+            for (kind, accepted) in [Club, Melee(4), Melee(128), Chainsaw].into_iter().zip(pass) {
+                world.ents[0].kind = Kind::Breakable { health: 50. };
+                world.damage_entity(0, 10., kind);
+                let Kind::Breakable {health} = world.ents[0].kind else { panic!() };
+                assert_eq!(health, if accepted {40.} else {50.}, "{name} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shove_checks_non_shadow_mass_and_round_before_force_but_still_damages() {
+        use l4d2r_game_core::entities::Kind;
+        for (mass, active, moves) in [(400., true, true), (400.00003, true, false),
+            (10., false, false), (10., true, true)] {
+            let (mut w, mut props, _) = pair_world();
+            w.ents[0].kind = Kind::Breakable { health: 100. };
+            props.0.get_mut(&0).unwrap().mass = mass;
+            props.input(0, "Sleep");
+            props.shove(&mut w, 0, Vec3::X, Vec3::Y, active);
+            assert!(matches!(w.ents[0].kind, Kind::Breakable {health} if health == 90.));
+            let b = &props.0[&0];
+            assert_eq!(b.asleep, !moves);
+            if moves {
+                let push = Vec3::new(1., 0.1, 0.).normalize() * 25. * crate::collision::UNIT;
+                assert!((b.velocity - (Vec3::X * (76.2 / mass) + push)).length() < 1e-6);
+                assert!(b.angular.z < 0.);
+            } else {
+                assert_eq!((b.velocity, b.angular), (Vec3::ZERO, Vec3::ZERO));
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_shove_cannot_damage_or_release_mob_and_tank_only_props() {
+        use l4d2r_game_core::entities::Kind;
+        let (mut w, mut props, _) = pair_world();
+        for (id, restrict) in [(0, "1"), (1, "2")] {
+            w.ents[id].kind = Kind::Breakable { health: 20. };
+            w.set_keyvalue(id, "BreakableType", restrict);
+            w.set_keyvalue(id, "forcetoenablemotion", "100");
+        }
+        props.reset(&w);
+        for id in [0, 1] {
+            props.shove(&mut w, id, Vec3::X, Vec3::ZERO, true);
+            assert!(props.0[&id].disabled);
+            assert!(matches!(w.ents[id].kind, Kind::Breakable {health} if health == 20.));
+        }
+    }
+
+    #[test]
+    fn shove_adds_direct_velocity_after_damage_filter_without_torque() {
+        use l4d2r_game_core::entities::Kind;
+        let (mut w, mut props, _) = pair_world();
+        w.spawn_from_keyvalues("filter_damage_type", vec![
+            ("targetname".into(), "bullet_only".into()), ("damagetype".into(), "2".into()),
+        ]);
+        w.input(0, "SetDamageFilter", "bullet_only", None, None);
+        w.input(1, "DisableDamageForces", "", None, None);
+        for id in [0, 1] {
+            w.ents[id].kind = Kind::Breakable { health: 20. };
+            props.0.get_mut(&id).unwrap().velocity = Vec3::Z;
+            props.shove(&mut w, id, Vec3::NEG_Y, Vec3::X, true);
+            assert_eq!(props.0[&id].velocity, Vec3::Z + Vec3::Y * 0.635);
+            assert_eq!(props.0[&id].angular, Vec3::ZERO);
+        }
+        assert!(matches!(w.ents[0].kind, Kind::Breakable {health} if health == 20.));
+        assert!(matches!(w.ents[1].kind, Kind::Breakable {health} if health == 10.));
+    }
+
+    #[test]
+    fn installed_shove_hull_hits_nearest_crate_and_respects_survival_round() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let [far, near] = ["10050 10000 500", "10000 10000 500"].map(|origin|
+            logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+                ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+                ("origin".into(), origin.into()), ("health".into(), "100".into()),
+            ]));
+        assert!(logic.prepare_runtime_geometry());
+        collision.sync_entities(&logic);
+        logic.mode = crate::bsp::MapMode::Survival;
+        let eye = logic.physics.center_world(near, &logic.world).unwrap() - Vec3::X * 1.;
+        let mut round = crate::survival::Round::default();
+        for (started, ended, moves) in [(None, None, false), (Some(1.), None, true), (Some(1.), Some(5.), false)] {
+            round.started = started;
+            round.ended = ended;
+            let before = logic.physics.0[&near].velocity;
+            logic.start_prop_swing(0., Vec3::X);
+            assert_eq!(logic.shove_prop(eye, Vec3::X, 75. * crate::collision::UNIT,
+                &collision, Some(&round)), Some(near));
+            assert_eq!(logic.physics.0[&near].velocity != before, moves);
+            assert_eq!(logic.physics.0[&far].velocity, Vec3::ZERO);
+        }
+        assert!(matches!(logic.world.ents[near].kind,
+            l4d2r_game_core::entities::Kind::Breakable {health} if health == 70.));
+    }
+
+    #[test]
+    fn installed_prop_swing_sweeps_right_to_left_once_per_body() {
+        use crate::collision::UNIT;
+        use l4d2r_game_core::entities::Kind;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = crate::collision::Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let [right, left] = ["10045 9955 500", "10045 10045 500"].map(|origin|
+            logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+                ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+                ("origin".into(), origin.into()), ("health".into(), "100".into()),
+            ]));
+        assert!(logic.prepare_runtime_geometry());
+        collision.sync_entities(&logic);
+        let eye = Vec3::new(10000., 500., -10000.) * UNIT;
+        let health = |logic: &crate::l4d2r_cinematic::MapLogic| [right, left].map(|id| {
+            let Kind::Breakable {health} = logic.world.ents[id].kind else { panic!("missing crate health") };
+            health
+        });
+        logic.start_prop_swing(0., Vec3::X);
+        assert_eq!(health(&logic), [100., 100.]);
+        logic.advance_prop_swing(0.05, eye, Vec3::X, &collision, None);
+        assert_eq!(health(&logic), [90., 100.]);
+        for t in [0.1, 0.15, 0.2, 0.25] {
+            logic.advance_prop_swing(t, eye, Vec3::X, &collision, None);
+        }
+        assert!(!logic.prop_swing_active());
+        assert_eq!(health(&logic), [90., 90.]);
+        // When the first update is late it must still cover both edges.
+        logic.start_prop_swing(1., Vec3::X);
+        logic.advance_prop_swing(1.25, eye, Vec3::X, &collision, None);
+        assert_eq!(health(&logic), [80., 80.]);
+        logic.start_prop_swing(2., Vec3::X);
+        logic.restart();
+        assert!(!logic.prop_swing_active());
+    }
+
+    #[test]
+    fn damage_force_inputs_filter_motion_independently_of_health() {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let (mut w, mut props, _) = pair_world();
+        w.ents[0].kind = Kind::Breakable { health: 100. };
+        w.ents[0].me.ent.0.push(("nodamageforces".into(), "1".into()));
+        w.spawn_from_keyvalues("filter_damage_type", vec![
+            ("targetname".into(), "bullet_only".into()), ("damagetype".into(), "2".into()),
+        ]);
+        w.input(0, "SetDamageFilter", "bullet_only", None, None);
+        let hit = || PropHit { id: 0, impulse: Vec3::X * 10., offset: Vec3::Y };
+        props.input(0, "Sleep");
+        props.damage_hit(&mut w, hit(), 10., DamageKind::Bullet, false);
+        assert!(props.0[&0].asleep);
+        assert!(matches!(w.ents[0].kind, Kind::Breakable {health} if health == 90.));
+        w.input(0, "EnableDamageForces", "", None, None);
+        props.damage_hit(&mut w, hit(), 10., DamageKind::Club, false);
+        assert!(props.0[&0].asleep);
+        assert!(matches!(w.ents[0].kind, Kind::Breakable {health} if health == 90.));
+        props.damage_hit(&mut w, hit(), 10., DamageKind::Bullet, false);
+        assert_eq!(props.0[&0].velocity, Vec3::X);
+        let angular = props.0[&0].angular;
+        assert!(angular.z < 0.);
+        w.input(0, "DisableDamageForces", "", None, None);
+        w.set_keyvalue(0, "nodamageforces", "0");
+        props.damage_hit(&mut w, hit(), 10., DamageKind::Bullet, false);
+        assert_eq!(props.0[&0].velocity, Vec3::X);
+        assert_eq!(props.0[&0].angular, angular);
+        assert!(matches!(w.ents[0].kind, Kind::Breakable {health} if health == 70.));
+    }
+
+    #[test]
+    fn model_damage_force_flag_excludes_override_props() {
+        use l4d2r_game_core::entities::DamageKind;
+        let (mut w, mut props, _) = pair_world();
+        w.no_damage_force_models.insert("explosive.mdl".into());
+        w.ents[1].me.classname = "prop_physics_override".into();
+        for id in [0, 1] {
+            w.ents[id].me.mdl = Some("explosive.mdl".into());
+            props.damage_hit(&mut w, PropHit {id, impulse: Vec3::X, offset: Vec3::ZERO},
+                1., DamageKind::Bullet, false);
+        }
+        assert_eq!(props.0[&0].velocity, Vec3::ZERO);
+        assert!(props.0[&1].velocity.x > 0.);
+    }
+
+    #[test]
+    fn damage_motion_thresholds_filter_hits_and_replay_only_health_release() {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let (mut w, mut props, _) = pair_world();
+        w.spawn_from_keyvalues("filter_damage_type", vec![
+            ("targetname".into(), "bullet_only".into()), ("damagetype".into(), "2".into()),
+        ]);
+        for id in [0, 1] {
+            w.ents[id].kind = Kind::Breakable { health: 100. };
+            w.set_keyvalue(id, "damagefilter", "bullet_only");
+            w.set_keyvalue(id, "damagetoenablemotion", "90");
+            w.set_keyvalue(id, "forcetoenablemotion", "100");
+        }
+        props.reset(&w);
+        let hit = |id, force| PropHit { id, impulse: Vec3::X * (force * crate::collision::UNIT), offset: Vec3::Y };
+        props.damage_hit(&mut w, hit(0, 101.), 20., DamageKind::Club, false);
+        assert!(props.0[&0].disabled);
+        props.damage_hit(&mut w, hit(0, 99.), 10., DamageKind::Bullet, false);
+        assert!(props.0[&0].disabled, "health equality must not release");
+        props.damage_hit(&mut w, hit(0, 100.), 0.25, DamageKind::Bullet, false);
+        // Both controls fire independently when the same blow crosses both.
+        assert!(!props.0[&0].disabled);
+        assert_eq!(w.ents[0].me.kv_i32("damagetoenablemotion"), Some(0));
+        assert_eq!(w.ents[0].me.kv_f32("forcetoenablemotion"), Some(0.));
+        assert_eq!(props.0[&0].velocity, hit(0, 100.).impulse * 0.1);
+        assert!(props.0[&0].angular.z < 0.);
+        props.input(0, "DisableMotion");
+        w.input(1, "DisableDamageForces", "", None, None);
+        props.damage_hit(&mut w, hit(0, 110.), 2., DamageKind::Bullet, false);
+        assert!(props.0[&0].disabled, "thresholds are single use");
+        props.damage_hit(&mut w, hit(1, 100.), 1., DamageKind::Bullet, false);
+        assert!(!props.0[&1].disabled, "force equality releases");
+        assert_eq!(props.0[&1].velocity, Vec3::ZERO);
+        assert_eq!(w.ents[1].me.kv_i32("damagetoenablemotion"), Some(90));
+        props.input(1, "DisableMotion");
+        props.damage_hit(&mut w, hit(1, 110.), 100., DamageKind::Bullet, false);
+        assert!(!w.ents[1].alive);
+        assert!(props.0[&1].disabled, "destroyed body must not be reactivated");
+    }
+
+    #[test]
+    fn prop_contact_releases_only_at_mass_times_closing_speed() {
+        for (limit, released) in [(1001., false), (1000., true)] {
+            let (mut w, mut props, bounds) = pair_world();
+            w.set_keyvalue(0, "forcetoenablemotion", &limit.to_string());
+            props.reset(&w);
+            w.ents[1].me.origin = l4d2r_math::Vec3::new(7.99, 0., 4.);
+            let incoming = Vec3::NEG_X * (100. * crate::collision::UNIT);
+            props.0.get_mut(&1).unwrap().velocity = incoming;
+            props.solve_pairs(&mut w, &bounds);
+            assert_eq!(!props.0[&0].disabled, released);
+            if released {
+                assert!((props.0[&0].velocity - incoming).length() < 1e-6);
+                assert_eq!(w.ents[0].me.kv_f32("forcetoenablemotion"), Some(0.));
+            }
+        }
+    }
+
     #[test]
     fn boxes_stack_and_transfer_horizontal_impulses_in_both_directions() {
         let (mut world, mut props, bounds) = pair_world();
@@ -944,7 +1558,7 @@ mod tests {
                 Body {
                     velocity: Vec3::ZERO,
                     angular: Vec3::ZERO,
-                    asleep: false,
+                    asleep: false, first_wake_pending: false, force_threshold: 0.,
                     disabled: false,
                     mass: 10.,
                     supported_sleep: false,
@@ -967,6 +1581,7 @@ mod tests {
             )]),
             0.,
             Vec::new(),
+            None,
         );
         let collision = crate::collision::Collision::test_floor();
         for _ in 0..300 {
@@ -1037,7 +1652,7 @@ mod tests {
             b.angular = Vec3::ZERO;
             b.asleep = false;
             b.disabled = false;
-            let mut p = Props(HashMap::from([(0, b)]), 0., Vec::new());
+            let mut p = Props(HashMap::from([(0, b)]), 0., Vec::new(), None);
             for _ in 0..hz * 2 {
                 p.tick(
                     &mut w,
@@ -1061,7 +1676,7 @@ mod tests {
         let (mut world, mut physics, bounds) = pair_world();
         physics.0.remove(&1);
         let (mut control_world, _, _) = pair_world();
-        let mut control = Props(physics.0.clone(), 0., Vec::new());
+        let mut control = Props(physics.0.clone(), 0., Vec::new(), None);
         let mut tracer = Tracer::new(world.bsp.clone());
         let mut solid = Obb::new(
             l4d2r_math::Vec3::ZERO,
@@ -1113,16 +1728,100 @@ fn retain_active_pairs(
     }
     pairs.retain(|(a, b)| active.contains(a) || active.contains(b));
 }
-// Retail Streets fixture: one Magnum round put a 3 kg shopping cart
-// near 3 m/s; a shove starts around 4 m/s and a bat swing near 8 m/s.
-// Feed impulses in kg*m/s, then let the actual PHY mass determine delta-v.
-pub(crate) fn survivor_shot_impulse(damage: f32) -> f32 {
-    damage * 0.12
+
+#[derive(Clone, Copy)]
+pub(crate) struct PropHit {
+    pub id: usize,
+    pub impulse: Vec3,
+    pub offset: Vec3,
 }
-pub(crate) const SURVIVOR_SHOVE_IMPULSE: f32 = 12.;
-pub(crate) const SURVIVOR_MELEE_IMPULSE: f32 = 24.;
+
+impl Body {
+    fn from_model(
+        world: &l4d2r_game_core::entities::EntityWorld,
+        id: usize,
+        surfaces: &crate::physics_data::Surfaces,
+        solid: Option<&crate::physics_data::Solid>,
+        shape: Option<&l4d2_formats::phy::PhySolid>,
+        bounds: Option<([f32; 3], [f32; 3])>,
+        hulls: Vec<crate::rigid_contact::Hull>,
+    ) -> Self {
+        let me = &world.ents[id].me;
+        let scale = me.kv_f32("massscale").filter(|s| s.is_finite() && *s > 0.).unwrap_or(1.);
+        let mass = (solid.map_or(10., |s| s.mass) * scale).clamp(0.1, 50000.);
+        let mut inertia = solid.map_or(1., |s| s.inertia);
+        if let Some(scale) = me.kv_f32("inertiascale").filter(|s| s.is_finite() && *s > 0.) {
+            inertia = (inertia * scale).max(0.5);
+        }
+        let surface = surfaces.get(solid.map_or("default", |s| s.surface.as_str()));
+        let (fallback_center, half) = bounds.map(|(lo, hi)| {
+            let lo = Vec3::from_array(crate::binary::source_position(lo));
+            let hi = Vec3::from_array(crate::binary::source_position(hi));
+            ((lo + hi) * 0.5, ((hi - lo) * 0.5).abs())
+        }).unwrap_or((Vec3::ZERO, Vec3::splat(0.1)));
+        let physical = shape.and_then(|s| crate::mass_properties::from_phy(s, mass, inertia, 0.1));
+        let center = physical.map_or(fallback_center, |p| p.0);
+        let inverse_inertia = physical.map_or_else(
+            || crate::rigid_contact::inverse_box_inertia(mass, half, inertia),
+            |p| Vec3::new(p.1.x_axis.x, p.1.y_axis.y, p.1.z_axis.z));
+        Self {
+            velocity: Vec3::ZERO, angular: Vec3::ZERO,
+            asleep: me.spawnflags() & 1 != 0, disabled: Self::starts_disabled(me),
+            first_wake_pending: me.spawnflags() & 1 != 0,
+            force_threshold: me.kv_f32("forcetoenablemotion").unwrap_or(0.),
+            mass, surface, center, inverse_inertia, hulls,
+            damping: solid.map_or(0., |s| s.damping),
+            angular_damping: solid.map_or(0., |s| s.angular_damping),
+            rotation: crate::l4d2r_cinematic::transform(world.world_matrix(id)).rotation,
+            supported_sleep: false, resting_on: None, support_clock: 0.,
+            progress: (Vec3::ZERO, 0., false), rattling: (Vec3::ZERO, 0.),
+            on_floor: false, failed_recovery: None, debris_motion: None,
+            hull_supported_prop: false, debris_pose: None,
+        }
+    }
+}
 
 impl Props {
+    pub(crate) fn damage_hit(&mut self, world: &mut l4d2r_game_core::entities::EntityWorld,
+        hit: PropHit, damage: f32, kind: l4d2r_game_core::entities::DamageKind, special: bool) {
+        // CPhysicsProp::OnTakeDamage rejects survivor attacks against
+        // mob-only and Tank-only props before either release check.
+        if !special && world.ents[hit.id].me.classname.starts_with("prop_physics")
+            && matches!(world.ents[hit.id].me.kv_i32("BreakableType"), Some(1 | 2)) {
+            return;
+        }
+        let force = (hit.impulse / crate::collision::UNIT).length();
+        use l4d2r_game_core::entities::PropDamageAction;
+        world.damage_entity_with_force(hit.id, damage, kind, special, force, |world, action| {
+            if action == PropDamageAction::ApplyImpulse {
+                self.impulse(hit.id, hit.impulse, 1., hit.offset);
+                return;
+            }
+            if self.input(hit.id, "EnableMotion") {
+                world.fire_output(hit.id, "OnMotionEnabled", Some(hit.id));
+                if action == PropDamageAction::ReleaseByHealth {
+                    self.impulse(hit.id, hit.impulse, 1., hit.offset);
+                } else {
+                    self.0.get_mut(&hit.id).unwrap().force_threshold = 0.;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn register_runtime(
+        &mut self,
+        world: &l4d2r_game_core::entities::EntityWorld,
+        id: usize,
+        model: &crate::runtime_props::ModelGeometry,
+    ) {
+        // Audit-only worlds do not load physics surfaces or simulate props.
+        let Some(surfaces) = &self.3 else { return };
+        let Some((solid, shape, hulls)) = model.rigid_body() else { return };
+        self.0.entry(id).or_insert_with(|| Body::from_model(
+            world, id, surfaces, Some(solid), Some(shape), model.hull, hulls.to_vec(),
+        ));
+    }
+
     pub(crate) fn environment_surfaces(&self) -> &[crate::physics_data::Surface] {
         &self.2
     }
@@ -1177,25 +1876,11 @@ impl Props {
                 })
             });
             let solid = profile.as_ref().and_then(|p| p.solids.first());
-            // Hammer writes zero for "use the model's authored mass".
-            let scale = e.me.kv_f32("massscale").filter(|s| s.is_finite() && *s > 0.).unwrap_or(1.);
-            let mass = (solid.map_or(10., |s| s.mass) * scale).clamp(0.1, 50000.);
-            let surface = surfaces.get(solid.map_or("default", |s| s.surface.as_str()));
-            let (fallback_center, half) = e.me.mdl.as_ref()
+            let bounds = e.me.mdl.as_ref()
                 .and_then(|name| assets.read(name).ok())
                 .and_then(|bytes| l4d2_formats::mdl::read_header_bounds(&bytes))
-                .map(|(lo, hi, _, _)| {
-                    let lo=Vec3::from_array(crate::binary::source_position(lo));
-                    let hi=Vec3::from_array(crate::binary::source_position(hi));
-                    ((lo+hi)*0.5, ((hi-lo)*0.5).abs())
-                }).unwrap_or((Vec3::ZERO, Vec3::splat(0.1)));
-            let physical=profile.as_ref()
-                .and_then(|p| p.geometry.get(solid.map_or(0,|s|s.index)))
-                .and_then(|shape| crate::mass_properties::from_phy(shape,mass,solid.map_or(1.,|s|s.inertia),0.1));
-            let center=physical.map_or(fallback_center,|p|p.0);
-            let inverse_inertia=physical.map_or_else(
-                || crate::rigid_contact::inverse_box_inertia(mass,half,solid.map_or(1.,|s|s.inertia)),
-                |p|Vec3::new(p.1.x_axis.x,p.1.y_axis.y,p.1.z_axis.z));
+                .map(|(lo, hi, _, _)| (lo, hi));
+            let shape = profile.as_ref().and_then(|p| p.geometry.get(solid.map_or(0, |s| s.index)));
             let hulls =
                 e.me.mdl
                     .as_ref()
@@ -1220,31 +1905,7 @@ impl Props {
                             .clone()
                     })
                     .unwrap_or_default();
-            bodies.insert(
-                id,
-                Body {
-                    velocity: Vec3::ZERO,
-                    angular: Vec3::ZERO,
-                    asleep: e.me.spawnflags() & 1 != 0,
-                    disabled: e.me.spawnflags() & 8 != 0,
-                    mass,
-                    supported_sleep: false,
-                    resting_on: None,
-                    support_clock: 0.,
-                    progress: (Vec3::ZERO, 0., false),
-                    rattling: (Vec3::ZERO, 0.),
-                    surface,
-                    on_floor: false,
-                    inverse_inertia,
-                    center,
-                    damping:solid.map_or(0.,|s|s.damping),
-                    angular_damping:solid.map_or(0.,|s|s.angular_damping),
-                    
-                    hulls,
-                    rotation: crate::l4d2r_cinematic::transform(world.world_matrix(id)).rotation,
-                    failed_recovery: None, debris_motion: None, hull_supported_prop: false, debris_pose:None,
-                },
-            );
+            bodies.insert(id, Body::from_model(world, id, &surfaces, solid, shape, bounds, hulls));
         }
         let names: Vec<String> = world
             .bsp
@@ -1264,7 +1925,7 @@ impl Props {
             crate::bullet_penetration::game_materials(assets, &names),
         );
         let environment = names.iter().map(|name| surfaces.get(name)).collect();
-        Self(bodies, 0., environment)
+        Self(bodies, 0., environment, Some(surfaces))
     }
     pub fn reset(&mut self, world: &l4d2r_game_core::entities::EntityWorld) {
         self.1 = 0.;
@@ -1273,7 +1934,9 @@ impl Props {
             body.velocity = Vec3::ZERO;
             body.angular = Vec3::ZERO;
             body.asleep = e.me.spawnflags() & 1 != 0;
-            body.disabled = e.me.spawnflags() & 8 != 0;
+            body.first_wake_pending = body.asleep;
+            body.force_threshold = e.me.kv_f32("forcetoenablemotion").unwrap_or(0.);
+            body.disabled = Body::starts_disabled(&e.me);
             body.supported_sleep = false;
             body.support_clock = 0.;
             body.failed_recovery = None;
@@ -1300,19 +1963,45 @@ impl Props {
         let (velocity, angular) = (body.velocity, body.angular);
         body.launch_debris(velocity, angular, false);
     }
-    /// Offset is measured from the physical centre of mass, in renderer metres.
-    pub fn impulse(&mut self, id: usize, direction: Vec3, impulse: f32, offset: Vec3) {
-        let Some(body) = self.0.get_mut(&id) else {
-            return;
-        };
-        if body.disabled {
-            return;
+    /// CTerrorWeapon::OnHit for a survivor striking a physics prop.
+    /// CalculateMeleeDamageForce uses the shoot position, not the hull impact.
+    pub(crate) fn shove(&mut self, world: &mut l4d2r_game_core::entities::EntityWorld,
+        id: usize, direction: Vec3, eye_offset: Vec3, round_active: bool) {
+        use crate::collision::UNIT;
+        use l4d2r_game_core::entities::DamageKind;
+        const DAMAGE: f32 = 10.;
+        let Some(body) = self.0.get(&id) else { return };
+        if !world.ents[id].alive { return; }
+        let movable = round_active && body.mass <= 400.;
+        let impulse = if movable {
+            direction.normalize_or_zero() * (DAMAGE * (75. * 4.)) * UNIT
+        } else { Vec3::ZERO };
+        self.damage_hit(world, PropHit { id, impulse, offset: eye_offset },
+            DAMAGE, DamageKind::Club, false);
+
+        // ApplyAbsVelocityImpulse adds velocity directly after damage,
+        // including when a damage filter rejected the club hit.
+        if movable && world.ents[id].alive {
+            let push = Vec3::new(direction.x, direction.y.max(0.1), direction.z).normalize_or_zero();
+            if let Some(body) = self.wake_for_force(id) {
+                body.velocity += push * 25. * UNIT;
+            }
         }
+    }
+
+    fn wake_for_force(&mut self, id: usize) -> Option<&mut Body> {
+        let body = self.0.get_mut(&id)?;
+        if body.disabled { return None; }
         body.asleep = false;
         body.supported_sleep = false;
         body.support_clock = 0.;
         body.progress.2 = false;
         body.failed_recovery = None;
+        Some(body)
+    }
+    /// Offset is measured from the physical centre of mass, in renderer metres.
+    pub fn impulse(&mut self, id: usize, direction: Vec3, impulse: f32, offset: Vec3) {
+        let Some(body) = self.wake_for_force(id) else { return };
         let inertia = crate::rigid_contact::world_inverse(body.rotation, body.inverse_inertia);
         let force=direction*impulse;
         let linear=force*(1./body.mass);let angular=inertia*offset.cross(force);
@@ -1332,6 +2021,8 @@ impl Props {
         for (id, input, param) in pending {
             if !self.input(id, &input) {
                 world.unhandled.push((id, input, param));
+            } else if input.eq_ignore_ascii_case("EnableMotion") && world.ents[id].alive {
+                world.fire_output(id, "OnMotionEnabled", Some(id));
             }
         }
         self.1 += dt.clamp(0., 0.1);
@@ -1377,6 +2068,16 @@ impl Props {
             let Some(&(lo, hi)) = bounds.get(&id) else {
                 continue;
             };
+            // CPhysicsProp::VPhysicsUpdate consumes START_ASLEEP only on
+            // the first awake physics update, regardless of the wake cause.
+            if body.first_wake_pending && !body.asleep {
+                body.first_wake_pending = false;
+                let flags = world.ents[id].me.spawnflags();
+                if flags & 1 != 0 {
+                    world.fire_output(id, "OnAwakened", Some(id));
+                    world.set_keyvalue(id, "spawnflags", &((flags & !1) as i32).to_string());
+                }
+            }
             let old_origin = world.ents[id].me.origin;
             let old_angles = world.ents[id].me.angles;
             let source_matrix=world.world_matrix(id);
@@ -1733,6 +2434,7 @@ impl Props {
             })
             .collect::<HashMap<_, _>>();
         let mut moved = false;
+        let mut enabling_impulses = Vec::new();
         for _ in 0..8 {
             for &(a, b) in &pairs {
                 let (ca, ha) = geometry[&a];
@@ -1819,6 +2521,21 @@ impl Props {
                         (bb.velocity + bb.angular.cross(rb) - ba.velocity - ba.angular.cross(ra))
                             .dot(n);
                     if closing < 0. {
+                        // Use pre-response contact velocity for the impulse.
+                        // Thresholds are authored in kg * Source units / s.
+                        if ba.force_threshold > 0. || bb.force_threshold > 0. {
+                            let mut check = |id: usize, held: &mut Body, source: &Body, arm, offset| {
+                                if held.force_threshold > 0. &&
+                                    (-closing / crate::collision::UNIT) * source.mass >= held.force_threshold {
+                                    let velocity = source.velocity + source.angular.cross(arm);
+                                    enabling_impulses.push(PropHit { id, impulse: velocity * source.mass, offset });
+                                    held.force_threshold = 0.;
+                                    world.set_keyvalue(id, "forcetoenablemotion", "0");
+                                }
+                            };
+                            check(a, &mut ba, bb, rb, ra);
+                            check(b, bb, &ba, ra, rb);
+                        }
                         let bounce = if -closing > 0.1 {
                             crate::physics_data::restitution(ba.surface.contact_with(bb.surface).1, -closing)
                         } else {
@@ -1912,6 +2629,12 @@ impl Props {
                 }
                 self.0.insert(a, ba);
             }
+        }
+        // PhysCallbackImpulse applies the captured force after simulation.
+        for hit in enabling_impulses {
+            self.input(hit.id, "EnableMotion");
+            world.fire_output(hit.id, "OnMotionEnabled", Some(hit.id));
+            self.impulse(hit.id, hit.impulse, 1., hit.offset);
         }
         moved
     }

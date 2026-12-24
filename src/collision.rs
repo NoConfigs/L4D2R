@@ -28,6 +28,13 @@ pub const COMMON_RADIUS: f32 = 13. * UNIT;
 pub const COMMON_HEIGHT: f32 = 68. * UNIT;
 pub const DUCK_HEIGHT: f32 = 55. * UNIT;
 pub const EYE: f32 = 62. * UNIT;
+#[derive(Default)]
+pub(crate) struct ShotSurface {
+    pub texture: Option<(usize, i32)>,
+    pub owner: Option<usize>,
+    pub contents: u32,
+    pub world_brush: bool,
+}
 #[derive(Clone)]
 struct Plane {
     normal: Vec3,
@@ -291,6 +298,42 @@ impl Collision {
         self.native.as_ref().map_or(0, |native| {
             native.lock().unwrap().point_contents(l4d2r_math::Vec3::from_array(point), mask)
         })
+    }
+    /// Terror movement and entity water levels use GetPointContents_WorldOnly.
+    pub(crate) fn world_water(&self, point: Vec3) -> bool {
+        use l4d2r_math::Vec3 as V;
+        let Some(native) = &self.native else { return false };
+        let p = V::new(point.x, -point.z, point.y) / UNIT;
+        native.lock().unwrap().world_box_trace(p, p, V::ZERO, V::ZERO,
+            l4d2r_game_core::trace::CONTENTS_WATER | 0x10 | l4d2r_game_core::trace::CONTENTS_MOVEABLE)
+            .start_solid
+    }
+
+    /// CGameRules::RadiusDamage uses two different trace filters. On the
+    /// CONTENTS_SOLID retry StandardFilterRules rejects non-brush models
+    /// even when their runtime collision shapes carry CONTENTS_SOLID.
+    pub(crate) fn radius_line(&self, start: Vec3, end: Vec3, map: Option<&crate::l4d2r_cinematic::MapLogic>,
+        solid_only: bool) -> (f32, Option<usize>) {
+        use l4d2r_game_core::trace::{CONTENTS_SOLID, MASK_SHOT, CONTENTS_HITBOX};
+        use l4d2r_math::Vec3 as V;
+        let Some(native) = &self.native else {
+            return (self.trace(start, end, Vec3::ZERO).fraction, None);
+        };
+        let from = V::new(start.x, -start.z, start.y) / UNIT;
+        let to = V::new(end.x, -end.z, end.y) / UNIT;
+        let mask = if solid_only { CONTENTS_SOLID } else { MASK_SHOT & !CONTENTS_HITBOX };
+        let filters = self.clip_filters.lock().unwrap();
+        let tracer = native.lock().unwrap();
+        let mut ignored = std::borrow::Cow::Borrowed(&filters[4]);
+        loop {
+            let t = tracer.box_trace_without_owners(from, to, V::ZERO, V::ZERO, mask, &ignored);
+            if solid_only && let Some(id) = t.hit_owner()
+                && map.and_then(|m| m.world.ents.get(id)).is_some_and(|e| e.me.brush.is_none())
+                && ignored.to_mut().insert(id) {
+                continue;
+            }
+            return (t.fraction, t.hit_owner());
+        }
     }
     pub fn prop_trace(&self, owner: usize, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         if let Some(native) = &self.native {
@@ -976,10 +1019,28 @@ impl Collision {
     }
     /// `source_ray` that also returns the hit plane normal (Source axes).
     pub fn source_ray_normal(&self, start: [f32; 3], end: [f32; 3], mask: u32) -> Option<(f32, [f32; 3], [f32; 3])> {
-        let native = self.native.as_ref()?;
-        let (start, end, zero) = (l4d2r_math::Vec3::from_array(start), l4d2r_math::Vec3::from_array(end), l4d2r_math::Vec3::ZERO);
-        let t = native.lock().unwrap().box_trace(start, end, zero, zero, mask, 0, zero);
+        let t = self.source_hull(start, end, [0.; 3], [0.; 3], mask)?;
         Some((t.fraction, t.end_pos.to_array(), t.normal.to_array()))
+    }
+    /// Primary melee uses a line, bashes and chainsaws use a swept box.
+    /// The half extent is in Source inches.
+    pub(crate) fn melee_contact(&self, start: Vec3, end: Vec3, half: f32) -> (f32, Option<usize>) {
+        use l4d2r_game_core::trace::{MASK_SOLID, CONTENTS_DEBRIS, CONTENTS_HITBOX};
+        let source = |p: Vec3| (Vec3::new(p.x, -p.z, p.y) / UNIT).to_array();
+        if let Some(hit) = self.source_hull(source(start), source(end), [-half; 3], [half; 3],
+            MASK_SOLID | CONTENTS_DEBRIS | CONTENTS_HITBOX) {
+            (hit.fraction, hit.hit_owner())
+        } else {
+            (self.trace(start, end, Vec3::splat(half * UNIT)).fraction, None)
+        }
+    }
+    pub(crate) fn source_hull(&self, start: [f32; 3], end: [f32; 3], mins: [f32; 3], maxs: [f32; 3], mask: u32)
+        -> Option<l4d2r_game_core::trace::Trace>
+    {
+        use l4d2r_math::Vec3;
+        let native = self.native.as_ref()?;
+        Some(native.lock().unwrap().box_trace(Vec3::from_array(start), Vec3::from_array(end),
+            Vec3::from_array(mins), Vec3::from_array(maxs), mask, 0, Vec3::ZERO))
     }
     /// Source MASK_SOLID_BRUSHONLY | MASK_WATER (solid, moveable, window,
     /// grate, water, slime), as env_soundscape's visibility trace uses.
@@ -1035,7 +1096,7 @@ impl Collision {
     /// Use the hit's own texinfo, not a second ray restarted in another BSP leaf.
     pub(crate) fn trace_with_surface(
         &self, start: Vec3, end: Vec3, extents: Vec3,
-    ) -> (Trace, Option<(usize, i32)>) {
+    ) -> (Trace, ShotSurface) {
         if let Some(native) = &self.native {
             let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y) / UNIT;
             let size = l4d2r_math::Vec3::new(extents.x, extents.z, extents.y) / UNIT;
@@ -1069,7 +1130,10 @@ impl Collision {
                 start_solid: t.start_solid,
                 plane_distance: (t.fraction < 1. && t.normal.length_squared() > 0.)
                     .then_some((t.plane_dist + t.normal.dot(t.hit_origin)) * UNIT),
-            }, surface);
+            }, ShotSurface {
+                texture: surface, owner: t.hit_owner(), contents: t.contents,
+                world_brush: t.hit_model == 0 && t.hit_brush.is_some() && t.hit_owner().is_none(),
+            });
         }
         let mut result = Trace {
             fraction: 1.,
@@ -1127,7 +1191,23 @@ impl Collision {
                 }
             }
         }
-        (result, None)
+        (result, ShotSurface::default())
+    }
+    /// ClipRayToCollideable for an entity, or the world-only MASK_SOLID
+    /// reverse trace for a BSP brush. Neither may hit a neighbouring prop.
+    pub(crate) fn shot_exit(&self, owner: Option<usize>, start: Vec3, end: Vec3)
+        -> Option<(f32, Option<(usize, i32)>, u32)> {
+        use l4d2r_game_core::trace::{MASK_SHOT, MASK_SOLID};
+        use l4d2r_math::Vec3 as V;
+        let source = |p: Vec3| l4d2r_math::Vec3::new(p.x, -p.z, p.y) / UNIT;
+        let tracer = self.native.as_ref()?.lock().unwrap();
+        let back = match owner {
+            Some(id) => tracer.clip_ray_to_owner(source(start), source(end), MASK_SHOT, id),
+            None => tracer.world_box_trace(source(start), source(end), V::ZERO, V::ZERO, MASK_SOLID),
+        };
+        if back.start_solid || !back.hit() { return None; }
+        let surface = back.texinfo.and_then(|id| tracer.surface_flags(id).map(|flags| (id, flags)));
+        Some((back.fraction, surface, back.contents))
     }
     pub fn grounded(&self, feet: Vec3, height: f32) -> bool {
         // Centre/half-height conversion at large map coordinates can put the
@@ -1667,6 +1747,11 @@ mod tests {
             )]);
             let (contact, _) = collision.projectile_contact(start, end, hull);
             assert_eq!(contact.fraction < 1., blocks_launcher);
+            // A three-inch shove hull catches the edge even when the
+            // centre ray misses. Debris participates in this trace.
+            let swing = collision.source_hull([-40., 22., 20.], [40., 22., 20.],
+                [-3.; 3], [3.; 3], CONTENTS_SOLID | CONTENTS_DEBRIS).unwrap();
+            assert_eq!(swing.hit_owner(), active.then_some(31));
             assert_eq!(collision.corpse_trace(start, end, hull).fraction < 1., blocks_corpse);
             if blocks_launcher {
                 assert!(!contact.start_solid);

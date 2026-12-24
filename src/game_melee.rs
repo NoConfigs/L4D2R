@@ -9,7 +9,9 @@
 //!   the view. Every tick four directions spread from last tick's to this
 //!   tick's are traced from the eye, melee_range (70) x the cosine to the
 //!   view direction long.
-//! - Each entity is damaged once per swing: common infected 175, Smoker,
+//! - Map contacts use 175 damage on first contact and retain the script
+//!   force on repeated traces. A plain wall has no entity owner.
+//! - Each actor is damaged once per swing: common infected 175, Smoker,
 //!   Boomer, Hunter, Spitter and Jockey their remaining health, Charger 65%,
 //!   Witch 25% and Tank 5% of maximum health.
 use super::{Body, Enemy, Rules};
@@ -63,6 +65,10 @@ pub(crate) fn direction(yaw: f32, pitch: f32, attack: &MeleeAttack, progress: f3
     let dpitch = -(p0 * (1. - progress) + p1 * progress).to_radians();
     Quat::from_euler(EulerRot::YXZ, yaw + dyaw, pitch + dpitch, 0.) * Vec3::NEG_Z
 }
+fn map_force(view: Quat, attack: &MeleeAttack) -> Vec3 {
+    let f = attack.force_dir;
+    (view * Vec3::NEG_Z * f.x + view * Vec3::X * f.y + view * Vec3::Y * f.z) * 20.
+}
 /// Damage of one melee hit (103ea520).
 pub(crate) fn damage(
     health: f32,
@@ -88,7 +94,7 @@ pub(crate) struct Swing {
     started: f32,
     previous: Option<Vec3>,
     hit: Vec<Entity>,
-    world: bool,
+    map_hits: Vec<Option<usize>>,
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn swing(
@@ -110,6 +116,7 @@ pub(crate) fn swing(
     playback: Option<Res<crate::l4d2r_animation::PlaybackState>>,
     session: Option<Res<crate::campaign_settings::SessionSettings>>,
     mut cinematic: Option<ResMut<crate::l4d2r_cinematic::MapLogic>>,
+    survival: Option<Res<crate::survival::Round>>,
 ) {
     let weapon = rules.weapons.get(&s.gun().class).unwrap_or(&rules.pistol);
     if s.shot_serial != swing.serial {
@@ -145,10 +152,10 @@ pub(crate) fn swing(
     }
     let progress = ((t - attack.start_time) / (attack.end_time - attack.start_time).max(1e-4)).clamp(0., 1.);
     let origin = body.feet + Vec3::Y * body.stance.eye();
-    let forward = Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.) * Vec3::NEG_Z;
+    let view = Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.);
+    let forward = view * Vec3::NEG_Z;
     let now = direction(body.yaw, body.pitch, &attack, progress);
-    let previous = swing.previous.unwrap_or(now);
-    swing.previous = Some(now);
+    let Some(previous) = swing.previous.replace(now) else { return };
     let difficulty = session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
     let cause = if weapon.damage_flags & 4 != 0 {
         crate::infected_death::Cause::Slash
@@ -156,13 +163,13 @@ pub(crate) fn swing(
         crate::infected_death::Cause::Blunt
     };
     for i in 0..4 {
-        let d = previous.lerp(now, i as f32 / 3.).normalize_or_zero();
+        let d = (previous + (now - previous) * (i as f32 / 3.)).normalize_or_zero();
         let length = RANGE * UNIT * d.dot(forward);
         if length <= 0. {
             continue;
         }
-        let wall = c.trace(origin, origin + d * length, Vec3::ZERO);
-        let mut nearest = wall.fraction * length;
+        let (fraction, owner) = c.melee_contact(origin, origin + d * length, 0.);
+        let mut nearest = fraction * length;
         let mut target = None;
         for (entity, t, enemy, _, _) in &enemies {
             if enemy.health <= 0. || t.translation.distance(origin) > length + 2. {
@@ -191,20 +198,15 @@ pub(crate) fn swing(
         }
         let point = origin + d * nearest;
         let Some((entity, group)) = target else {
-            if wall.fraction < 1. && !swing.world {
-                swing.world = true;
-                if let Some(logic) = cinematic.as_mut() {
-                    logic.shoot_prop(origin, d, length, crate::prop_physics::SURVIVOR_MELEE_IMPULSE, &c);
-                    logic.shoot_car_alarm(origin, d, length, &c);
-                    logic.shoot_breakable(
-                        origin,
-                        d,
-                        length,
-                        weapon.damage,
-                        l4d2r_game_core::entities::DamageKind::Club,
-                        &c,
-                    );
+            if fraction < 1. {
+                let first = !swing.map_hits.contains(&owner);
+                if first { swing.map_hits.push(owner); }
+                if let (Some(logic), Some(id)) = (cinematic.as_mut(), owner) {
+                    logic.melee_map_hit(id, origin, point, map_force(view, &attack), first,
+                        l4d2r_game_core::entities::DamageKind::Melee(weapon.damage_flags),
+                        &c, survival.as_deref());
                 }
+                if !first { continue; }
                 if let Some(queue) = sounds.as_mut() {
                     if !weapon.melee_world_sound.is_empty() {
                         queue.play(&weapon.melee_world_sound, Some(point));
@@ -295,8 +297,17 @@ pub(crate) fn swing(
 mod tests {
     use super::*;
     fn attack(start: u8, end: u8) -> MeleeAttack {
-        MeleeAttack { start, end, duration: 1.23, start_time: 0.1, end_time: 0.33, activity: String::new() }
+        MeleeAttack { start, end, duration: 1.23, start_time: 0.1, end_time: 0.33, ..default() }
     }
+    #[test]
+    fn melee_force_uses_signed_eye_basis_and_does_not_normalize() {
+        let mut a = attack(2, 3);
+        a.force_dir = Vec3::new(15., -40., -10.);
+        assert_eq!(map_force(Quat::IDENTITY, &a), Vec3::new(-800., -200., -300.));
+        let pitch = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        assert!(map_force(pitch, &a).abs_diff_eq(Vec3::new(-800., 300., -200.), 0.0001));
+    }
+
     #[test]
     fn swings_sweep_from_start_to_end_direction() {
         // E -> W: from 45 degrees right to 45 degrees left of the view.

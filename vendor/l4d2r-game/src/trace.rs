@@ -59,6 +59,9 @@ pub struct Trace {
     pub hit_brush: Option<usize>,
     pub hit_model: usize,
     pub hit_origin: Vec3,
+    // Same sentinel as unowned map OBBs. Keep BSP model and texture
+    // indices independent of the live entity owning the winning shape.
+    owner: usize,
 }
 
 impl Trace {
@@ -76,10 +79,14 @@ impl Trace {
             hit_brush: None,
             hit_model: 0,
             hit_origin: Vec3::ZERO,
+            owner: usize::MAX,
         }
     }
     pub fn hit(&self) -> bool {
         self.fraction < 1.0
+    }
+    pub fn hit_owner(&self) -> Option<usize> {
+        (self.owner != usize::MAX).then_some(self.owner)
     }
 }
 /// An axial BSP contact face plus a scene-clear swept neighbourhood. Only valid
@@ -841,7 +848,7 @@ impl Tracer {
         mask: u32,
         ignored: Option<usize>,
     ) -> Trace {
-        self.trace_obbs_filtered_set(t, start, end, mins, maxs, mask, ignored, None)
+        self.trace_obbs_filtered_set(t, start, end, mins, maxs, mask, ignored, None, None)
     }
     fn trace_obbs_filtered_set(
         &self,
@@ -853,6 +860,7 @@ impl Tracer {
         mask: u32,
         ignored: Option<usize>,
         ignored_set: Option<&std::collections::HashSet<usize>>,
+        only: Option<usize>,
     ) -> Trace {
         let (lo, hi) = (
             start.min(end) + mins - Vec3::splat(2.0),
@@ -901,6 +909,7 @@ impl Tracer {
             if !o.enabled.get()
                 || o.contents & mask == 0
                 || ignored == Some(o.owner)
+                || only.is_some_and(|owner| owner != o.owner)
                 || ignored_set.is_some_and(|set| set.contains(&o.owner))
                 || self.live_owners.borrow().contains(&o.owner)
                 || o.maxs.cmplt(lo).any()
@@ -958,6 +967,7 @@ impl Tracer {
                         clip_planes(&mut w, &grown, o.contents);
                     }
                     let mut other = w.trace;
+                    other.owner = o.owner;
                     other.end_pos = if other.fraction >= 1.0 {
                         end
                     } else {
@@ -1010,6 +1020,7 @@ impl Tracer {
             }
             let mut other = w.trace;
             other.normal = o.rot * other.normal;
+            other.owner = o.owner;
             other.plane_dist += other.normal.dot(o.center - hc);
             other.end_pos = if other.fraction >= 1.0 {
                 end
@@ -1201,6 +1212,7 @@ impl Tracer {
             model_origin,
             None,
             None,
+            None,
         )
     }
     pub fn box_trace_without_owner(
@@ -1221,6 +1233,7 @@ impl Tracer {
             0,
             Vec3::ZERO,
             Some(owner),
+            None,
             None,
         )
     }
@@ -1243,7 +1256,14 @@ impl Tracer {
             Vec3::ZERO,
             None,
             Some(ignored),
+            None,
         )
+    }
+    /// Reverse penetration trace against the entry entity alone. Include
+    /// every convex piece of that owner, excluding the BSP world.
+    pub fn clip_ray_to_owner(&self, start: Vec3, end: Vec3, mask: u32, owner: usize) -> Trace {
+        self.box_trace_filtered(start, end, Vec3::ZERO, Vec3::ZERO, mask,
+            0, Vec3::ZERO, None, None, Some(owner))
     }
     fn box_trace_filtered(
         &self,
@@ -1256,13 +1276,15 @@ impl Tracer {
         model_origin: Vec3,
         ignored: Option<usize>,
         ignored_set: Option<&std::collections::HashSet<usize>>,
+        only: Option<usize>,
     ) -> Trace {
-        let mut t = self.box_trace_model(start, end, mins, maxs, mask, model, model_origin);
+        let mut t = if only.is_some() { Trace::new(start, end) }
+            else { self.box_trace_model(start, end, mins, maxs, mask, model, model_origin) };
         if model != 0 || t.all_solid {
             return t;
         }
         if !self.obbs.is_empty() {
-            t = self.trace_obbs_filtered_set(t, start, end, mins, maxs, mask, ignored, ignored_set);
+            t = self.trace_obbs_filtered_set(t, start, end, mins, maxs, mask, ignored, ignored_set, only);
             if t.all_solid {
                 return t;
             }
@@ -1281,11 +1303,12 @@ impl Tracer {
             let c = &colliders[index];
             if !(c.active
                 && ignored != Some(owners[index])
+                && !only.is_some_and(|owner| owner != owners[index])
                 && !ignored_set.is_some_and(|s| s.contains(&owners[index])))
             {
                 continue;
             }
-            let other = match &c.shape {
+            let mut other = match &c.shape {
                 ColliderShape::Convexes { contents, .. } => {
                     if contents & mask == 0 {
                         continue;
@@ -1369,6 +1392,7 @@ impl Tracer {
                     self.trace_box_collider(start, end, mins, maxs, *bmin, *bmax, *contents)
                 }
             };
+            other.owner = owners[index];
             t = merge_traces(t, other, start, end);
             if t.all_solid {
                 break;
@@ -2047,9 +2071,6 @@ mod brush_cache_tests {
     fn certified_floor_patch_matches_full_scene_with_plane_epsilon() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps/rewrite_lab.bsp");
-        if !path.exists() {
-            return;
-        }
         let bsp = std::sync::Arc::new(Bsp::parse(std::fs::read(path).unwrap()).unwrap());
         let tracer = Tracer::new(bsp);
         let half = Vec3::splat(0.02);
@@ -2103,9 +2124,6 @@ mod brush_cache_tests {
     fn stacked_prop_grid_matches_full_height_column_traces() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps/rewrite_lab.bsp");
-        if !path.exists() {
-            return;
-        }
         let bsp = std::sync::Arc::new(Bsp::parse(std::fs::read(path).unwrap()).unwrap());
         let mut fast = Tracer::new(bsp);
         let obbs = (0..320)
@@ -2183,11 +2201,18 @@ mod brush_cache_tests {
         let start = Vec3::X * -20.;
         let end = Vec3::X * 40.;
         let trace = |owners: &std::collections::HashSet<usize>| tracer.trace_obbs_filtered_set(
-            Trace::new(start, end), start, end, Vec3::ZERO, Vec3::ZERO, CONTENTS_SOLID, None, Some(owners));
+            Trace::new(start, end), start, end, Vec3::ZERO, Vec3::ZERO, CONTENTS_SOLID, None, Some(owners), None);
         assert!(trace(&Default::default()).fraction < 0.5);
+        assert_eq!(trace(&Default::default()).hit_owner(), Some(17));
         let skipped = trace(&std::collections::HashSet::from([17]));
         assert!(skipped.fraction > 0.5 && skipped.fraction < 1.);
+        assert_eq!(skipped.hit_owner(), Some(18));
+        assert_eq!(trace(&std::collections::HashSet::from([17,18])).hit_owner(), None);
         assert_eq!(trace(&std::collections::HashSet::from([17,18])).fraction, 1.);
+        let exit = tracer.clip_ray_to_owner(end, start, MASK_SHOT, 17);
+        assert_eq!(exit.hit_owner(), Some(17));
+        assert!((exit.end_pos.x - 5.).abs() <= DIST_EPSILON + 1e-5);
+        assert!(!tracer.clip_ray_to_owner(end, start, MASK_SHOT, 19).hit());
     }
     #[test]
     fn cached_prop_candidates_follow_activity_and_geometry_changes() {
@@ -2230,7 +2255,6 @@ mod brush_cache_tests {
     #[test]
     fn lab_floor_position_tests_agree_with_sweeps_inside_empty_leaf() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps/rewrite_lab.bsp");
-        if !path.exists() { return; }
         let bsp = std::sync::Arc::new(Bsp::parse(std::fs::read(path).unwrap()).unwrap());
         let tracer = Tracer::new(bsp);
         let half = Vec3::splat(0.02);
@@ -2244,9 +2268,6 @@ mod brush_cache_tests {
     fn brush_bounds_match_unfiltered_clipping_for_lab_sweeps_and_position_tests() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps/rewrite_lab.bsp");
-        if !path.exists() {
-            return;
-        }
         let bsp = std::sync::Arc::new(Bsp::parse(std::fs::read(path).unwrap()).unwrap());
         let fast = Tracer::new(bsp.clone());
         let mut control = Tracer::new(bsp);

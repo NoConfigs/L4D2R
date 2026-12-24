@@ -42,9 +42,41 @@ pub struct Durability {
 #[derive(Clone, Copy, Debug)]
 pub enum DamageKind {
     Bullet,
+    /// Complete ammo and upgrade bits for a direct firearm impact.
+    Firearm(u32),
     Club,
+    /// Script flags in addition to the game's DMG_MELEE bit.
+    Melee(u32),
+    Chainsaw,
     Burn,
     Blast,
+}
+
+impl DamageKind {
+    fn scaled(self, damage: f32, d: &Durability) -> f32 {
+        damage * match self {
+            Self::Bullet => d.bullets,
+            Self::Firearm(bits) => {
+                // GetBreakableDamage applies each matching modifier in order.
+                let mut value = damage * if bits & (1 << 29) != 0 { d.bullets * 2. } else { d.bullets };
+                if bits & 64 != 0 { value *= d.explosive; }
+                if bits & 8 != 0 { value *= d.fire; }
+                return value;
+            }
+            Self::Club => d.club,
+            Self::Melee(flags) if flags & 128 != 0 => d.club,
+            Self::Melee(_) | Self::Chainsaw => 1.,
+            Self::Burn => d.fire,
+            Self::Blast => d.explosive,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PropDamageAction {
+    ApplyImpulse,
+    ReleaseByForce,
+    ReleaseByHealth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +394,9 @@ pub struct EntityWorld {
     io_actor: Option<u64>,
     pub cine: Cine,
     pub durability: HashMap<usize, Durability>,
+    pub no_damage_force_models: HashSet<String>,
+    pub melee_immune_models: HashSet<String>,
+    damage_force_overrides: HashMap<usize, bool>,
     touchers: HashMap<usize, HashSet<u64>>,
     /// Every accepted `use_ent` (entity, the opener's position for a prop
     /// door), for multiplayer to replay in the other games.
@@ -722,6 +757,9 @@ impl EntityWorld {
             io_actor: None,
             cine: Cine::default(),
             durability: HashMap::new(),
+            no_damage_force_models: HashSet::new(),
+            melee_immune_models: HashSet::new(),
+            damage_force_overrides: HashMap::new(),
             touchers: HashMap::new(),
             uses: Vec::new(),
             opener: None,
@@ -1019,6 +1057,13 @@ impl EntityWorld {
     pub fn set_keyvalue(&mut self, ent: usize, key: &str, value: &str) {
         let Some(e) = self.ents.get_mut(ent) else { return };
         let lower = key.to_ascii_lowercase();
+        if lower == "nodamageforces" {
+            // KeyValue only adds the flag. EnableDamageForces clears it.
+            if value.trim().parse::<i32>().unwrap_or(0) != 0 {
+                self.damage_force_overrides.insert(ent, false);
+            }
+            return;
+        }
         let vec3 = |v: &str| {
             let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             (n.len() == 3).then(|| Vec3::new(n[0], n[1], n[2]))
@@ -1592,7 +1637,7 @@ impl EntityWorld {
             return (e.me.origin, e.me.angles);
         }
         let matrix = self.world_matrix(i);
-        (matrix.w_axis.truncate(), templates::matrix_angles(matrix))
+        (matrix.w_axis.truncate(), crate::mapents::matrix_angles(matrix))
     }
 
     fn change_parent(&mut self, id: usize, parent: Option<usize>) {
@@ -1841,16 +1886,22 @@ impl EntityWorld {
         }
         let me = &self.ents[id].me;
         let negated = me.kv("Negated").is_some_and(|v| v.trim() == "1");
-        // DMG_BULLET 2, DMG_BURN 8, DMG_BLAST 64, DMG_CLUB 128.
+        // TERROR aliases SLOWBURN and DISSOLVE for melee and chainsaw.
         let bits = match kind {
             DamageKind::Bullet => 2,
+            DamageKind::Firearm(flags) => flags as i32,
             DamageKind::Burn => 8,
             DamageKind::Blast => 64,
             DamageKind::Club => 128,
+            DamageKind::Melee(flags) => (flags as i32) | (1 << 21),
+            DamageKind::Chainsaw => 1 << 26,
         };
+        let required = me.kv_i32("damagetype").unwrap_or(0);
         let pass = match me.classname.as_str() {
-            "filter_damage_type" => bits & me.kv_i32("damagetype").unwrap_or(0) != 0,
-            "filter_melee_damage" => matches!(kind, DamageKind::Club),
+            "filter_damage_type" if required == 2 => bits & 2 != 0,
+            "filter_damage_type" => bits == required,
+            "filter_melee_damage" => matches!(kind, DamageKind::Melee(_) | DamageKind::Chainsaw)
+                && (required <= 0 || bits & required != 0),
             "filter_multi" => {
                 let children: Vec<String> = (1..=10)
                     .filter_map(|i| me.kv(&format!("Filter{i:02}")).map(str::to_owned))
@@ -1880,6 +1931,31 @@ impl EntityWorld {
         self.damage_entity_for_team(ent, dmg, kind, false)
     }
     pub fn damage_entity_for_team(&mut self, ent: usize, dmg: f32, kind: DamageKind, versus_special: bool) -> bool {
+        self.damage_entity_with_force(ent, dmg, kind, versus_special, 0., |world, action| {
+            if action != PropDamageAction::ApplyImpulse {
+                world.unhandled.push((ent, "EnableMotion".into(), String::new()));
+            }
+        })
+    }
+
+    pub fn accepts_damage_kind(&self, ent: usize, kind: DamageKind) -> bool {
+        self.ents[ent].me.kv("damagefilter").is_none_or(|filter| self.damage_filter_passes(filter, kind, 0))
+    }
+
+    fn accepts_damage_forces(&self, ent: usize) -> bool {
+        if let Some(&enabled) = self.damage_force_overrides.get(&ent) {
+            return enabled;
+        }
+        let me = &self.ents[ent].me;
+        me.kv_i32("nodamageforces").unwrap_or(0) == 0
+            && (matches!(me.classname.as_str(), "prop_physics_override" | "prop_dynamic_override")
+                || !me.mdl.as_ref().is_some_and(|model| self.no_damage_force_models.contains(model)))
+    }
+
+    /// Damage force is in Source units. Only the health branch of
+    /// CPhysicsProp::OnTakeDamage calls VPhysicsTakeDamage a second time.
+    pub fn damage_entity_with_force(&mut self, ent: usize, dmg: f32, kind: DamageKind,
+        versus_special: bool, force: f32, mut apply: impl FnMut(&mut Self, PropDamageAction)) -> bool {
         // Brush barricades with an authored infected-only break type are not
         // damaged by survivor weapons, ordinary commons, or campaign hits.
         if self.ents.get(ent).is_some_and(|e| e.me.classname == "func_breakable"
@@ -1890,12 +1966,26 @@ impl EntityWorld {
             let me = &self.ents[ent].me;
             println!("L4D2RDAMAGE t={:.2} ent={ent} {} {:?} dmg={dmg} kind={kind:?}", self.time, me.classname, me.mdl);
         }
-        if !self.ents.get(ent).is_some_and(|e| e.alive) || !dmg.is_finite() || dmg <= 0. {
+        let repeated_melee = dmg == 0. && force > 0. && matches!(kind, DamageKind::Melee(_));
+        if !self.ents.get(ent).is_some_and(|e| e.alive) || !dmg.is_finite() || (dmg <= 0. && !repeated_melee) {
             return false;
         }
-        // The entity's damage filter (`damagefilter`, SetDamageFilter).
-        if let Some(filter) = self.ents[ent].me.kv("damagefilter").map(str::to_owned) {
-            if !self.damage_filter_passes(&filter, kind, 0) {
+        if !self.accepts_damage_kind(ent, kind) { return false; }
+        // CBreakableProp checks the minimum both before and after model
+        // scaling. CPhysicsProp still evaluates its own release thresholds.
+        if self.ents[ent].me.classname.starts_with("prop_physics") {
+            let minimum = self.ents[ent].me.kv_i32("minhealthdmg").unwrap_or(0) as f32;
+            let durability = self.durability.get(&ent);
+            let rejected = dmg < minimum || durability.is_some_and(|d| kind.scaled(dmg, d) < minimum);
+            if rejected || repeated_melee {
+                let health = durability.map_or_else(|| match self.ents[ent].kind {
+                    Kind::Breakable { health } => health,
+                    _ => 0.,
+                }, |d| d.health);
+                if !rejected && self.accepts_damage_forces(ent) {
+                    apply(self, PropDamageAction::ApplyImpulse);
+                }
+                self.release_prop_motion(ent, force, health, &mut apply);
                 return false;
             }
         }
@@ -1914,20 +2004,33 @@ impl EntityWorld {
             self.events.push(EntEvent::SurfaceDamage { ent, damage:dmg, kind });
             return false; // The pane adapter keeps the surface alive after initial fracture.
         }
+        // CBaseEntity::OnTakeDamage gates only the ordinary impulse.
+        // CPhysicsProp still sees the original force for its release checks.
+        if force > 0. && self.accepts_damage_forces(ent) {
+            apply(self, PropDamageAction::ApplyImpulse);
+        }
+        // CBreakableProp temporarily uses DAMAGE_EVENTS_ONLY for club and
+        // slash. Preserve the ordinary impulse and CPhysicsProp release logic.
+        let melee = matches!(kind, DamageKind::Club)
+            || matches!(kind, DamageKind::Melee(flags) if flags & (4 | 128) != 0);
+        if melee && self.ents[ent].me.mdl.as_ref().is_some_and(|m| self.melee_immune_models.contains(m)) {
+            let health = self.durability.get(&ent).map_or_else(|| match self.ents[ent].kind {
+                Kind::Breakable { health } => health,
+                _ => 0.,
+            }, |d| d.health);
+            self.release_prop_motion(ent, force, health, &mut apply);
+            return false;
+        }
         let health = if let Some(d) = self.durability.get_mut(&ent) {
             // Owned server 101a37b0 / constant105d3580: a >=40 blast
             // promotes ordinary damageable rotating-door damage to max health.
-            let dmg = if matches!(kind, DamageKind::Blast)
+            let blast = matches!(kind, DamageKind::Blast)
+                || matches!(kind, DamageKind::Firearm(bits) if bits & 64 != 0);
+            let dmg = if blast
                 && dmg >= 40. && matches!(self.ents[ent].kind, Kind::Door(_)) {
                 d.maximum
             } else { dmg };
-            d.health -= dmg
-                * match kind {
-                    DamageKind::Bullet => d.bullets,
-                    DamageKind::Club => d.club,
-                    DamageKind::Burn => d.fire,
-                    DamageKind::Blast => d.explosive,
-                };
+            d.health -= kind.scaled(dmg, d);
             if let Kind::Breakable { health } = &mut self.ents[ent].kind {
                 *health = d.health;
             }
@@ -1936,6 +2039,7 @@ impl EntityWorld {
             *health -= dmg;
             *health
         } else {
+            self.release_prop_motion(ent, force, 0., &mut apply);
             return false;
         };
         let broke = health <= 0.0;
@@ -1943,8 +2047,22 @@ impl EntityWorld {
             self.break_ent(ent);
         } else {
             self.fire_output_value(ent, "OnHealthChanged", Some(&health.to_string()), None);
+            self.release_prop_motion(ent, force, health, &mut apply);
         }
         broke
+    }
+
+    fn release_prop_motion(&mut self, ent: usize, force: f32, health: f32,
+        enable: &mut impl FnMut(&mut Self, PropDamageAction)) {
+        if !self.ents[ent].me.classname.starts_with("prop_physics") { return; }
+        if self.ents[ent].me.kv_f32("forcetoenablemotion").is_some_and(|limit| limit > 0. && force >= limit) {
+            enable(self, PropDamageAction::ReleaseByForce);
+            self.set_keyvalue(ent, "forcetoenablemotion", "0");
+        }
+        if self.ents[ent].me.kv_i32("damagetoenablemotion").is_some_and(|limit| limit > 0 && health < limit as f32) {
+            self.set_keyvalue(ent, "damagetoenablemotion", "0");
+            enable(self, PropDamageAction::ReleaseByHealth);
+        }
     }
 
     pub fn break_ent(&mut self, ent: usize) {
@@ -2026,6 +2144,10 @@ impl EntityWorld {
         }
         if inp == "spawnzombie" && self.ents[ent].me.classname == "info_zombie_spawn" && self.ents[ent].alive {
             self.cine.zombie_spawns.push(ent);
+            return;
+        }
+        if matches!(inp.as_str(), "enabledamageforces" | "disabledamageforces") {
+            self.damage_force_overrides.insert(ent, inp == "enabledamageforces");
             return;
         }
         if inp == "setdamagefilter" {
@@ -3102,16 +3224,11 @@ fn k_is_output(name: &str) -> bool {
 
 fn initial_kind(me: &MapEnt, bsp: &Bsp) -> Kind {
     let f = |k: &str, d: f32| me.kv_f32(k).unwrap_or(d);
-    // UNVERIFIED: window panes are `prop_physics` whose `prop_data` base is `Glass.*`; the model name stands in and health 1 is a guess.
-    if matches!(
-        me.classname.as_str(),
-        "prop_physics" | "prop_physics_override" | "prop_physics_multiplayer"
-    ) {
-        if let Some(m) = me.mdl.as_deref() {
-            let m = m.to_ascii_lowercase();
-            if m.contains("window") && m.contains("glass") {
-                return Kind::Breakable { health: 1.0 };
-            }
+    // CBaseProp::KeyValue only accepts authored health for overrides.
+    // Ordinary health comes from the model when its geometry is registered.
+    if matches!(me.classname.as_str(), "prop_physics_override" | "prop_dynamic_override") {
+        if let Some(health) = me.kv_f32("health").filter(|v| *v > 0.) {
+            return Kind::Breakable { health };
         }
     }
     match me.classname.as_str() {

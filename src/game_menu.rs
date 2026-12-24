@@ -2992,6 +2992,8 @@ mod tests {
             penetration: Default::default(),
             pellets: 1,
             range_modifier: 1.,
+            gain_range: 0.,
+            bullet_ammo: None,
             scatter: Vec2::ZERO,
             accuracy: Default::default(),
             muzzle_effect: String::new(),

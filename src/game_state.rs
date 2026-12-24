@@ -7,6 +7,8 @@ pub struct Weapon {
     /// Retail bullet penetration (bullet_penetration).
     pub penetration: crate::bullet_penetration::Penetration,
     pub range_modifier: f32,
+    pub gain_range: f32,
+    pub bullet_ammo: Option<crate::ballistics::BulletAmmo>,
     pub scatter: Vec2,
     pub accuracy: crate::ballistics::Accuracy,
     pub muzzle_effect: String,
@@ -41,6 +43,8 @@ pub struct Weapon {
 /// One melee script attack (scripts/melee/*.txt "primaryattacks").
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeleeAttack {
+    /// Script force components in eye forward, right, up order.
+    pub force_dir: Vec3,
     /// Swing directions: N S E W NE SE SW NW = 0..7 (server melee info).
     pub start: u8,
     pub end: u8,
@@ -79,13 +83,21 @@ pub fn melee_attacks(tokens: &[String], block: &str) -> Vec<MeleeAttack> {
             break;
         }
         i += 2;
-        let mut attack = MeleeAttack::default();
+        let mut attack = MeleeAttack { start: 2, end: 3, duration: 1., ..default() };
         while i + 1 < tokens.len() && tokens[i] != "}" {
             let value = &tokens[i + 1];
             let number = || value.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.);
             match tokens[i].to_ascii_lowercase().as_str() {
                 "startdir" => attack.start = melee_direction(value),
                 "enddir" => attack.end = melee_direction(value),
+                "force_dir" => {
+                    let mut fields = value.split_whitespace().map(|v| v.parse::<f32>());
+                    attack.force_dir = match (fields.next(), fields.next(), fields.next()) {
+                        (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) if Vec3::new(x,y,z).is_finite() =>
+                            Vec3::new(x, y, z),
+                        _ => Vec3::ZERO,
+                    };
+                }
                 "duration" => attack.duration = number(),
                 "starttime" => attack.start_time = number(),
                 "endtime" => attack.end_time = number(),
@@ -171,6 +183,9 @@ impl Weapon {
             penetration: crate::bullet_penetration::Penetration::from_script(&number),
             pellets: number("Bullets", 1.).clamp(1., 32.) as u8,
             range_modifier: number("RangeModifier", 1.).clamp(0., 1.),
+            gain_range: number("GainRange", 0.),
+            bullet_ammo: get("primary_ammo")
+                .and_then(|name| crate::ballistics::BulletAmmo::lookup(&name.to_ascii_uppercase())),
             // Retail shotgun scripts name these PelletScatterPitch/Yaw.
             scatter: Vec2::new(
                 number("PelletScatterPitch", number("ScatterPitch", 0.)),
@@ -322,17 +337,40 @@ impl Weapon {
         }
     }
     pub fn damage_at(&self, distance: f32) -> f32 {
-        self.damage
-            * self
-                .range_modifier
-                .powf((distance / crate::collision::UNIT / 500.).max(0.))
+        let inches = distance / crate::collision::UNIT;
+        if inches <= 0. { return self.damage; }
+        let mut falloff = self.range_modifier.powf(inches / 500.);
+        if self.gain_range > 0. && inches > self.gain_range {
+            if distance >= self.range { return 0.; }
+            let x = 1. - (inches - self.gain_range) / (self.range / crate::collision::UNIT - self.gain_range);
+            // mathlib Gain(x, 0.8) uses Bias with the complementary amount.
+            let exponent = (1.0_f32 - 0.8).ln() * -1.4427;
+            falloff *= if x < 0.5 { 0.5 * (2. * x).powf(exponent) }
+                else { 1. - 0.5 * (2. - 2. * x).powf(exponent) };
+        }
+        self.damage * falloff
+    }
+    pub fn ammo_definition(&self) -> Option<crate::ballistics::BulletAmmo> {
+        self.bullet_ammo.or_else(|| crate::ballistics::BulletAmmo::lookup(&self.class))
+    }
+    pub fn shot_penetration(&self, upgrade: Option<crate::upgrades::Kind>) -> crate::bullet_penetration::Penetration {
+        let mut shot = self.penetration;
+        if upgrade.is_some() { shot.power = 0.; }
+        if upgrade == Some(crate::upgrades::Kind::Explosive) {
+            shot.layers = 1;
+            shot.explosive = true;
+        }
+        shot
+    }
+    pub fn direct_damage(&self, distance: f32, upgrade: Option<crate::upgrades::Kind>) -> f32 {
+        let damage = self.damage_at(distance);
+        if upgrade == Some(crate::upgrades::Kind::Explosive) && self.buckshot() {
+            damage * self.pellets as f32
+        } else { damage }
     }
     /// DMG_BUCKSHOT: the weapons on AMMO_TYPE_SHOTGUN / AMMO_TYPE_AUTOSHOTGUN.
     pub fn buckshot(&self) -> bool {
-        matches!(
-            self.class.as_str(),
-            "weapon_pumpshotgun" | "weapon_shotgun_chrome" | "weapon_autoshotgun" | "weapon_shotgun_spas"
-        )
+        self.ammo_definition().is_some_and(|a| a.flags & crate::infected_gore::DMG_BUCKSHOT != 0)
     }
     pub fn medical(&self) -> bool {
         matches!(
@@ -1165,6 +1203,8 @@ pub(crate) mod tests {
             penetration: Default::default(),
             pellets: 1,
             range_modifier: 1.,
+            gain_range: 0.,
+            bullet_ammo: None,
             scatter: Vec2::ZERO,
             accuracy: Default::default(),
             muzzle_effect: String::new(),
@@ -1417,9 +1457,7 @@ mod dual_tests {
     fn owned_melee_icons_and_impact_sounds_are_valid() {
         let root =
             std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
-        if !root.exists() {
-            return;
-        }
+        assert!(root.is_dir(), "missing installed melee fixtures at {}", root.display());
         let mut assets = SourceAssets::new(root, vec![]).unwrap();
         let sounds = crate::source_sound::Registry::load(&mut assets).unwrap();
         for name in [
@@ -1471,6 +1509,7 @@ mod dual_tests {
         assert_eq!(
             axe.melee_attacks[1],
             MeleeAttack {
+                force_dir: Vec3::new(5., 5., 10.),
                 start: 3,
                 end: 2,
                 duration: 1.23,

@@ -994,15 +994,15 @@ pub fn update(
                                 fx.hits.push((eye_at + ray * w.entry, w.normal, w.material));
                             }
                         }
-                        logic.shoot_prop_with(eye_at, ray, range, minigun_effect_impulse, &collision);
+                        let prop = logic.shoot_prop_with(eye_at, ray, range, minigun_effect_impulse, &collision);
                         logic.shoot_car_alarm(eye_at, ray, range, &collision);
-                        logic.shoot_breakable(
+                        logic.shoot_breakable_with_hit(
                             eye_at,
                             ray,
                             range,
                             minigun_effect_damage(),
                             l4d2r_game_core::entities::DamageKind::Bullet,
-                            &collision,
+                            &collision, false, prop,
                         );
                     }
                 }

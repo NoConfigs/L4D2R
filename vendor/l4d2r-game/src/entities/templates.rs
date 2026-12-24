@@ -1,7 +1,7 @@
 //! Point-template membership is fixed when the map is parsed. Later spawns
 //! must not pick up newly created entities or reuse consumed connections.
-use super::{Ent, EntEvent, EntityWorld, HashMap, HashSet, Kind, Mat4, Vec3, initial_kind};
-use crate::mapents::entity_matrix;
+use super::{Ent, EntEvent, EntityWorld, HashMap, HashSet, Kind, initial_kind};
+use crate::mapents::{entity_matrix, matrix_angles};
 
 #[derive(Default)]
 pub(super) struct Templates {
@@ -81,17 +81,6 @@ fn fix_names(group: &mut [Ent], instance: usize) {
     }
 }
 
-pub(super) fn matrix_angles(m: Mat4) -> Vec3 {
-    let (f, l) = (m.x_axis, m.y_axis);
-    let xy = (f.x * f.x + f.y * f.y).sqrt();
-    let (yaw, roll) = if xy > 0.001 {
-        (f.y.atan2(f.x), l.z.atan2(m.z_axis.z))
-    } else {
-        ((-l.x).atan2(l.y), 0.)
-    };
-    Vec3::new((-f.z).atan2(xy).to_degrees(), yaw.to_degrees(), roll.to_degrees())
-}
-
 impl EntityWorld {
     pub(super) fn spawn_template(&mut self, caller: usize) {
         let template = if self.ents[caller].me.classname == "env_entity_maker" {
@@ -126,6 +115,11 @@ impl EntityWorld {
                 }
                 self.parent_bind[source] = entity_matrix(e.me.origin, e.me.angles);
                 self.ents[source] = e;
+                if let Some(d) = self.durability.get(&source) {
+                    if !matches!(self.ents[source].kind, Kind::Door(_)) {
+                        self.ents[source].kind = Kind::Breakable { health: d.health };
+                    }
+                }
                 self.fog.changed(source, &self.ents[source]);
                 source
             } else {

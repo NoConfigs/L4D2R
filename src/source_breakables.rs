@@ -55,9 +55,12 @@ pub struct DoorDamage {
 }
 fn model_data(assets: &mut SourceAssets, path: &str) -> Option<kv::Block> {
     let bytes = assets.read(path).ok()?;
-    let at = binary::u32_at(&bytes, 312).ok()? as usize;
-    let len = binary::u32_at(&bytes, 316).ok()? as usize;
-    let node = kv::blocks(&String::from_utf8_lossy(binary::range(&bytes, at, len).ok()?));
+    model_keyvalues(&bytes)
+}
+pub(crate) fn model_keyvalues(bytes: &[u8]) -> Option<kv::Block> {
+    let at = binary::u32_at(bytes, 312).ok()? as usize;
+    let len = binary::u32_at(bytes, 316).ok()? as usize;
+    let node = kv::blocks(&String::from_utf8_lossy(binary::range(bytes, at, len).ok()?));
     Some(node.children.get("mdlkeyvalue").cloned().unwrap_or(node))
 }
 fn door_settings(node: &kv::Block, skin: i32) -> Option<&kv::Block> {
@@ -227,19 +230,125 @@ pub fn model_health(assets: &mut SourceAssets, path: &str) -> f32 {
     parse(inherited(base, &data, 0).get("health")).unwrap_or(0.)
 }
 
-pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld) -> HashMap<usize, Durability> {
+fn suppresses_damage_force(block: &kv::Block) -> bool {
+    matches!(block.values.get("explosion_type").map(String::as_str),
+        Some("grenade" | "molotov" | "fireworks"))
+}
+
+/// Base sections put interactions alongside their values. A model puts
+/// them next to prop_data, one level above the damage fields.
+fn melee_immune(section: &kv::Block) -> bool {
+    section.children.get("fire_interactions")
+        .and_then(|fire| fire.values.get("melee_immune"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+}
+
+pub(crate) type PropBases = BTreeMap<String, kv::Block>;
+
+#[derive(Default)]
+pub(crate) struct ModelDamage {
+    values: BTreeMap<String, String>,
+    glass: bool,
+    surface: String,
+    pub(crate) no_force: bool,
+    pub(crate) immune: bool,
+}
+
+impl ModelDamage {
+    pub(crate) fn parse(node: &kv::Block, bytes: &[u8], bases: &PropBases) -> Self {
+        let surface = binary::u32_at(bytes, 308).ok()
+            .and_then(|at| binary::cstring(bytes, at as usize).ok()).unwrap_or_default();
+        let mut profile = Self { surface, ..default() };
+        let Some(block) = node.children.get("prop_data") else { return profile };
+        let base = block.values.get("base").map_or("", String::as_str);
+        profile.glass = base.to_ascii_lowercase().starts_with("glass.");
+        profile.values = inherited(base, bases, 0);
+        profile.values.extend(block.values.clone());
+        profile.immune = melee_immune(node);
+        profile.no_force = suppresses_damage_force(block);
+        // SetInteraction adds bits. A derived section cannot clear them.
+        let mut section = block;
+        for _ in 0..=16 {
+            let Some(parent) = section.values.get("base")
+                .and_then(|key| bases.get(&key.to_ascii_lowercase())) else { break };
+            profile.immune |= melee_immune(parent);
+            profile.no_force |= suppresses_damage_force(parent);
+            section = parent;
+        }
+        profile
+    }
+
+    pub(crate) fn durability(&self, entity: &l4d2r_game_core::entities::Ent,
+        surface_override: Option<&str>) -> Option<Durability> {
+        let surface = surface_override.unwrap_or(&self.surface);
+        let values = &self.values;
+        let native = |key: &str, fallback: f32| {
+            values
+                .get(key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(fallback)
+        };
+        let authored = entity.me.kv_f32("health").unwrap_or(0.);
+        let health = match entity.me.classname.as_str() {
+            "prop_physics_override" | "prop_dynamic_override" => authored,
+            "prop_physics" | "prop_physics_multiplayer" | "prop_dynamic" => native("health", 0.),
+            _ if authored > 0. => authored,
+            _ => native("health", match entity.kind {
+                Kind::Breakable { health } => health,
+                _ => 0.,
+            }),
+        };
+        if health <= 0. { return None; }
+        let glass = self.glass
+            || surface.to_ascii_lowercase().contains("glass")
+            || entity.me.kv_i32("material") == Some(0);
+        let sound = entity
+            .me
+            .kv("breaksound")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if entity.me.classname.starts_with("func_breakable") {
+                    material_sound(entity.me.kv_i32("material").unwrap_or(0))
+                } else if glass {
+                    "Breakable.Glass"
+                } else if surface.contains("metal") {
+                    "Breakable.Metal"
+                } else if surface.contains("concrete") {
+                    "Breakable.Concrete"
+                } else {
+                    "Breakable.Crate"
+                }
+                .into()
+            });
+        Some(Durability {
+            health,
+            maximum: health,
+            bullets: native("dmg.bullets", 1.).max(0.),
+            club: native("dmg.club", 1.).max(0.),
+            explosive: native("dmg.explosive", 1.).max(0.),
+            fire: native("dmg.fire", 1.).max(0.),
+            sound,
+        })
+    }
+}
+
+pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld)
+    -> (HashMap<usize, Durability>, PropBases) {
     let root = assets
         .read("scripts/propdata.txt")
         .ok()
         .map(|b| kv::blocks(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
-    let data = root
+    let bases = root
         .children
         .get("propdata.txt")
         .map(|b| &b.children)
         .cloned()
         .unwrap_or_default();
-    let mut models: HashMap<String, Option<(kv::Block, String)>> = HashMap::new();
+    let empty = ModelDamage::default();
+    let mut models: HashMap<String, Option<(kv::Block, ModelDamage)>> = HashMap::new();
     let mut result = HashMap::new();
     for (id, entity) in world.ents.iter_mut().enumerate() {
         // ambient_generic uses health as volume; several other point entities also
@@ -265,41 +374,22 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld) -> HashMap<
         {
             continue;
         }
-        let mut values = BTreeMap::new();
-        let mut surface = String::new();
-        let mut base = String::new();
+        let mut profile = &empty;
+        let mut surface = None;
         let mut damageable_door = false;
         if let Some(path) = &entity.me.mdl {
             let model = models.entry(path.clone()).or_insert_with(|| {
                 let bytes = assets.read(path).ok()?;
-                let at = binary::u32_at(&bytes, 312).ok()? as usize;
-                let len = binary::u32_at(&bytes, 316).ok()? as usize;
-                let node = kv::blocks(&String::from_utf8_lossy(
-                    binary::range(&bytes, at, len).ok()?,
-                ));
-                let surface = binary::u32_at(&bytes, 308)
-                    .ok()
-                    .and_then(|at| binary::cstring(&bytes, at as usize).ok())
-                    .unwrap_or_default();
-                Some((
-                    node.children.get("mdlkeyvalue").cloned().unwrap_or(node),
-                    surface,
-                ))
+                let node = model_keyvalues(&bytes)?;
+                let damage = ModelDamage::parse(&node, &bytes, &bases);
+                Some((node, damage))
             });
-            if let Some((node, prop)) = model {
-                surface = prop.clone();
-                if let Some(block) = node.children.get("prop_data") {
-                    base = block.values.get("base").cloned().unwrap_or_default();
-                    values = inherited(&base, &data, 0);
-                    values.extend(block.values.clone());
-                }
-                if let Some(defaults) = door_settings(node, entity.me.kv_i32("skin").unwrap_or(0))
-                {
-                    surface = defaults
-                        .values
-                        .get("surfaceprop")
-                        .cloned()
-                        .unwrap_or(surface);
+            if let Some((node, damage)) = model {
+                profile = damage;
+                if damage.no_force { world.no_damage_force_models.insert(path.clone()); }
+                if damage.immune { world.melee_immune_models.insert(path.clone()); }
+                if let Some(defaults) = door_settings(node, entity.me.kv_i32("skin").unwrap_or(0)) {
+                    surface = defaults.values.get("surfaceprop").map(String::as_str);
                     damageable_door = defaults.values.contains_key("damage1");
                 }
             }
@@ -307,60 +397,8 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld) -> HashMap<
         if matches!(entity.kind, Kind::Door(_)) && !damageable_door {
             continue;
         }
-        let native = |key: &str, fallback: f32| {
-            values
-                .get(key)
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|v| v.is_finite())
-                .unwrap_or(fallback)
-        };
-        let health = entity
-            .me
-            .kv_f32("health")
-            .filter(|n| *n > 0.)
-            .unwrap_or_else(|| {
-                native(
-                    "health",
-                    match entity.kind {
-                        Kind::Breakable { health } => health,
-                        _ => 0.,
-                    },
-                )
-            });
-        if health <= 0. {
-            continue;
-        }
-        let glass = base.to_ascii_lowercase().starts_with("glass.")
-            || surface.to_ascii_lowercase().contains("glass")
-            || entity.me.kv_i32("material") == Some(0);
-        let sound = entity
-            .me
-            .kv("breaksound")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if entity.me.classname.starts_with("func_breakable") {
-                    material_sound(entity.me.kv_i32("material").unwrap_or(0))
-                } else if glass {
-                    "Breakable.Glass"
-                } else if surface.contains("metal") {
-                    "Breakable.Metal"
-                } else if surface.contains("concrete") {
-                    "Breakable.Concrete"
-                } else {
-                    "Breakable.Crate"
-                }
-                .into()
-            });
-        let durability = Durability {
-            health,
-            maximum: health,
-            bullets: native("dmg.bullets", 1.).max(0.),
-            club: native("dmg.club", 1.).max(0.),
-            explosive: native("dmg.explosive", 1.).max(0.),
-            fire: native("dmg.fire", 1.).max(0.),
-            sound,
-        };
+        let Some(durability) = profile.durability(entity, surface) else { continue };
+        let health = durability.health;
         if !matches!(entity.kind, Kind::Door(_)) {
             entity.kind = Kind::Breakable { health };
         }
@@ -368,12 +406,28 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld) -> HashMap<
     }
     world.durability = result.clone();
     println!("Native damageable props/doors: {}", result.len());
-    result
+    (result, bases)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn melee_interaction_uses_model_sibling_or_inherited_propdata_section() {
+        let bases = kv::blocks(r#"
+            "Base" { "fire_interactions" { "melee_immune" "Yes" } }
+            "Child" { "base" "BASE" "fire_interactions" { "melee_immune" "no" } }
+        "#).children;
+        for (text, expected) in [
+            (r#"prop_data { "base" "Child" }"#, true),
+            (r#"prop_data { "health" "100" } fire_interactions { "melee_immune" "YES" }"#, true),
+            (r#"prop_data { "health" "100" fire_interactions { "melee_immune" "yes" } }"#, false),
+            (r#"prop_data { "health" "100" } fire_interactions { "melee_immune" "1" }"#, false),
+            (r#"fire_interactions { "melee_immune" "yes" }"#, false),
+        ] {
+            assert_eq!(ModelDamage::parse(&kv::blocks(text), &[], &bases).immune, expected, "{text}");
+        }
+    }
     #[test]
     fn streets_canisters_use_native_health_hulls_and_distinct_reactions() {
         let root = std::path::Path::new(

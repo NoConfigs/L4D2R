@@ -13,8 +13,9 @@
 //!   passed through without using a layer: shotgun pellets within 300
 //!   units, sniper rounds within 8192.
 //! - Otherwise each hit uses a layer, and on the last layer the bullet
-//!   stops. Before that a wall is passed only if its far side is found 12
-//!   or 24 units in (103c45c0) and its thickness is at most
+//!   stops. BSP exits use 12, 24 and 36 unit probes. Entity exits clip
+//!   the reverse ray to that owner and require less than 24 units
+//!   except for windows. Ordinary thickness is limited to
 //!   PenetrationPower x the entry material's modifier (1024b680), doubled
 //!   when both faces are the same wood or metal.
 //! - The loop also ends once the exit point is past the weapon's range.
@@ -28,6 +29,7 @@ use crate::collision::UNIT;
 /// A weapon's penetration values, distances in rewrite units.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Penetration {
+    pub explosive: bool,
     pub layers: u32,
     pub power: f32,
     pub max_distance: f32,
@@ -37,6 +39,7 @@ impl Penetration {
     /// From the weapon script keys (Source units).
     pub fn from_script(number: impl Fn(&str, f32) -> f32) -> Self {
         Self {
+            explosive: false,
             layers: number("PenetrationNumLayers", 1.).max(0.) as u32,
             power: number("PenetrationPower", 0.).max(0.) * UNIT,
             max_distance: number("PenetrationMaxDistance", 0.).max(0.) * UNIT,
@@ -58,12 +61,15 @@ pub fn modifier(material: u8) -> f32 {
 /// A world surface on the bullet's path.
 #[derive(Clone, Copy, Debug)]
 pub struct Wall {
+    pub owner: Option<usize>,
+    /// Both faces must have CONTENTS_WINDOW and glass material.
+    pub window: bool,
     pub mark_entry: bool,
     pub mark_exit: bool,
     /// Distance from the muzzle to the entry face.
     pub entry: f32,
     pub normal: Vec3,
-    /// Distance to the exit face, if one was found 12 or 24 units in.
+    /// Distance from the muzzle to the exit face, if found.
     pub exit: Option<f32>,
     pub material: u8,
     pub exit_material: u8,
@@ -83,6 +89,8 @@ pub struct Target<T> {
 /// What one bullet hit.
 #[derive(Debug)]
 pub struct Path<T> {
+    /// Map contacts in travel order, including the stopping face.
+    pub contacts: Vec<(usize, f32)>,
     /// Characters hit, nearest first, with their distances.
     pub hits: Vec<(f32, T)>,
     /// Wall faces the bullet struck or left: (distance, normal, game
@@ -108,7 +116,7 @@ pub fn walk<T>(
     let mut targets = targets.into_iter().peekable();
     let mut layers = pen.layers.max(1);
     let mut from = 0.;
-    let mut path = Path { hits: Vec::new(), marks: Vec::new(), end: range };
+    let mut path = Path { contacts: Vec::new(), hits: Vec::new(), marks: Vec::new(), end: range };
     // Retail stops the multi-trace after 16 traces.
     for _ in 0..15 {
         let next = wall(from).filter(|w| w.entry < range);
@@ -117,7 +125,7 @@ pub fn walk<T>(
             let d = t.distance;
             let (tank, absorbs) = (t.tank, t.absorbs);
             path.hits.push((d, t.value));
-            if tank || absorbs || (pen.max_distance > 0. && d > pen.max_distance) {
+            if pen.explosive || tank || absorbs || (pen.max_distance > 0. && d > pen.max_distance) {
                 path.end = d;
                 return path;
             }
@@ -135,11 +143,14 @@ pub fn walk<T>(
         let Some(w) = next else {
             return path;
         };
+        if let Some(id) = w.owner {
+            path.contacts.push((id, w.entry));
+        }
         if w.mark_entry {
             path.marks.push((w.entry, w.normal, w.material));
         }
         path.end = w.entry;
-        if layers <= 1 || (pen.max_distance > 0. && w.entry > pen.max_distance) {
+        if pen.explosive || (layers <= 1 && !w.window) || (pen.max_distance > 0. && w.entry > pen.max_distance) {
             return path;
         }
         let Some(exit) = w.exit else {
@@ -149,11 +160,11 @@ pub fn walk<T>(
         if w.material == w.exit_material && matches!(w.material, b'W' | b'M') {
             allowed *= 2.;
         }
-        if exit - w.entry > allowed || exit >= range {
+        if (!w.window && exit - w.entry > allowed) || exit >= range {
             return path;
         }
-        layers -= 1;
-        if w.mark_exit {
+        if !w.window { layers -= 1; }
+        if !w.window && w.mark_exit {
             path.marks.push((exit, -w.normal, w.exit_material));
         }
         // Skip any characters inside the wall.
@@ -173,7 +184,10 @@ pub fn world_wall(
 ) -> impl FnMut(f32) -> Option<Wall> + '_ {
     move |from| {
         let start = origin + ray * from;
-        let (t, surface) = collision.trace_with_surface(start, origin + ray * range, Vec3::ZERO);
+        let end = origin + ray * range;
+        let (t, face) = collision.trace_with_surface(start, end, Vec3::ZERO);
+        let owner = face.owner;
+        let surface = face.texture;
         if t.fraction >= 1. {
             return None;
         }
@@ -181,22 +195,44 @@ pub fn world_wall(
         let hit = origin + ray * entry;
         let (material, mark_entry) = impact_surface(surface);
         if surface.is_some_and(|(_, flags)| flags & 0x6 != 0) {
-            return Some(Wall { entry, normal: t.normal, exit: None, material, exit_material: 0, mark_entry: false, mark_exit: false });
+            return Some(Wall { owner, window: false, entry, normal: t.normal, exit: None, material, exit_material: 0, mark_entry: false, mark_exit: false });
         }
         let mut exit = None;
         let (mut exit_material, mut mark_exit) = (0, true);
-        let mut step = STEP;
-        while step <= PROBE {
-            let probe = hit + ray * step * UNIT;
-            let (back, back_surface) = collision.trace_with_surface(probe, hit, Vec3::ZERO);
-            if !back.start_solid && back.fraction < 1. {
-                exit = Some(entry + step * UNIT * (1. - back.fraction));
+        let glass = |bits: u32, mat| bits & l4d2r_game_core::trace::CONTENTS_WINDOW != 0 && mat == b'Y';
+        let mut window = glass(face.contents, material);
+        if owner.is_some() {
+            if let Some((fraction, back_surface, back_contents)) = collision.shot_exit(owner, end, hit) {
+                let thickness = (range - entry) * (1. - fraction);
+                if window || thickness < PROBE * UNIT {
+                    exit = Some(entry + thickness);
+                }
                 (exit_material, mark_exit) = impact_surface(back_surface);
-                break;
+                window &= glass(back_contents, exit_material);
             }
-            step += STEP;
+        } else {
+            // TraceToExit tests distance <= 24 *before* advancing by 12.
+            // Unowned static shapes still use the scene trace fallback.
+            let mut step = 0.;
+            while step <= PROBE {
+                step += STEP;
+                let probe = hit + ray * step * UNIT;
+                let reverse = if face.world_brush {
+                    collision.shot_exit(None, probe, hit)
+                } else {
+                    if step > PROBE { break; }
+                    let (back, other) = collision.trace_with_surface(probe, hit, Vec3::ZERO);
+                    (!back.start_solid && back.fraction < 1.).then_some((back.fraction, other.texture, other.contents))
+                };
+                if let Some((fraction, back_surface, back_contents)) = reverse {
+                    exit = Some(entry + step * UNIT * (1. - fraction));
+                    (exit_material, mark_exit) = impact_surface(back_surface);
+                    window &= glass(back_contents, exit_material);
+                    break;
+                }
+            }
         }
-        Some(Wall { entry, normal: t.normal, exit, material, exit_material, mark_entry, mark_exit })
+        Some(Wall { owner, window, entry, normal: t.normal, exit, material, exit_material, mark_entry, mark_exit })
     }
 }
 
@@ -243,7 +279,7 @@ pub(crate) fn world_material(texinfo: usize) -> u8 {
 mod tests {
     use super::*;
     fn rifle() -> Penetration {
-        Penetration { layers: 2, power: 50. * UNIT, max_distance: 0., character_distance: 0. }
+        Penetration { explosive: false, layers: 2, power: 50. * UNIT, max_distance: 0., character_distance: 0. }
     }
     fn target(d: f32, id: u32) -> Target<u32> {
         Target { distance: d * UNIT, tank: false, absorbs: false, value: id }
@@ -274,7 +310,7 @@ mod tests {
 
     #[test]
     fn shotgun_pellets_pass_commons_only_up_close() {
-        let pen = Penetration { layers: 2, power: 30. * UNIT, max_distance: 500. * UNIT, character_distance: 300. * UNIT };
+        let pen = Penetration { explosive: false, layers: 2, power: 30. * UNIT, max_distance: 500. * UNIT, character_distance: 300. * UNIT };
         let near = walk(pen, 3000. * UNIT, vec![target(50., 1), target(100., 2), target(150., 3)], no_wall);
         assert_eq!(ids(&near), vec![1, 2, 3]);
         let far = walk(pen, 3000. * UNIT, vec![target(600., 1), target(650., 2)], no_wall);
@@ -284,6 +320,63 @@ mod tests {
     }
 
     #[test]
+    fn world_exit_probes_thirty_six_inches_without_swallowing_the_adjacent_owner() {
+        use l4d2_formats::bsp::{Brush, BrushSide, Bsp, Leaf, Model, Plane};
+        use l4d2r_game_core::trace::{Collider, ColliderShape, CONTENTS_SOLID, Tracer};
+        use l4d2r_math::Vec3 as V;
+        use std::sync::{Arc, Mutex};
+        let mut bytes = vec![0; 1036];
+        bytes[..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
+        let mut bsp = Bsp::parse(bytes).unwrap();
+        bsp.models.push(Model {
+            mins: V::splat(-100.), maxs: V::splat(100.), origin: V::ZERO,
+            head_node: -1, first_face: 0, num_faces: 0,
+        });
+        bsp.leafs.push(Leaf {
+            mins: [-100; 3], maxs: [100; 3], contents: 1, cluster: 0,
+            first_leaf_brush: 0, num_leaf_brushes: 1, first_leaf_face: 0, num_leaf_faces: 0,
+        });
+        bsp.leaf_brushes.push(0);
+        bsp.brushes.push(Brush { first_side: 0, num_sides: 6, contents: 1 });
+        for (normal, dist) in [(V::NEG_X, -10.), (V::X, 40.), (V::Y, 5.),
+            (V::NEG_Y, 5.), (V::Z, 5.), (V::NEG_Z, 5.)] {
+            bsp.brush_sides.push(BrushSide { plane: bsp.planes.len() as u16, texinfo: -1, dispinfo: -1, bevel: 0 });
+            bsp.planes.push(Plane { normal, dist, ty: 3 });
+        }
+        let tracer = Tracer::new(Arc::new(bsp));
+        // The 36-inch probe lands inside the prop. World-only tracing
+        // must find the BSP exit anyway. The 30-inch prop cannot be passed.
+        tracer.set_owned_colliders(vec![(7, Collider { active: true, shape: ColliderShape::Box {
+            mins: V::new(42., -5., -5.), maxs: V::new(72., 5., 5.), contents: CONTENTS_SOLID,
+        }})]);
+        let c = crate::collision::Collision::test_native(Arc::new(Mutex::new(tracer)));
+        let range = 100. * UNIT;
+        let pen = Penetration { layers: 3, ..rifle() };
+        let path = walk(pen, range, vec![target(90., 3)], world_wall(&c, Vec3::ZERO, Vec3::X, range));
+        assert_eq!(path.contacts, [(7, path.end)]);
+        assert!((path.end / UNIT - 41.96875).abs() < 0.0001);
+        assert!(path.hits.is_empty());
+    }
+    #[test]
+    fn glass_preserves_the_final_layer_but_explosive_rounds_stop_at_first_contact() {
+        let pane = |from: f32| (from < 100. * UNIT).then_some(Wall {
+            owner: Some(9), window: true, entry: 100. * UNIT, exit: Some(101. * UNIT),
+            normal: Vec3::NEG_X, material: b'Y', exit_material: b'Y', mark_entry: false, mark_exit: false,
+        });
+        let pen = Penetration { layers: 1, power: 0., character_distance: 300. * UNIT, ..rifle() };
+        let shot = |explosive, targets| walk(Penetration { explosive, ..pen }, 500. * UNIT, targets, pane);
+        let through = shot(false, vec![target(200., 4)]);
+        assert_eq!(through.contacts, vec![(9, 100. * UNIT)]);
+        assert_eq!(ids(&through), [4]);
+        let blocked = shot(true, vec![target(200., 4)]);
+        assert!(blocked.hits.is_empty());
+        assert_eq!(blocked.end, 100. * UNIT);
+        let close = shot(true, vec![target(50., 3)]);
+        assert_eq!(ids(&close), [3]);
+        assert!(close.contacts.is_empty());
+    }
+    #[test]
     fn sky_keeps_blocking_shots_without_leaving_an_impact_mark() {
         assert!(!receives_decal(0x2));
         assert!(!receives_decal(0x4));
@@ -291,6 +384,7 @@ mod tests {
         assert!(!receives_decal(0x2000));
         assert!(receives_decal(0x800));
         let path = walk(rifle(), 500. * UNIT, vec![target(200., 1)], |_| Some(Wall {
+            owner: None, window: false,
             entry: 100. * UNIT, normal: Vec3::NEG_Y, material: b'C', exit: None,
             exit_material: 0, mark_entry: receives_decal(0x4), mark_exit: false,
         }));
@@ -303,6 +397,7 @@ mod tests {
         let wall = |thick: f32, material: u8| {
             move |from: f32| {
                 (from < 100. * UNIT).then_some(Wall {
+                    owner: None, window: false,
                     mark_entry: true, mark_exit: true,
                     entry: 100. * UNIT,
                     normal: Vec3::X,
@@ -323,7 +418,7 @@ mod tests {
         assert!(walk(pistol, 2500. * UNIT, behind(), wall(16., b'C')).hits.is_empty());
         // No far side within 24 units: blocked.
         let thick = |from: f32| {
-            (from < 100. * UNIT).then_some(Wall { mark_entry: true, mark_exit: true, entry: 100. * UNIT, normal: Vec3::X, exit: None, material: b'W', exit_material: 0 })
+            (from < 100. * UNIT).then_some(Wall { owner: None, window: false, mark_entry: true, mark_exit: true, entry: 100. * UNIT, normal: Vec3::X, exit: None, material: b'W', exit_material: 0 })
         };
         assert!(walk(rifle(), 3000. * UNIT, behind(), thick).hits.is_empty());
     }
@@ -331,7 +426,7 @@ mod tests {
     #[test]
     fn a_common_then_a_wall_uses_both_layers() {
         let wall = |from: f32| {
-            (from < 150. * UNIT).then_some(Wall { mark_entry: true, mark_exit: true, entry: 150. * UNIT, normal: Vec3::X, exit: Some(152. * UNIT), material: b'W', exit_material: b'W' })
+            (from < 150. * UNIT).then_some(Wall { owner: None, window: false, mark_entry: true, mark_exit: true, entry: 150. * UNIT, normal: Vec3::X, exit: Some(152. * UNIT), material: b'W', exit_material: b'W' })
         };
         let p = walk(rifle(), 3000. * UNIT, vec![target(100., 1), target(200., 2)], wall);
         assert_eq!(ids(&p), vec![1]);
@@ -353,13 +448,11 @@ mod tests {
     #[test]
     fn retail_scripts_and_surfaces_load() {
         let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
-        if !root.exists() {
-            return;
-        }
+        assert!(root.exists(), "missing installed weapon and surface fixtures at {}", root.display());
         let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
         let p = |assets: &mut _, class| crate::game_state::Weapon::load(assets, class).unwrap().penetration;
-        assert_eq!(p(&mut assets, "weapon_rifle"), Penetration { layers: 2, power: 50. * UNIT, max_distance: 0., character_distance: 0. });
-        assert_eq!(p(&mut assets, "weapon_pumpshotgun"), Penetration { layers: 2, power: 30. * UNIT, max_distance: 500. * UNIT, character_distance: 300. * UNIT });
+        assert_eq!(p(&mut assets, "weapon_rifle"), Penetration { explosive: false, layers: 2, power: 50. * UNIT, max_distance: 0., character_distance: 0. });
+        assert_eq!(p(&mut assets, "weapon_pumpshotgun"), Penetration { explosive: false, layers: 2, power: 30. * UNIT, max_distance: 500. * UNIT, character_distance: 300. * UNIT });
         assert_eq!(p(&mut assets, "weapon_sniper_military").character_distance, 8192. * UNIT);
         let names = ["concrete", "wood", "metal", "tile", "dirt", "flesh", "plaster", "metalvent"].map(String::from);
         let m = game_materials(&mut assets, &names);

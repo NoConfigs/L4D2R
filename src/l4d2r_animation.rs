@@ -4764,6 +4764,7 @@ pub fn update(
         Option<Res<crate::l4d2r_cinematic::MapLogic>>,
         Option<ResMut<BotFlashlights>>,
         Option<ResMut<crate::game::MeleeHits>>,
+        Option<Res<crate::special_infected::charger::Charger>>,
     ),
 ) {
     let (
@@ -4782,6 +4783,7 @@ pub fn update(
         map_logic,
         mut bot_flashlights,
         mut melee_hits,
+        local_charger,
     ) = physical;
     workers.forget_other_maps(&collision);
     // survivor_calm_intensity: the Director's (single, approximate) intensity.
@@ -5908,6 +5910,24 @@ pub fn update(
             p.clock = authored
                 * (1. - e.attack / crate::infected_movement::climb_duration(e.reaction))
                     .clamp(0., 1.);
+        }
+        // The local Charger's world mesh samples the fixed-step pound clock.
+        // Victims must sample that same cycle, not accumulate their own
+        // render-frame clock (which drifts when authored durations differ).
+        if state.infected && state.special_class == crate::special_infected::SpecialClass::Charger
+            && p.activity.starts_with("charger_pounded")
+        {
+            if let Some(c) = companion.filter(|c| squad.0[c.0].state.pinned_by
+                == Some(crate::special_infected::SpecialClass::Charger))
+            {
+                let duration = sk.sequence_anim(sequence).map_or(0., |i| sk.anims()[i].duration());
+                if let Some(clock) = local_charger.as_ref()
+                    .and_then(|charger| charger.victim_pound_clock(c.0, duration))
+                {
+                    p.clock = clock;
+                    p.fading.clear();
+                }
+            }
         }
         if let Some((_, time)) = sample {
             p.clock = *time;

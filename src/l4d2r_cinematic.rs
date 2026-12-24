@@ -125,6 +125,14 @@ pub(crate) struct IntroDraw {
     pub mesh_model: String,
     pub draw: usize,
 }
+#[derive(Default)]
+struct PropSwing {
+    started: Option<f32>,
+    previous: Vec3,
+    first: bool,
+    struck: Vec<usize>,
+}
+
 #[derive(Resource)]
 pub struct MapLogic {
     /// Bumped by `restart`: the entity list was rebuilt, so anything keyed
@@ -132,10 +140,12 @@ pub struct MapLogic {
     pub generation: u64,
     highway_alarm_rest: bool,
     pub mode: crate::bsp::MapMode,
+    prop_swing: PropSwing,
     pub world: EntityWorld,
     ghosts: HashMap<String, Arc<l4d2_formats::anim::Skeleton>>,
     pub(crate) asset_root: std::path::PathBuf,
     pub(crate) runtime_geometry: HashMap<String, crate::runtime_props::ModelGeometry>,
+    pub(crate) prop_bases: crate::source_breakables::PropBases,
     pub active: bool,
     pub prop_bounds: HashMap<usize, (l4d2r_math::Vec3, l4d2r_math::Vec3)>,
     pub prop_shapes: HashMap<usize, Arc<Vec<l4d2_formats::phy::Convex>>>,
@@ -550,7 +560,7 @@ impl MapLogic {
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
         configure_doors(&mut world, &prop_bounds);
-        let durability = crate::source_breakables::configure(&mut assets.borrow_mut(), &mut world);
+        let (durability, prop_bases) = crate::source_breakables::configure(&mut assets.borrow_mut(), &mut world);
         let door_damage = crate::source_breakables::load_doors(&mut assets.borrow_mut(), &world);
         let break_surfaces = crate::source_break_surfaces::load(&world);
         let break_debris = crate::source_break_debris::Debris::load(&mut assets.borrow_mut(), &world, &door_damage);
@@ -642,6 +652,8 @@ impl MapLogic {
             generation: 0,
             asset_root: root.to_path_buf(),
             runtime_geometry: HashMap::new(),
+            prop_swing: PropSwing::default(),
+            prop_bases,
             highway_alarm_rest,
             mode,
             world,
@@ -691,6 +703,7 @@ impl MapLogic {
         self.world.cine.concepts.clear();
     }
     pub fn restart(&mut self) {
+        self.prop_swing = PropSwing::default();
         self.generation = self.generation.wrapping_add(1);
         let runtime_effects: Vec<_> = self
             .world
@@ -706,10 +719,15 @@ impl MapLogic {
             .collect();
         let selected_survivor = self.world.cine.selected_survivor.clone();
         let bsp = self.world.bsp.clone();
+        let models = std::mem::take(&mut self.world.no_damage_force_models);
+        let immune = std::mem::take(&mut self.world.melee_immune_models);
         self.world = EntityWorld::new(bsp.clone(), mapents::collect(&bsp), 1);
+        self.world.no_damage_force_models = models;
+        self.world.melee_immune_models = immune;
         // Runtime IDs are reused after restart. Their old PHY and MDL
         // geometry must not survive into the next set of spawned entities.
         let map_count = self.world.ents.len();
+        self.physics.0.retain(|id, _| *id < map_count);
         self.prop_shapes.retain(|id, _| *id < map_count);
         self.prop_bounds.retain(|id, _| *id < map_count);
         self.prop_collision_pose.retain(|id, _| *id < map_count);
@@ -1049,20 +1067,28 @@ impl MapLogic {
             return None;
         }
         let wall = collision.trace(eye, eye + forward * range, Vec3::ZERO).fraction * range;
-        let (id, distance) = self
+        let (id, distance) = self.fuel_barrel_contact(eye, forward, range, wall + 0.1)?;
+        self.firearm_barrel_damage(id, damage, buckshot, shooter);
+        Some(distance)
+    }
+    pub(crate) fn fuel_barrel_contact(&self, eye: Vec3, forward: Vec3, range: f32, limit: f32)
+        -> Option<(usize, f32)> {
+        self
             .fuel_barrels
             .iter()
             .filter(|(id, b)| b.health > 0. && self.world.ents.get(**id).is_some_and(|e| e.alive))
             .filter_map(|(&id, _)| Some((id, self.breakable_hit_distance(id, eye, forward, range)?)))
-            .filter(|(_, d)| *d <= wall + 0.1)
-            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))?;
+            .filter(|(_, d)| *d <= limit)
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+    }
+    pub(crate) fn firearm_barrel_damage(&mut self, id: usize, damage: f32, buckshot: bool, shooter: Vec3) {
+        let Some(barrel) = self.fuel_barrels.get_mut(&id) else { return };
         let origin = self.world.ents[id].me.origin;
         let feet = l4d2r_math::Vec3::new(shooter.x, -shooter.z, shooter.y) / crate::collision::UNIT;
         let hit = if buckshot { crate::fuel_barrel::Hit::Buckshot } else { crate::fuel_barrel::Hit::Bullet };
-        if self.fuel_barrels.get_mut(&id)?.take(hit, damage, Some((origin - feet).length()), 0.) {
+        if barrel.take(hit, damage, Some((origin - feet).length()), 0.) {
             self.kill_fuel_barrel(id);
         }
-        Some(distance)
     }
     /// RadiusDamage(DMG_BLAST) on the barrels: linear falloff to `radius`
     /// (render units) from `center`, with line of sight to the barrel's center.
@@ -1247,6 +1273,13 @@ impl MapLogic {
         kind: l4d2r_game_core::entities::DamageKind, collision: &crate::collision::Collision,
         special: bool,
     ) -> Option<f32> {
+        self.shoot_breakable_with_hit(eye, forward, range, damage, kind, collision, special, None)
+    }
+    pub(crate) fn shoot_breakable_with_hit(
+        &mut self, eye: Vec3, forward: Vec3, range: f32, damage: f32,
+        kind: l4d2r_game_core::entities::DamageKind, collision: &crate::collision::Collision,
+        special: bool, prop: Option<crate::prop_physics::PropHit>,
+    ) -> Option<f32> {
         let wall = collision
             .trace(eye, eye + forward * range, Vec3::ZERO)
             .fraction
@@ -1259,6 +1292,7 @@ impl MapLogic {
             .filter(|(id, e)| {
                 e.alive
                     && (self.world.durability.contains_key(id)
+                        || prop.is_some_and(|hit| hit.id == *id)
                         || matches!(e.kind, l4d2r_game_core::entities::Kind::Breakable { .. })
                         // Unbreakable props still take damage events
                         // (testscript buttons: OnTakeDamage).
@@ -1284,6 +1318,9 @@ impl MapLogic {
         if let Some((id, distance)) = target {
             if self.break_surfaces.contains_key(&id) {
                 crate::source_break_surfaces::damage_at(self,id,damage,kind,eye+forward*distance);
+            } else if let Some(hit) = prop.filter(|hit| hit.id == id) {
+                self.physics.damage_hit(&mut self.world, hit, damage, kind,
+                    special && self.mode == crate::bsp::MapMode::Versus);
             } else {self.world.damage_entity_for_team(id, damage, kind, special && self.mode == crate::bsp::MapMode::Versus);}
             crate::source_breakables::sync_doors(self);
             collision.sync_entities(self);
@@ -1292,25 +1329,165 @@ impl MapLogic {
             None
         }
     }
-    pub fn shoot_prop(
-        &mut self,
+    pub(crate) fn prop_swing_active(&self) -> bool {
+        self.prop_swing.started.is_some()
+    }
+
+    pub(crate) fn start_prop_swing(&mut self, now: f32, forward: Vec3) {
+        self.prop_swing.started = Some(now);
+        self.prop_swing.first = true;
+        self.prop_swing.previous = Quat::from_rotation_y(-45f32.to_radians()) * forward;
+        self.prop_swing.struck.clear();
+    }
+
+    pub(crate) fn cancel_prop_swing(&mut self) {
+        self.prop_swing.started = None;
+    }
+
+    /// CTerrorWeapon::DoSwing interpolates directions between successive
+    /// eye samples. Only the first interval includes the starting edge.
+    pub(crate) fn advance_prop_swing(&mut self, now: f32, eye: Vec3, forward: Vec3,
+        collision: &crate::collision::Collision, round: Option<&crate::survival::Round>) {
+        let Some(start) = self.prop_swing.started else { return };
+        let t = ((now - start) / 0.2).clamp(0., 1.);
+        let yaw = -45. * (1. - t) + 45. * t;
+        let next = Quat::from_rotation_y(yaw.to_radians()) * forward;
+        let last = self.prop_swing.previous;
+        let (begin, steps) = if self.prop_swing.first { (0, 4) } else { (1, 3) };
+        for i in begin..=steps {
+            let direction = (last + (next - last) * (i as f32 / steps as f32)).normalize_or_zero();
+            self.shove_prop(eye, direction, 75. * crate::collision::UNIT, collision, round);
+        }
+        self.prop_swing.first = false;
+        self.prop_swing.previous = next;
+        if t >= 1. { self.cancel_prop_swing(); }
+    }
+
+    /// One TestSwingCollision sample. Use the winning hull's owner so
+    /// world geometry and intervening doors block a shove.
+    pub(crate) fn shove_prop(&mut self, eye: Vec3, direction: Vec3, range: f32,
+        collision: &crate::collision::Collision, round: Option<&crate::survival::Round>) -> Option<usize> {
+        let id = collision.melee_contact(eye, eye + direction * range, 3.).1?;
+        if self.prop_swing.struck.contains(&id) { return None; }
+        let center = self.physics.center_world(id, &self.world)?;
+        if self.prop_swing.struck.len() < 128 { self.prop_swing.struck.push(id); }
+        let active = self.prop_round_active(round);
+        self.physics.shove(&mut self.world, id, direction, eye - center, active);
+        if !self.world.ents[id].alive {
+            collision.sync_entities(self);
+        }
+        Some(id)
+    }
+
+    pub(crate) fn prop_round_active(&self, round: Option<&crate::survival::Round>) -> bool {
+        self.mode != crate::bsp::MapMode::Survival
+            || round.is_some_and(|r| r.started.is_some() && r.ended.is_none())
+    }
+
+    /// Dispatch to the entity selected by the swing trace. The force
+    /// acts at Weapon_ShootPosition even when the trace hits off-centre.
+    pub(crate) fn melee_map_hit(&mut self, id: usize, eye: Vec3, point: Vec3,
+        force: Vec3, first: bool, kind: l4d2r_game_core::entities::DamageKind,
+        collision: &crate::collision::Collision, round: Option<&crate::survival::Round>) {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let Some(entity) = self.world.ents.get(id).filter(|e| e.alive) else { return };
+        if first && matches!(entity.kind, Kind::CarAlarm { .. })
+            && eye.distance(self.car_alarm_origin(id)) <=
+                l4d2r_game_core::entities::CAR_ALARM_DISTANCE * crate::collision::UNIT {
+            self.world.trigger_car_alarm(id);
+        }
+        let damage = if !first { 0. } else if matches!(kind, DamageKind::Chainsaw) {
+            crate::chainsaw::DAMAGE
+        } else { crate::game::melee::COMMON_DAMAGE };
+        if self.break_surfaces.contains_key(&id) {
+            if !first || !self.world.accepts_damage_kind(id, kind) { return; }
+            crate::source_break_surfaces::damage_at(self, id, damage, kind, point);
+        } else if let Some(center) = self.physics.center_world(id, &self.world) {
+            let blocked = matches!(kind, DamageKind::Melee(_))
+                && (self.physics.0[&id].mass > 400. || !self.prop_round_active(round));
+            let impulse = if blocked { Vec3::ZERO } else { force * crate::collision::UNIT };
+            let hit = crate::prop_physics::PropHit { id, impulse, offset: eye - center };
+            self.physics.damage_hit(&mut self.world, hit, damage, kind, false);
+            if self.world.ents[id].alive { return; }
+        } else {
+            if !first { return; }
+            self.world.damage_entity(id, damage, kind);
+        }
+        crate::source_breakables::sync_doors(self);
+        collision.sync_entities(self);
+    }
+
+    /// Apply a contact selected by the bullet walk. Keep its original
+    /// distance even if earlier impacts have changed the collision scene.
+    pub(crate) fn firearm_map_hit(&mut self, eye: Vec3, direction: Vec3, (id, dist): (usize, f32),
+        weapon: &crate::game_state::Weapon, upgrade: Option<crate::upgrades::Kind>,
+        collision: &crate::collision::Collision, round: Option<&crate::survival::Round>, bot: bool)
+        -> Option<usize> {
+        // The barrel's separate health pool is handled by firearm_barrel_damage.
+        if self.fuel_barrels.contains_key(&id) { return Some(id); }
+        let ammo = weapon.ammo_definition()?;
+        let point = eye + direction * dist;
+        let (mut flags, mut force) = ammo.impact(direction, upgrade);
+        if !self.prop_round_active(round) || self.physics.0.get(&id).is_some_and(|b| b.mass > 400.) {
+            force = Vec3::ZERO;
+            flags |= 1 << 11;
+        }
+        let damage = weapon.direct_damage(dist, upgrade);
+        self.firearm_damage(id, point, point, flags, force, damage, collision, bot)
+    }
+
+    pub(crate) fn firearm_damage(&mut self, id: usize, point: Vec3, force_origin: Vec3,
+        flags: u32, force: Vec3, damage: f32, collision: &crate::collision::Collision,
+        bot: bool) -> Option<usize> {
+        use l4d2r_game_core::entities::{DamageKind, Kind};
+        let entity = self.world.ents.get(id)?;
+        if !entity.alive { return None; }
+        let kind = DamageKind::Firearm(flags);
+        let door = matches!(entity.kind, Kind::Door(_));
+        if self.break_surfaces.contains_key(&id) {
+            if !self.world.accepts_damage_kind(id, kind) { return None; }
+            crate::source_break_surfaces::damage_at(self, id, damage, kind, point);
+        } else if let Some(center) = self.physics.center_world(id, &self.world) {
+            // CBreakableProp protects explosive models from survivor bots.
+            if bot && entity.me.classname != "prop_physics_override"
+                && entity.me.mdl.as_ref().is_some_and(|m| self.world.no_damage_force_models.contains(m)) {
+                return None;
+            }
+            let hit = crate::prop_physics::PropHit {
+                id, impulse: force * crate::collision::UNIT, offset: force_origin - center,
+            };
+            self.physics.damage_hit(&mut self.world, hit, damage, kind, false);
+            if self.world.ents[id].alive { return Some(id); }
+        } else {
+            self.world.damage_entity(id, damage, kind);
+            if !door && self.world.ents[id].alive { return Some(id); }
+        }
+        if door { crate::source_breakables::sync_doors(self); }
+        collision.sync_entities(self);
+        Some(id)
+    }
+
+    /// Trace only. Damage filters and the closest damage target must be
+    /// resolved before a weapon can move the body.
+    pub(crate) fn shoot_prop(
+        &self,
         eye: Vec3,
         direction: Vec3,
         range: f32,
         impulse: f32,
         collision: &crate::collision::Collision,
-    ) {
-        self.shoot_prop_with(eye, direction, range, |_| impulse, collision);
+    ) -> Option<crate::prop_physics::PropHit> {
+        self.shoot_prop_with(eye, direction, range, |_| impulse, collision)
     }
     /// `shoot_prop` with the impulse chosen from the struck body's mass (kg).
-    pub fn shoot_prop_with(
-        &mut self,
+    pub(crate) fn shoot_prop_with(
+        &self,
         eye: Vec3,
         direction: Vec3,
         range: f32,
         impulse: impl Fn(f32) -> f32,
         collision: &crate::collision::Collision,
-    ) {
+    ) -> Option<crate::prop_physics::PropHit> {
         let wall = collision
             .trace(eye, eye + direction * range, Vec3::ZERO)
             .fraction
@@ -1342,11 +1519,10 @@ impl MapLogic {
                 let center = self.physics.center_world(id, &self.world).unwrap_or((lo + hi) * 0.5);
                 (id, distance, center)
             });
-        if let Some((id, distance, center)) = target {
-            let impulse = self.physics.0.get(&id).map_or(0., |b| impulse(b.mass));
-            self.physics
-                .impulse(id, direction, impulse, eye + direction * distance - center);
-        }
+        let (id, distance, center) = target?;
+        let impulse = impulse(self.physics.0.get(&id)?.mass);
+        let offset = eye + direction * distance - center;
+        Some(crate::prop_physics::PropHit { id, impulse: direction * impulse, offset })
     }
     pub fn camera(&self) -> Option<(Transform, f32)> {
         let cam = self.world.cine.view_control?;
@@ -1667,6 +1843,8 @@ pub fn tick(
             logic.world.unhandled.push((id, input, param));
         }
     }
+    // Template copies created during entity I/O participate in this step.
+    if logic.prepare_runtime_geometry() { collision.sync_entities(&logic); }
     let mut physics = std::mem::take(&mut logic.physics);
     let inner = &mut *logic;
     let moved_props = physics.tick(
@@ -3758,7 +3936,7 @@ mod trigger_tests {
         let mut assets = SourceAssets::new(root, vec![]).unwrap();
         let mut w = world("ambient_generic");
         w.ents[0].me.ent.0.push(("health".into(), "10".into()));
-        assert!(crate::source_breakables::configure(&mut assets, &mut w).is_empty());
+        assert!(crate::source_breakables::configure(&mut assets, &mut w).0.is_empty());
         assert!(matches!(w.ents[0].kind, Kind::Ambient { .. }));
         w.input(0, "PlaySound", "", None, None);
         assert!(

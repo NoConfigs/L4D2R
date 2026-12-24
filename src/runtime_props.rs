@@ -11,24 +11,71 @@ use std::sync::Arc;
 pub(crate) type Draws = Vec<(Handle<Mesh>, Handle<crate::viewer::SourceMaterial>)>;
 
 pub(crate) struct ModelGeometry {
+    damage: crate::source_breakables::ModelDamage,
+    rigid: Option<RigidModel>,
+    pub(crate) hull: Option<([f32; 3], [f32; 3])>,
     bounds: Option<(l4d2r_math::Vec3, l4d2r_math::Vec3)>,
     pieces: Option<Arc<Vec<l4d2_formats::phy::Convex>>>,
 }
 
+struct RigidModel {
+    solid: crate::physics_data::Solid,
+    shape: l4d2_formats::phy::PhySolid,
+    range: std::ops::Range<usize>,
+    hulls: std::sync::OnceLock<Vec<crate::rigid_contact::Hull>>,
+}
+
 impl ModelGeometry {
-    fn load(assets: &mut crate::source_assets::SourceAssets, model: &str) -> Self {
-        let bounds = assets.read(model).ok().and_then(|bytes| {
-            let (lo, hi, vlo, vhi) = l4d2_formats::mdl::read_header_bounds(&bytes)?;
-            let (lo, hi) = if lo == hi { (vlo, vhi) } else { (lo, hi) };
-            Some((l4d2r_math::Vec3::from_array(lo), l4d2r_math::Vec3::from_array(hi)))
+    pub(crate) fn rigid_body(&self) -> Option<(&crate::physics_data::Solid,
+        &l4d2_formats::phy::PhySolid, &[crate::rigid_contact::Hull])>
+    {
+        let rigid = self.rigid.as_ref()?;
+        let pieces = self.pieces.as_ref()?.get(rigid.range.clone())?;
+        let hulls = rigid.hulls.get_or_init(|| pieces.iter().map(crate::rigid_contact::Hull::native).collect());
+        Some((&rigid.solid, &rigid.shape, hulls))
+    }
+
+    pub(crate) fn has_collision(&self) -> bool {
+        self.pieces.is_some()
+    }
+    pub(crate) fn load(assets: &mut crate::source_assets::SourceAssets, model: &str,
+        bases: &crate::source_breakables::PropBases) -> Self {
+        let mut damage = crate::source_breakables::ModelDamage::default();
+        let header = assets.read(model).ok().and_then(|bytes| {
+            if let Some(node) = crate::source_breakables::model_keyvalues(&bytes) {
+                damage = crate::source_breakables::ModelDamage::parse(&node, &bytes, bases);
+            }
+            l4d2_formats::mdl::read_header_bounds(&bytes)
         });
+        // CreatePhysicsProp sweeps the unmodified model hull, including a
+        // zero-size hull. View bounds are only a fallback for other users.
+        let hull = header.map(|(lo, hi, _, _)| (lo, hi));
+        let bounds = header.map(|(lo, hi, vlo, vhi)| {
+            let (lo, hi) = if lo == hi { (vlo, vhi) } else { (lo, hi) };
+            (l4d2r_math::Vec3::from_array(lo), l4d2r_math::Vec3::from_array(hi))
+        });
+        let mut rigid = None;
         let pieces = model.strip_suffix(".mdl").and_then(|stem| {
             let bytes = assets.read(&format!("{stem}.phy")).ok()?;
-            let pieces: Vec<_> = l4d2_formats::phy::parse_phy(&bytes).ok()?
-                .into_iter().flat_map(|solid| solid.convexes).collect();
+            let shapes = l4d2_formats::phy::parse_phy(&bytes).ok()?;
+            // Keep mass properties and the selected solid's convex range.
+            // The trace cache owns the vertices, shared by all instances.
+            let solid = crate::physics_data::text(&bytes).ok()
+                .and_then(|text| crate::physics_data::Profile::parse(text).solids.into_iter().next());
+            if let Some(solid) = solid {
+                if let Some(shape) = shapes.get(solid.index).filter(|s| !s.convexes.is_empty()) {
+                    let first: usize = shapes[..solid.index].iter().map(|s| s.convexes.len()).sum();
+                    rigid = Some(RigidModel {
+                        solid, range: first..first + shape.convexes.len(),
+                        shape: l4d2_formats::phy::PhySolid { mass_properties: shape.mass_properties, ..default() },
+                        hulls: default(),
+                    });
+                }
+            }
+            let pieces: Vec<_> = shapes.into_iter().flat_map(|solid| solid.convexes).collect();
             (!pieces.is_empty()).then(|| Arc::new(pieces))
         });
-        Self { bounds, pieces }
+        Self { hull, bounds, pieces, rigid, damage }
     }
 }
 
@@ -50,15 +97,37 @@ impl crate::l4d2r_cinematic::MapLogic {
                             else { return changed };
                         assets = Some(source);
                     }
-                    let geometry = ModelGeometry::load(assets.as_mut().unwrap(), entry.key());
+                    let geometry = ModelGeometry::load(assets.as_mut().unwrap(), entry.key(), &self.prop_bases);
                     entry.insert(geometry)
                 }
             };
+            if data.damage.no_force {
+                self.world.no_damage_force_models.insert(model.clone());
+            }
+            if data.damage.immune {
+                self.world.melee_immune_models.insert(model.clone());
+            }
+            let entity = &mut self.world.ents[id];
+            if matches!(entity.me.classname.as_str(), "prop_physics" | "prop_physics_override"
+                | "prop_physics_multiplayer" | "prop_dynamic" | "prop_dynamic_override")
+                && entity.me.kv_i32("unbreakable") != Some(1)
+                && !self.world.durability.contains_key(&id) {
+                if let Some(d) = data.damage.durability(entity, None) {
+                    entity.kind = l4d2r_game_core::entities::Kind::Breakable { health: d.health };
+                    self.world.durability.insert(id, d);
+                }
+            }
             if let Some(bounds) = data.bounds {
                 self.prop_bounds.insert(id, bounds);
                 changed = true;
             }
             if let Some(pieces) = &data.pieces {
+                if self.world.ents[id].me.classname.starts_with("prop_physics") {
+                    let lo = pieces.iter().fold(l4d2r_math::Vec3::splat(f32::MAX), |v, p| v.min(p.mins));
+                    let hi = pieces.iter().fold(l4d2r_math::Vec3::splat(f32::MIN), |v, p| v.max(p.maxs));
+                    self.prop_bounds.insert(id, (lo, hi));
+                    self.physics.register_runtime(&self.world, id, data);
+                }
                 self.prop_shapes.insert(id, pieces.clone());
                 changed = true;
             }

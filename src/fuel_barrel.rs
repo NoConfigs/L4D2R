@@ -290,6 +290,21 @@ mod tests {
         let eye = center + Vec3::new(1.5, 0., 0.);
         let collision = crate::collision::Collision::default();
         let _ = take();
+        // An explosive round must stop at the barrel before a character
+        // behind it. Planning a bot shot must not change barrel health.
+        let mut path = crate::bullet_penetration::Path {
+            end: 2.9, hits: vec![(2.9, ())], marks: vec![], contacts: vec![],
+        };
+        crate::explosive_ammo::clip_barrels(&mut path, &logic, eye, Vec3::NEG_X, 3.);
+        assert_eq!(path.contacts, [(first, path.end)]);
+        assert!(path.hits.is_empty() && path.end < 1.5);
+        assert_eq!(logic.fuel_barrels[&first].health, HEALTH);
+        let mut blocked = crate::bullet_penetration::Path {
+            end: 0.1, hits: vec![(0.1, ())], marks: vec![], contacts: vec![],
+        };
+        crate::explosive_ammo::clip_barrels(&mut blocked, &logic, eye, Vec3::NEG_X, 3.);
+        assert!(blocked.contacts.is_empty());
+        assert_eq!(blocked.hits, [(0.1, ())]);
         for shot in 0..2 {
             let d = logic.shoot_fuel_barrel(eye, Vec3::NEG_X, 3., 15., false, eye, &collision);
             assert!(d.is_some(), "shot {shot} missed");

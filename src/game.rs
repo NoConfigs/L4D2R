@@ -3733,9 +3733,11 @@ pub(crate) fn combat(
         Query<(Entity, &Pickup, &crate::loot::DropHull, &mut crate::loot::DroppedCanister), Without<Taken>>,
         Res<Time<Fixed>>,
         Option<Res<crate::source_director::Director>>,
+        Option<Res<crate::survival::Round>>,
+        Query<&mind::Mind>,
     ),
 ) {
-    let (mut squad, models, mut canisters, time, director) = targets;
+    let (mut squad, models, mut canisters, time, director, survival, postures) = targets;
     let _timing = crate::performance::scope("game::combat");
     // CChainsaw::ItemPostFrame. Buttons count only where combat below
     // would act on them.
@@ -3781,9 +3783,23 @@ pub(crate) fn combat(
         || s.reviving_teammate()
         || cinematic.as_ref().is_some_and(|c| c.active)
     {
+        if !s.paused {
+            if let Some(logic) = cinematic.as_mut().filter(|m| m.prop_swing_active()) {
+                logic.cancel_prop_swing();
+            }
+        }
         return;
     }
     let weapon = rules.weapons.get(&s.gun().class).unwrap_or(&rules.pistol);
+    if let Some(logic) = cinematic.as_mut().filter(|m| m.prop_swing_active()) {
+        if s.incap {
+            logic.cancel_prop_swing();
+        } else {
+            let eye = body.feet + Vec3::Y * body.stance.eye();
+            let forward = Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.) * Vec3::NEG_Z;
+            logic.advance_prop_swing(s.elapsed, eye, forward, &c, survival.as_deref());
+        }
+    }
     if s.gun().ammo == 0 || s.slot > 2 {
         s.burst_left = 0;
     }
@@ -3917,7 +3933,7 @@ pub(crate) fn combat(
     let range = if shove { 75. * UNIT } else { weapon.range };
     if shove {
         if let Some(logic) = cinematic.as_mut() {
-            logic.shoot_prop(origin, direction, range, crate::prop_physics::SURVIVOR_SHOVE_IMPULSE, &c);
+            logic.start_prop_swing(s.elapsed, direction);
         }
         for (entity, mut transform, mut enemy) in &mut enemies {
             let delta = transform.translation + Vec3::Y - origin;
@@ -4035,7 +4051,8 @@ pub(crate) fn combat(
     } else {
         crate::ballistics::directions_with_upgrade(weapon, aim, s.shot_serial, cone, laser)
     };
-    for direction in directions {
+    let explosive = special_round == Some(crate::upgrades::Kind::Explosive);
+    for direction in directions.into_iter().take(if explosive { 1 } else { usize::MAX }) {
         let trace = c.trace(origin, origin + direction * range, Vec3::ZERO);
         if !weapon.melee() {
             // Carried props lose their map body when picked up; a drop now has
@@ -4050,7 +4067,7 @@ pub(crate) fn combat(
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((id, d)) = target {
                 if let Ok((_, pickup, _, mut can)) = canisters.get_mut(id) {
-                    can.health -= weapon.damage_at(d);
+                    can.health -= weapon.direct_damage(d, special_round);
                     if can.health <= 0. {
                         commands.spawn(crate::projectiles::PropReaction(can.kind, pickup.origin));
                         commands.entity(id).despawn();
@@ -4058,25 +4075,16 @@ pub(crate) fn combat(
                 }
             }
         }
-        if let Some(logic) = cinematic.as_mut() {
-            logic.shoot_prop(origin, direction, range, crate::prop_physics::survivor_shot_impulse(weapon.damage), &c);
-            logic.shoot_car_alarm(origin, direction, range, &c);
-            // CFuelBarrelProp::OnTakeDamage: bullets and buckshot only.
-            if !weapon.melee() {
-                logic.shoot_fuel_barrel(origin, direction, range, weapon.damage, weapon.pellets > 1, body.feet, &c);
+        if chainsaw {
+            if let Some(logic) = cinematic.as_mut() {
+                let end = origin + direction * (crate::chainsaw::ATTACK_DISTANCE * UNIT);
+                let (fraction, owner) = c.melee_contact(origin, end, crate::chainsaw::HULL);
+                if let Some(id) = owner {
+                    logic.melee_map_hit(id, origin, origin.lerp(end, fraction),
+                        direction * crate::chainsaw::ATTACK_FORCE, true, l4d2r_game_core::entities::DamageKind::Chainsaw,
+                        &c, survival.as_deref());
+                }
             }
-            logic.shoot_breakable(
-                origin,
-                direction,
-                range,
-                weapon.damage,
-                if weapon.melee() {
-                    l4d2r_game_core::entities::DamageKind::Club
-                } else {
-                    l4d2r_game_core::entities::DamageKind::Bullet
-                },
-                &c,
-            );
         }
         // Retail penetration: the bullet walks every infected and wall on
         // its path (bullet_penetration). Explosive rounds get one layer.
@@ -4108,14 +4116,8 @@ pub(crate) fn combat(
             .collect();
         let penetration = if weapon.melee() {
             crate::bullet_penetration::Penetration::default()
-        } else if special_round == Some(crate::upgrades::Kind::Explosive) {
-            // Upgraded rounds have no penetration power; explosive ones
-            // also get a single layer (103c7470 / 103c6bf0).
-            crate::bullet_penetration::Penetration { layers: 1, power: 0., ..weapon.penetration }
-        } else if special_round.is_some() {
-            crate::bullet_penetration::Penetration { power: 0., ..weapon.penetration }
         } else {
-            weapon.penetration
+            weapon.shot_penetration(special_round)
         };
         let mut path = crate::bullet_penetration::walk(
             penetration,
@@ -4131,13 +4133,49 @@ pub(crate) fn combat(
             }
             path.marks.clear();
         }
+        let mut survivor_contact = false;
+        if explosive {
+            use crate::explosive_ammo::Impact;
+            if let Some(map) = cinematic.as_deref() {
+                crate::explosive_ammo::clip_barrels(&mut path, map, origin, direction, range);
+            }
+            let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
+            let mut impact = Impact::from_path(path.hits.first().map(|h| h.1.0), &path.contacts);
+            let height = if s.incap { 0.65 } else if body.crouched { DUCK_HEIGHT } else { HEIGHT };
+            let mut actors = crate::explosive_ammo::infected_hulls(&enemies,
+                |id| postures.get(id).ok(), animation.as_deref(), playback.as_deref());
+            if let Some(d) = crate::explosive_ammo::survivors(&c, cinematic.as_deref(), &mut s,
+                &mut actors, squad.as_deref_mut(), body.feet, height, origin, gun_aim(&body, 0.) * Vec3::NEG_Z,
+                direction, weapon, path.end, impact, difficulty) {
+                path.hits.clear();
+                path.contacts.clear();
+                path.marks.clear();
+                path.end = d;
+                impact = Impact::Survivor;
+                survivor_contact = true;
+            }
+            crate::explosive_ammo::detonate(&c, cinematic.as_deref_mut(), survival.as_deref(),
+                &mut enemies, &actors, weapon, body.feet, origin, direction, path.end, impact,
+                crate::game_ui::kill_feed::Killer::Player, difficulty);
+        }
         let nearest = path.hits.first().map_or(path.end, |h| h.0);
         let target = path.hits.first().map(|h| h.1);
+        if !chainsaw {
+            if let Some(logic) = cinematic.as_mut() {
+                logic.shoot_car_alarm(origin, direction, path.end, &c);
+                if !explosive {
+                    logic.shoot_fuel_barrel(origin, direction, path.end, weapon.damage, weapon.buckshot(), body.feet, &c);
+                }
+                for &contact in &path.contacts {
+                    logic.firearm_map_hit(origin, direction, contact, weapon, special_round, &c, survival.as_deref(), false);
+                }
+            }
+        }
         // Friendly fire: a survivor in front of the first infected or wall takes
         // the hit, scaled like retail's survivor_friendly_fire_factor_<difficulty>
         // (easy 0, normal 0.1, advanced 0.3, expert 0.5). Melee never hurts teammates.
         // In a real Xbox's game the Xbox already decides this from our usercmds.
-        if !weapon.melee() && !crate::xbox_link::joined_xbox() {
+        if !explosive && !weapon.melee() && !crate::xbox_link::joined_xbox() {
             use crate::campaign_settings::Difficulty;
             let factor = match damage_session.as_ref().map(|d| d.difficulty) {
                 Some(Difficulty::Easy) => 0.,
@@ -4154,14 +4192,14 @@ pub(crate) fn combat(
                     if let Some(q) = squad.as_deref_mut() {
                         for m in q.0.iter_mut().filter(|m| !m.state.dead) {
                             if let Some(d) = struck(m.position, if m.state.incap { 0.65 } else { HEIGHT }) {
-                                m.state.damage(weapon.damage_at(d) * factor);
+                                m.state.damage(weapon.direct_damage(d, special_round) * factor);
                             }
                         }
                     }
                 }
                 for (survivor, p, incap) in crate::net_play::remote_survivors() {
                     if let Some(d) = struck(p, if incap { 0.65 } else { HEIGHT }) {
-                        crate::net_play::friendly_fire(&survivor, weapon.damage_at(d) * factor);
+                        crate::net_play::friendly_fire(&survivor, weapon.direct_damage(d, special_round) * factor);
                     }
                 }
             }
@@ -4177,11 +4215,11 @@ pub(crate) fn combat(
         }
         // Thrown Tank rocks take bullet damage (z_tank_throw_health).
         if !weapon.melee() {
-            crate::special_infected::tank::shot_at_rocks(origin, direction, path.end, weapon.damage_at(path.end));
+            crate::special_infected::tank::shot_at_rocks(origin, direction, path.end, weapon.direct_damage(path.end, special_round));
         }
         if let Some(kind) = special_round {
             if let Some(fx) = upgrade_fx.as_mut() {
-                if target.is_some() || trace.fraction < 1. {
+                if survivor_contact || target.is_some() || trace.fraction < 1. {
                     fx.hits.push((kind, origin + direction * nearest));
                 }
             }
@@ -4212,7 +4250,7 @@ pub(crate) fn combat(
             if !matches!(
                 weapon.class.as_str(),
                 "weapon_chainsaw" | "weapon_melee_chainsaw"
-            ) && enemies.get(entity).is_ok_and(|(_, t, e)| {
+            ) && !explosive && enemies.get(entity).is_ok_and(|(_, t, e)| {
                 crate::infected_population::Kind::model(&e.model).blocks_front(t, direction)
             }) {
                 continue;
@@ -4268,7 +4306,9 @@ pub(crate) fn combat(
                     witch: (victim == crate::studio_hitboxes::Victim::Witch).then(crate::game_modes::witch_shotgun_bonus),
                 };
                 let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
-                enemy.health -= if chainsaw && victim == crate::studio_hitboxes::Victim::Common {
+                enemy.health -= if explosive && crate::explosive_ammo::boomer(&enemy.model) {
+                    enemy.health + weapon.direct_damage(nearest, special_round)
+                } else if chainsaw && victim == crate::studio_hitboxes::Victim::Common {
                     // Infected::TraceAttack: DMG_CHAINSAW kills any common
                     // outright.
                     enemy.health.max(hit.kind.max_health())
@@ -4288,7 +4328,7 @@ pub(crate) fn combat(
                     )
                 } else if victim.player() && !weapon.melee() {
                     crate::studio_hitboxes::player_hit_damage(
-                        weapon.damage_at(nearest),
+                        weapon.direct_damage(nearest, special_round),
                         hit_group,
                         weapon.buckshot(),
                         special_round == Some(crate::upgrades::Kind::Explosive),
@@ -4296,7 +4336,7 @@ pub(crate) fn combat(
                         matches!(weapon.class.as_str(), "weapon_autoshotgun" | "weapon_shotgun_spas"),
                     )
                 } else {
-                    crate::studio_hitboxes::common_hit_damage(weapon.damage_at(nearest), hit, difficulty)
+                    crate::studio_hitboxes::common_hit_damage(weapon.direct_damage(nearest, special_round), hit, difficulty)
                 };
                 if victim.player() {
                     crate::special_infected::ai::gunfire_hit(
@@ -4312,7 +4352,7 @@ pub(crate) fn combat(
                 }
                 crate::game_ui::kill_feed::hit(entity, crate::game_ui::kill_feed::Killer::Player);
                 if !weapon.melee() && !chainsaw && hit_group == Some(1) {
-                    crate::special_infected::witch::head_shot(entity, weapon.damage_at(nearest));
+                    crate::special_infected::witch::head_shot(entity, weapon.direct_damage(nearest, special_round));
                 }
                 if special_round == Some(crate::upgrades::Kind::Incendiary)
                     && !crate::infected_population::Kind::model(&enemy.model).fireproof()
@@ -5421,6 +5461,7 @@ fn squad_ai(
         Option<ResMut<crate::upgrades::Effects>>,
         Commands,
         Local<crate::bot_combat::Aim>,
+        Option<Res<crate::survival::Round>>,
     ),
 ) {
     let _timing = crate::performance::scope("game::squad_ai");
@@ -6243,9 +6284,14 @@ fn squad_ai(
                     .collect::<Vec<_>>();
                 let mut marks = Vec::new();
                 let mut hits = Vec::new();
-                let mut rock_shots = Vec::new();
+                let mut shot_paths = Vec::new();
                 let mut obstructed_by_survivor = false;
-                for ray in animation_state.5.rays(index, weapon, incoming, serial, wish.length() / bot_speed(&member.state, bot_wade), member.state.gun().laser) {
+                let upgrade = if member.state.slot == 1 && member.state.gun().upgraded_rounds > 0 {
+                    member.state.gun().ammo_upgrade
+                } else { None };
+                let explosive = upgrade == Some(crate::upgrades::Kind::Explosive);
+                let rays = animation_state.5.rays(index, weapon, incoming, serial, wish.length() / bot_speed(&member.state, bot_wade), member.state.gun().laser);
+                for ray in rays.into_iter().take(if explosive { 1 } else { usize::MAX }) {
                     // Retail penetration (bullet_penetration).
                     let candidates: Vec<_> = targets
                         .iter()
@@ -6270,14 +6316,19 @@ fn squad_ai(
                             })
                         })
                         .collect();
-                    let path = crate::bullet_penetration::walk(
-                        weapon.penetration,
+                    let mut path = crate::bullet_penetration::walk(
+                        weapon.shot_penetration(upgrade),
                         weapon.range,
                         candidates,
                         crate::bullet_penetration::world_wall(&c, origin, ray, weapon.range),
                     );
+                    if explosive {
+                        if let Some(map) = cinematic.as_deref() {
+                            crate::explosive_ammo::clip_barrels(&mut path, map, origin, ray, weapon.range);
+                        }
+                    }
                     let limit = path.hits.first().map_or(path.end, |h| h.0);
-                    rock_shots.push((ray, path.end));
+                    shot_paths.push((ray, path.end, path.contacts));
                     let blocks = |p: Vec3, height: f32| {
                         crate::ray_box(
                             origin,
@@ -6322,23 +6373,42 @@ fn squad_ai(
                 }
                 member.state.gun_mut().ammo -= 1;
                 animation_state.5.fired(index, weapon, wish.length() / UNIT > 5.);
-                // FireBullets from a bot reaches prop_fuel_barrel like the
-                // player's (CFuelBarrelProp::OnTakeDamage: bullets and
-                // buckshot), one trace per pellet.
-                if let Some(logic) = cinematic.as_mut().filter(|_| !weapon.melee()) {
-                    for &(ray, reach) in &rock_shots {
-                        logic.shoot_fuel_barrel(origin, ray, reach, weapon.damage, weapon.pellets > 1, member.position, &c);
-                    }
-                }
-                // Bot bullets also hit thrown Tank rocks (z_tank_throw_health).
-                for (ray, reach) in rock_shots {
-                    crate::special_infected::tank::shot_at_rocks(origin, ray, reach, weapon.damage_at(reach));
-                }
                 let upgraded = if member.state.slot == 1 {
                     crate::upgrades::take_round(member.state.gun_mut())
                 } else {
                     None
                 };
+                // Commit map impacts only once the squad fire veto passes.
+                if explosive {
+                    if let Some((ray, reach, contacts)) = shot_paths.first() {
+                        let mut cover = crate::explosive_ammo::infected_hulls(&enemies,
+                            |id| threat_state.get(id).ok().and_then(|t| t.1),
+                            animation_state.0.as_deref(), animation_state.1.as_deref());
+                        let player_height = if s.incap { 0.65 } else if body.crouched { DUCK_HEIGHT }
+                            else { crate::special_infected::pinned_height(&s).unwrap_or(HEIGHT) };
+                        crate::explosive_ammo::bot_cover(&mut cover, index, &friendly_positions,
+                            (!s.dead).then_some((body.feet, player_height)));
+                        crate::explosive_ammo::detonate(&c, cinematic.as_deref_mut(), animation_state.6.as_deref(),
+                            &mut enemies, &cover, weapon, member.position, origin, *ray, *reach,
+                            crate::explosive_ammo::Impact::from_path(hits.first().map(|h| h.0), contacts),
+                            crate::game_ui::kill_feed::Killer::Bot(index),
+                            animation_state.2.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty));
+                    }
+                }
+                if let Some(logic) = cinematic.as_mut().filter(|_| !weapon.melee()) {
+                    for &(ray, reach, ref contacts) in &shot_paths {
+                        if !explosive {
+                            logic.shoot_fuel_barrel(origin, ray, reach, weapon.damage, weapon.buckshot(), member.position, &c);
+                        }
+                        for &contact in contacts {
+                            logic.firearm_map_hit(origin, ray, contact, weapon, upgraded, &c, animation_state.6.as_deref(), true);
+                        }
+                    }
+                }
+                // Bot bullets also hit thrown Tank rocks (z_tank_throw_health).
+                for (ray, reach, _) in shot_paths {
+                    crate::special_infected::tank::shot_at_rocks(origin, ray, reach, weapon.direct_damage(reach, upgraded));
+                }
                 member.state.shot_serial = serial;
                 member.cooldown = weapon.shot_cycle(member.state.gun().ammo, false);
                 if let Some(queue) = sounds.as_mut() {
@@ -6348,7 +6418,7 @@ fn squad_ai(
                 // does not allow later pellets in the same shot through that actor.
                 let mut damage = HashMap::<Entity, (f32, Vec3, Vec3, bool)>::new();
                 for (id, transform, kind, distance, group, ray, box_index) in hits {
-                    if kind.blocks_front(&transform, ray) {
+                    if !explosive && kind.blocks_front(&transform, ray) {
                         continue;
                     }
                     let point = origin + ray * distance;
@@ -6387,7 +6457,7 @@ fn squad_ai(
                     let hit = damage.entry(id).or_insert((0., point, ray, false));
                     hit.0 += if victim.player() {
                         crate::studio_hitboxes::player_hit_damage(
-                            weapon.damage_at(distance),
+                            weapon.direct_damage(distance, upgraded),
                             Some(group),
                             weapon.buckshot(),
                             upgraded == Some(crate::upgrades::Kind::Explosive),
@@ -6395,7 +6465,7 @@ fn squad_ai(
                             matches!(weapon.class.as_str(), "weapon_autoshotgun" | "weapon_shotgun_spas"),
                         )
                     } else {
-                        crate::studio_hitboxes::common_hit_damage(weapon.damage_at(distance), common, difficulty)
+                        crate::studio_hitboxes::common_hit_damage(weapon.direct_damage(distance, upgraded), common, difficulty)
                     };
                     hit.3 |= group == 1;
                     if victim.player() {
@@ -6411,6 +6481,9 @@ fn squad_ai(
                         continue;
                     }
                     if let Ok((_, transform, mut enemy)) = enemies.get_mut(id) {
+                        if explosive && crate::explosive_ammo::boomer(&enemy.model) {
+                            enemy.health = 0.;
+                        }
                         enemy.health -= damage;
                         crate::game_ui::kill_feed::hit(id, crate::game_ui::kill_feed::Killer::Bot(index));
                         if upgraded == Some(crate::upgrades::Kind::Incendiary)
@@ -7688,6 +7761,8 @@ mod tests {
             penetration: Default::default(),
             pellets: 1,
             range_modifier: 1.,
+            gain_range: 0.,
+            bullet_ammo: None,
             scatter: Vec2::ZERO,
             accuracy: Default::default(),
             muzzle_effect: String::new(),
@@ -9812,6 +9887,173 @@ mod tests {
         assert!(world.get_entity(drop).is_err(), "expired drop was not removed");
     }
     #[test]
+    fn firearm_rifle_damages_two_adjacent_panels_in_order_and_stops_before_third() {
+        use crate::l4d2r_cinematic::MapLogic;
+        use l4d2r_game_core::trace::{Collider, ColliderShape, CONTENTS_SOLID, Tracer};
+        use l4d2r_math::Vec3 as V;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let (mut app, enemy) = game_app();
+        let w = app.world_mut();
+        w.despawn(enemy);
+        let mut logic = MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut original = Collision::default();
+        original.enable_l4d2r(root, &logic).unwrap();
+        let ids = [100, 110, 120].map(|x|
+            logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+                ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+                ("origin".into(), format!("{} 10000 500", 10000 + x)),
+                ("health".into(), "500".into()),
+            ]));
+        assert!(logic.prepare_runtime_geometry());
+        // Controlled 5-inch panels with the installed crate damage profile.
+        // Both 12 and 24 inch forward probes would land in other owners.
+        let bsp = l4d2_formats::bsp::Bsp::parse(std::fs::read(crate::test_lab::path()).unwrap()).unwrap();
+        let tracer = Tracer::new(std::sync::Arc::new(bsp));
+        tracer.set_owned_colliders(ids.into_iter().zip([10100., 10110., 10120.]).map(|(id, x)| (id, Collider {
+            active: true, shape: ColliderShape::Box {
+                mins: V::new(x, 9990., 490.), maxs: V::new(x + 5., 10010., 510.), contents: CONTENTS_SOLID,
+            },
+        })).collect());
+        let collision = Collision::test_native(std::sync::Arc::new(std::sync::Mutex::new(tracer)));
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let gun = Weapon::load(&mut assets, "weapon_rifle").unwrap();
+        let eye = Vec3::new(10000., 500., -10000.) * UNIT;
+        let walls = crate::bullet_penetration::world_wall(&collision, eye, Vec3::X, gun.range);
+        let path = crate::bullet_penetration::walk::<()>(gun.penetration, gun.range, vec![], walls);
+        assert_eq!(path.contacts.iter().map(|c| c.0).collect::<Vec<_>>(), ids[..2]);
+        assert_eq!(path.end, path.contacts[1].1);
+        let expected = path.contacts.iter().map(|c| 500. - gun.damage_at(c.1) * 0.5).collect::<Vec<_>>();
+        assert!(expected[0] < expected[1]);
+        w.insert_resource(logic);
+        w.insert_resource(collision);
+        let mut state = w.resource_mut::<Match>();
+        state.primary = Some(Gun {
+            class: gun.class.clone(), laser: false, ammo: 8, reserve: 0,
+            ammo_upgrade: None, upgraded_rounds: 0,
+        });
+        state.slot = 1;
+        w.resource_mut::<Rules>().weapons.insert(gun.class.clone(), gun);
+        let mut body = w.query::<&mut Body>().single_mut(w).unwrap();
+        body.feet = eye - Vec3::Y * body.stance.eye();
+        body.yaw = -std::f32::consts::FRAC_PI_2;
+        w.resource_mut::<Input>().fire = true;
+        tick(&mut app);
+        let logic = app.world().resource::<MapLogic>();
+        assert_eq!(ids.map(|id| logic.world.durability[&id].health), [expected[0], expected[1], 500.]);
+    }
+    #[test]
+    fn firearm_explosive_shell_applies_one_slug_to_the_first_crate() {
+        use crate::l4d2r_cinematic::MapLogic;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let (mut app, enemy) = game_app();
+        let w = app.world_mut();
+        w.despawn(enemy);
+        let mut logic = MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let [front, back, side] = ["10100 10000 500", "10200 10000 500", "10045 10052 500"].map(|origin|
+            logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+                ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+                ("origin".into(), origin.into()), ("health".into(), "500".into()),
+            ]));
+        assert!(logic.prepare_runtime_geometry());
+        // The solid-only retry skips model geometry. Make this blocker
+        // heavy enough to absorb all damage reaching the rear crate.
+        logic.physics.0.get_mut(&front).unwrap().mass = 350.;
+        collision.sync_entities(&logic);
+        w.insert_resource(logic);
+        w.insert_resource(collision);
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let mut gun = Weapon::load(&mut assets, "weapon_pumpshotgun").unwrap();
+        gun.range_modifier = 1.;
+        let mut state = w.resource_mut::<Match>();
+        state.primary = Some(Gun {
+            class: gun.class.clone(), laser: false, ammo: 8, reserve: 0,
+            ammo_upgrade: Some(crate::upgrades::Kind::Explosive), upgraded_rounds: 1,
+        });
+        state.slot = 1;
+        w.resource_mut::<Rules>().weapons.insert(gun.class.clone(), gun);
+        let mut body = w.query::<&mut Body>().single_mut(w).unwrap();
+        body.feet = Vec3::new(10000., 500., -10000.) * UNIT - Vec3::Y * body.stance.eye();
+        body.yaw = -std::f32::consts::FRAC_PI_2;
+        w.resource_mut::<Input>().fire = true;
+        tick(&mut app);
+        let state = app.world().resource::<Match>();
+        assert_eq!((state.gun().ammo, state.gun().upgraded_rounds), (7, 0));
+        let logic = app.world().resource::<MapLogic>();
+        assert_eq!(logic.world.durability[&front].health, 250.);
+        assert_eq!(logic.world.durability[&back].health, 500.);
+        let splash = logic.world.durability[&side].health;
+        assert!(splash > 250. && splash < 500., "side crate health {splash}");
+        let velocity = logic.physics.0[&side].velocity;
+        assert!(velocity.x < 0. && velocity.z < 0., "expected radial force, got {velocity:?}");
+    }
+    #[test]
+    fn firearm_explosive_survivor_hit_stops_the_round_before_the_infected() {
+        let (mut app, target) = game_app();
+        staged_bot(&mut app, Vec3::NEG_Z * 2.);
+        let w = app.world_mut();
+        let mut weapon = pistol();
+        weapon.class = "weapon_rifle".into();
+        let mut state = w.resource_mut::<Match>();
+        state.primary = Some(Gun { class: weapon.class.clone(), ammo: 8, reserve: 0, laser: false,
+            ammo_upgrade: Some(crate::upgrades::Kind::Explosive), upgraded_rounds: 1 });
+        state.slot = 1;
+        w.resource_mut::<Rules>().weapons.insert(weapon.class.clone(), weapon);
+        w.resource_mut::<Input>().fire = true;
+        tick(&mut app);
+        let friend = &app.world().resource::<Squad>().0[0].state;
+        assert_eq!(friend.damage_serial, 1);
+        assert_eq!(friend.health, 100. - 36. * 0.35 * 0.1);
+        assert_eq!(app.world().get::<Enemy>(target).unwrap().health, 50.);
+    }
+    #[test]
+    fn firearm_explosive_player_and_bot_exclude_direct_victim_and_damage_neighbours() {
+        for bot in [false, true] {
+            let (mut app, target) = game_app();
+            let w = app.world_mut();
+            w.get_mut::<Enemy>(target).unwrap().health = 500.;
+            let [near, far, behind] = [(0.8, -4.), (4., -4.), (0., -4.45)].map(|(x, z)| w.spawn((Enemy {
+                model: "models/infected/common_male01.mdl".into(),
+                death_loot: None, loot_dropped: false, reaction_serial: 0, attack_serial: 0,
+                health: 500., attack: 0., vertical: 0., reaction: 0, corpse_time: 0.,
+                death: Default::default(), movement_speed: 0., burning: 0.,
+            }, Transform::from_xyz(x, 0., z))).id());
+            let mut weapon = pistol();
+            weapon.class = "weapon_rifle".into();
+            let gun = Gun { class: weapon.class.clone(), ammo: 8, reserve: 0, laser: false,
+                ammo_upgrade: Some(crate::upgrades::Kind::Explosive), upgraded_rounds: 1 };
+            w.resource_mut::<Rules>().weapons.insert(weapon.class.clone(), weapon);
+            if bot {
+                staged_bot(&mut app, Vec3::NEG_X);
+                let mut squad = app.world_mut().resource_mut::<Squad>();
+                squad.0[0].state.primary = Some(gun);
+                squad.0[0].state.slot = 1;
+                settled_bot_shot(&mut app, 0);
+            } else {
+                let mut state = w.resource_mut::<Match>();
+                state.primary = Some(gun);
+                state.slot = 1;
+                w.resource_mut::<Input>().fire = true;
+                tick(&mut app);
+            }
+            let health = |id| app.world().get::<Enemy>(id).unwrap().health;
+            assert_eq!(health(target), 464., "direct victim, bot={bot}");
+            assert!(health(near) > 464. && health(near) < 500., "near {}, bot={bot}", health(near));
+            assert_eq!(health(far), 500.);
+            if !bot {
+                // The direct victim remains in the first trace. The solid
+                // retry reaches the second common's center with 75% damage.
+                let body = app.world_mut().query::<&Body>().single(app.world()).unwrap();
+                let blast = body.feet + Vec3::new(0., body.stance.eye() + UNIT, -3.65);
+                let center = Vec3::new(0., 34. * UNIT, -4.45);
+                let raw = 36. - (blast.distance(center) / UNIT) * (36. / 50.);
+                assert!(raw > 0.);
+                assert_eq!(app.world().get::<Enemy>(behind).unwrap().health, 500. - raw * 0.75);
+            }
+        }
+    }
+    #[test]
     fn shotgun_fires_authored_pellets_for_one_shell() {
         let (mut app, enemy) = game_app();
         let mut weapon = pistol();
@@ -10141,6 +10383,7 @@ mod tests {
     }
     fn test_slash() -> crate::game_state::MeleeAttack {
         crate::game_state::MeleeAttack {
+            force_dir: Vec3::new(5., -5., 10.),
             start: 2,
             end: 3,
             duration: 1.23,
@@ -10149,6 +10392,63 @@ mod tests {
             activity: "ACT_VM_PRIMARYATTACK".into(),
         }
     }
+    #[test]
+    fn melee_swing_hits_both_owned_crates_once_with_script_force() {
+        use l4d2r_game_core::entities::Kind;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let (mut app, enemy) = game_app();
+        let w = app.world_mut();
+        w.despawn(enemy);
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let [right, left] = ["10035 9965 500", "10035 10035 500"].map(|origin|
+            logic.world.spawn_from_keyvalues("prop_physics_override", vec![
+                ("model".into(), "models/props_junk/wood_crate001a.mdl".into()),
+                ("origin".into(), origin.into()), ("health".into(), "500".into()),
+            ]));
+        logic.world.set_keyvalue(right, "minhealthdmg", "1");
+        assert!(logic.prepare_runtime_geometry());
+        collision.sync_entities(&logic);
+        w.insert_resource(logic);
+        w.insert_resource(collision);
+        let mut assets = crate::source_assets::SourceAssets::new(root, vec![]).unwrap();
+        let axe = crate::game_state::Weapon::load(&mut assets, "weapon_melee_fireaxe").unwrap();
+        assert_eq!(axe.melee_attacks[0].force_dir, Vec3::new(5., -5., 10.));
+        let mut state = w.resource_mut::<Match>();
+        state.pistol.class = axe.class.clone();
+        state.shot_serial = 1;
+        state.slot = 2;
+        w.resource_mut::<Rules>().weapons.insert(axe.class.clone(), axe);
+        let mut body = w.query::<&mut Body>().single_mut(w).unwrap();
+        body.feet = Vec3::new(10000., 500., -10000.) * UNIT - Vec3::Y * body.stance.eye();
+        body.yaw = -std::f32::consts::FRAC_PI_2;
+        let mut schedule = Schedule::default();
+        schedule.add_systems(melee::swing);
+        let health = |w: &World| [right, left].map(|id| {
+            let Kind::Breakable { health } = w.resource::<crate::l4d2r_cinematic::MapLogic>()
+                .world.ents[id].kind else { panic!("missing crate") };
+            health
+        });
+        for i in 0..=40 {
+            w.resource_mut::<Match>().elapsed = i as f32 / 100.;
+            schedule.run(w);
+            if i == 15 { assert_eq!(health(w), [325., 500.]); }
+        }
+        assert_eq!(health(w), [325., 325.]);
+        let logic = w.resource::<crate::l4d2r_cinematic::MapLogic>();
+        for id in [right, left] {
+            let body = &logic.physics.0[&id];
+            let expected = Vec3::new(100., 200., -100.) * UNIT / body.mass;
+            if id == right {
+                assert!(body.velocity.abs_diff_eq(expected, 1e-6), "{:?}", body.velocity);
+            } else {
+                assert!(body.velocity.length() > expected.length());
+                assert!(body.velocity.normalize().abs_diff_eq(expected.normalize(), 1e-6));
+            }
+        }
+    }
+
     #[test]
     fn melee_world_hits_play_impact_but_misses_do_not() {
         use bevy::ecs::system::RunSystemOnce;

@@ -112,6 +112,7 @@ pub fn command(text: &str) -> Option<String> {
                 (first.to_ascii_lowercase(), None, vec![])
             } else {
                 // Source prefixes models/ and appends .mdl.
+                if a.len() != 1 { return Some(String::new()); }
                 let path = first.trim().replace('\\', "/").to_ascii_lowercase();
                 let path = path.strip_prefix("models/").unwrap_or(&path).trim_end_matches(".mdl").to_string();
                 let model = format!("models/{path}.mdl");
@@ -177,6 +178,8 @@ fn requests(
 ) {
     let pending = std::mem::take(&mut *REQUESTS.lock().unwrap());
     let Some(logic) = logic.as_mut() else { return };
+    let mut assets = None;
+    let mut changed = false;
     crate::source_commands::GAME_TIME.store(logic.world.time.to_bits(), std::sync::atomic::Ordering::Relaxed);
     for request in pending {
         match request {
@@ -184,39 +187,63 @@ fn requests(
                 logic.world.queue_input(&target, &input, &param, delay, None);
             }
             Request::Create { class, model, mut keys } => {
-                // Retail prop_dynamic refuses breakable models.
-                if let (Some(path), true, Some(source)) = (model.as_ref(), class == "prop_dynamic", source.as_ref()) {
-                    if let Ok(mut assets) = crate::source_assets::SourceAssets::new(&source.0, vec![]) {
-                        if assets.read(path).is_err() { continue; }
-                        let solid = assets.read(&path.replace(".mdl", ".phy")).ok()
-                            .and_then(|b| l4d2_formats::phy::parse_phy(&b).ok())
-                            .is_some_and(|solids| !solids.is_empty());
+                let Some(c) = camera.iter().next() else { continue };
+                let eye = c.translation() / crate::collision::UNIT;
+                let forward = c.forward().as_vec3();
+                let start = [eye.x, -eye.z, eye.y];
+                let direction = [forward.x, -forward.z, forward.y];
+                let prop = model.is_some() && matches!(class.as_str(), "prop_dynamic" | "prop_physics");
+                let distance = if prop {
+                    (1.732050807569_f64 * 32768.) as f32
+                } else { 200. / crate::collision::UNIT };
+                let end = std::array::from_fn(|i| start[i] + direction[i] * distance);
+                // DispatchSpawn completes before the next command traces.
+                if let Some(col) = collision.as_deref() {
+                    if logic.prepare_runtime_geometry() || changed { col.sync_entities(logic); }
+                    changed = false;
+                }
+                let physics = class == "prop_physics" && prop;
+                let mut hull = None;
+                if let Some(path) = model.as_ref().filter(|_| prop) {
+                    let Some(source) = source.as_ref() else { continue };
+                    let Some(assets) = assets.get_or_insert_with(||
+                        crate::source_assets::SourceAssets::new(&source.0, vec![]).ok()).as_mut()
+                        else { continue };
+                    let map = &mut **logic;
+                    let data = map.runtime_geometry.entry(path.clone())
+                        .or_insert_with(|| crate::runtime_props::ModelGeometry::load(assets, path, &map.prop_bases));
+                    let Some(bounds) = data.hull else { continue };
+                    keys.extend([("fademindist", "-1"), ("fademaxdist", "0"), ("fadescale", "1")]
+                        .map(|(k, v)| (k.into(), v.into())));
+                    if physics {
+                        if !data.has_collision() { continue; }
+                        hull = Some(bounds);
+                        keys.extend([("inertiaScale", "1.0"), ("physdamagescale", "0.1")]
+                            .map(|(k, v)| (k.into(), v.into())));
+                    } else {
                         if let Some((_, value)) = keys.iter_mut().find(|(k, _)| k == "solid") {
-                            *value = if solid { "6" } else { "2" }.into();
+                            *value = if data.has_collision() { "6" } else { "2" }.into();
                         }
-                        keys.extend([("fademindist", "-1"), ("fademaxdist", "0"), ("fadescale", "1"),
-                            ("MinAnimTime", "5"), ("MaxAnimTime", "10")].map(|(k, v)| (k.into(), v.into())));
-                        if crate::source_breakables::model_health(&mut assets, path) > 0. {
+                        keys.extend([("MinAnimTime", "5"), ("MaxAnimTime", "10")]
+                            .map(|(k, v)| (k.into(), v.into())));
+                        if crate::source_breakables::model_health(assets, path) > 0. {
                             l4d2r_game_core::entities::dev_msg(0, format!("prop_dynamic has a health specified in model '{path}'. Use prop_physics or prop_dynamic instead."));
                             continue;
                         }
                     }
                 }
-                // Where the player is looking (Source traces the view).
-                let Some(c) = camera.iter().next() else { continue };
-                let (eye, forward) = (c.translation(), c.forward().as_vec3());
-                let s = |v: Vec3| [v.x / crate::collision::UNIT, -v.z / crate::collision::UNIT, v.y / crate::collision::UNIT];
-                let dynamic = class == "prop_dynamic" && model.is_some();
-                let (distance, mask) = if dynamic {
-                    const MAX_TRACE_LENGTH: f32 = (1.732050807569_f64 * 32768.) as f32;
-                    (MAX_TRACE_LENGTH * crate::collision::UNIT, l4d2r_game_core::trace::MASK_NPCSOLID)
+                let mask = if prop { l4d2r_game_core::trace::MASK_NPCSOLID } else { 0x1 | 0x2 | 0x8 };
+                let (at, angles) = if let Some((mins, maxs)) = hull {
+                    let Some(hit) = collision.as_ref().and_then(|col| col.source_hull(start, end, mins, maxs, mask))
+                        else { continue };
+                    if hit.all_solid || hit.fraction == 1. { continue; }
+                    (hit.end_pos + hit.normal, l4d2r_math::Vec3::ZERO)
                 } else {
-                    (200., 0x1 | 0x2 | 0x8)
+                    let hit = collision.as_ref().and_then(|col| col.source_ray_normal(start, end, mask));
+                    let Some((at, normal)) = creation_surface(prop, hit, end) else { continue };
+                    (l4d2r_math::Vec3::from_array(at), l4d2r_math::Vec3::from_array(surface_angles(normal)))
                 };
-                let end = eye + forward * distance;
-                let hit = collision.as_ref().and_then(|col| col.source_ray_normal(s(eye), s(end), mask));
-                let Some((at, normal)) = creation_surface(dynamic, hit, s(end)) else { continue };
-                logic.world.create_entity(&class, &keys, l4d2r_math::Vec3::from_array(at), l4d2r_math::Vec3::from_array(surface_angles(normal)), model);
+                logic.world.create_entity(&class, &keys, at, angles, model);
             }
             Request::KeyValue { target, pairs } => {
                 // A number is a HammerId (retail testscripts), else a name
@@ -231,6 +258,7 @@ fn requests(
                 for id in ids {
                     for (k, v) in &pairs {
                         logic.world.set_keyvalue(id, k, v);
+                        changed |= matches!(k.to_ascii_lowercase().as_str(), "origin" | "angles" | "solid" | "modelscale");
                     }
                 }
             }
@@ -240,6 +268,7 @@ fn requests(
                     .map(|(i, _)| i).collect();
                 for id in ids {
                     logic.world.input(id, "Kill", "", None, None);
+                    changed = true;
                 }
             }
             Request::Text(name) => {
@@ -283,7 +312,7 @@ fn requests(
         }
     }
     if let Some(collision) = collision.as_deref() {
-        if logic.prepare_runtime_geometry() { collision.sync_entities(logic); }
+        if logic.prepare_runtime_geometry() || changed { collision.sync_entities(logic); }
     }
 }
 
@@ -408,20 +437,84 @@ fn creation_surface(
     }
 }
 
-/// Retail prop_*_create stands the model on the surface it hit: model up =
-/// hit normal, yaw 0 whatever the view yaw (measured on c1m1: floor (0 0 0),
-/// a wall facing -y (0 0 90), +y (0 0 -90), -x (-90 0 0)).
+/// CC_Prop_Dynamic_Create projects world X onto the hit plane, switching
+/// to world Z when the surface normal is nearly parallel to X.
 fn surface_angles(n: [f32; 3]) -> [f32; 3] {
-    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if !(len > 1e-6) {
-        return [0.; 3];
-    }
-    let n = [n[0] / len, n[1] / len, n[2] / len];
-    [n[0].atan2(n[2]).to_degrees(), 0., (-n[1]).clamp(-1., 1.).asin().to_degrees()]
+    use l4d2r_math::{Mat4, Vec3, Vec4};
+    let up = Vec3::from_array(n);
+    if up == Vec3::ZERO { return [0.; 3]; }
+    let mut left = up.cross(Vec3::X);
+    if left.length() < 0.001 { left = up.cross(Vec3::Z); }
+    left = left.normalize();
+    let forward = left.cross(up).normalize();
+    l4d2r_game_core::mapents::matrix_angles(Mat4::from_cols(
+        forward.extend(0.), left.extend(0.), up.extend(0.), Vec4::W,
+    )).to_array()
 }
 
 #[cfg(test)]
 mod surface_angle_tests {
+    #[test]
+    fn dynamic_slopes_match_the_projected_basis_and_x_axis_fallback() {
+        use l4d2r_math::Vec3;
+        for (normal, axis) in [
+            (Vec3::new(2., -3., 4.).normalize(), Vec3::X),
+            (Vec3::new(-4., 3., -2.).normalize(), Vec3::X),
+            (Vec3::new(1., 0.0005, 0.).normalize(), Vec3::Z),
+            (Vec3::new(1., 0.002, 0.).normalize(), Vec3::X),
+        ] {
+            let angles = Vec3::from_array(super::surface_angles(normal.to_array()));
+            let basis = l4d2r_game_core::mapents::angle_matrix(angles);
+            let projected = (axis - normal * normal.dot(axis)).normalize();
+            assert!((basis.z_axis.truncate() - normal).length() < 0.00001, "{normal:?} {angles:?}");
+            assert!((basis.x_axis.truncate() - projected).length() < 0.0001, "{normal:?} {angles:?}");
+        }
+    }
+
+    #[test]
+    fn consecutive_physics_commands_sweep_the_hull_against_the_previous_spawn() {
+        use bevy::{ecs::system::RunSystemOnce, prelude::*};
+        use crate::{collision::{Collision, UNIT}, l4d2r_cinematic::MapLogic};
+        use l4d2r_math::Vec3 as SourceVec;
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let mut logic = MapLogic::load(root, &crate::test_lab::path(), false).unwrap();
+        let mut collision = Collision::default();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let eye = SourceVec::new(10000., 10000., 300.);
+        let wall = logic.world.create_entity("prop_dynamic", &[("solid".into(), "2".into())],
+            eye + SourceVec::Y * 256., SourceVec::ZERO, Some("models/test.mdl".into()));
+        logic.world.cine.pending_geometry.retain(|&id| id != wall);
+        let extent = SourceVec::new(128., 8., 128.);
+        logic.prop_bounds.insert(wall, (-extent, extent));
+        collision.sync_entities(&logic);
+        let first = logic.world.ents.len();
+        let mut world = World::new();
+        world.insert_resource(logic);
+        world.insert_resource(collision);
+        world.insert_resource(crate::game_ui::HudSource(root.to_path_buf()));
+        world.init_resource::<super::DevState>();
+        world.spawn((crate::viewer::GameCamera, GlobalTransform::from_translation(
+            Vec3::new(eye.x, eye.z, -eye.y) * UNIT)));
+        for _ in 0..2 {
+            super::command("prop_physics_create props_junk/wood_crate001a").unwrap();
+        }
+        world.run_system_once(super::requests).unwrap();
+        let logic = world.resource::<MapLogic>();
+        assert_eq!(logic.world.ents.len(), first + 2);
+        assert!(logic.physics.0.contains_key(&first));
+        assert!(logic.physics.0.contains_key(&(first + 1)));
+        let a = &logic.world.ents[first].me;
+        let b = &logic.world.ents[first + 1].me;
+        let (_, hi) = logic.runtime_geometry["models/props_junk/wood_crate001a.mdl"].hull.unwrap();
+        assert!((a.origin.y - (eye.y + 248. - hi[1] - 1.)).abs() < 0.05, "{:?}", a.origin);
+        assert!(b.origin.y < a.origin.y - hi[1], "first {:?}, second {:?}", a.origin, b.origin);
+        assert_eq!(a.angles, SourceVec::ZERO);
+        assert_eq!(b.angles, SourceVec::ZERO);
+        assert_eq!(a.kv_f32("physdamagescale"), Some(0.1));
+        assert_eq!(b.kv_f32("inertiascale"), Some(1.));
+        assert!(logic.world.cine.pending_draws.contains(&first));
+    }
+
     #[test]
     fn dynamic_create_requires_a_surface_before_the_end_of_the_trace() {
         let point = [3., 4., 5.];

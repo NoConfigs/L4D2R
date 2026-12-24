@@ -6,6 +6,7 @@ pub(crate) use l4d2r_ivp::{ivp_joint_callback, ivp_joint_mixed, ivp_joint_tail, 
 mod adrenaline;
 mod low_violence;
 mod bullet_penetration;
+mod explosive_ammo;
 mod prop_impact;
 mod mounted_gun;
 mod screen_shake;

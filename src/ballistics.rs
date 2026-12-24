@@ -1,6 +1,45 @@
 //! Authored pellet counts/scatter and distance attenuation; retail spread with Source shared random numbers.
 use crate::game_state::Weapon;
 use bevy::prelude::*;
+
+/// GetAmmoDef entries for hitscan survivor weapons. Force is in Source
+/// units per pellet, before the TraceBulletSegment scale.
+#[derive(Clone, Copy, Debug)]
+pub struct BulletAmmo {
+    pub flags: u32,
+    pub force: f32,
+}
+impl BulletAmmo {
+    pub fn lookup(name: &str) -> Option<Self> {
+        use crate::infected_gore::{DMG_BULLET, DMG_BUCKSHOT, DMG_DISMEMBER, DMG_EXPLOSIVE_BULLET};
+        let (extra, force) = match name {
+            "AMMO_TYPE_PISTOL" | "weapon_pistol" | "weapon_pistol_dual" => (0, 2400.),
+            "AMMO_TYPE_SMG" | "weapon_smg" | "weapon_smg_silenced" | "weapon_smg_mp5" => (0, 2000.),
+            "AMMO_TYPE_SHOTGUN" | "AMMO_TYPE_AUTOSHOTGUN" | "weapon_pumpshotgun"
+            | "weapon_shotgun_chrome" | "weapon_autoshotgun" | "weapon_shotgun_spas" =>
+                (DMG_DISMEMBER | DMG_BUCKSHOT, 800.),
+            "AMMO_TYPE_M60" | "weapon_rifle_m60" => (DMG_DISMEMBER | DMG_EXPLOSIVE_BULLET, 2400.),
+            "AMMO_TYPE_ASSAULTRIFLE" | "AMMO_TYPE_PISTOL_MAGNUM" | "AMMO_TYPE_HUNTINGRIFLE"
+            | "AMMO_TYPE_SNIPERRIFLE" | "weapon_pistol_magnum" | "weapon_rifle" | "weapon_rifle_ak47"
+            | "weapon_rifle_desert" | "weapon_rifle_sg552" | "weapon_hunting_rifle"
+            | "weapon_sniper_military" | "weapon_sniper_scout" | "weapon_sniper_awp" =>
+                (DMG_DISMEMBER, 2400.),
+            _ => return None,
+        };
+        Some(Self { flags: DMG_BULLET | extra, force })
+    }
+
+    pub fn impact(self, direction: Vec3, upgrade: Option<crate::upgrades::Kind>) -> (u32, Vec3) {
+        use crate::infected_gore::{DMG_BLAST, DMG_BUCKSHOT, DMG_DISMEMBER};
+        let (extra, scale) = match upgrade {
+            Some(crate::upgrades::Kind::Explosive) => (DMG_DISMEMBER | DMG_BLAST | (1 << 23),
+                if self.flags & DMG_BUCKSHOT != 0 { 4. } else { 2. }),
+            Some(crate::upgrades::Kind::Incendiary) => (8, 0.4),
+            None => (0, 0.4),
+        };
+        (self.flags | extra, direction.normalize_or_zero() * self.force * scale)
+    }
+}
 #[derive(Clone, Copy, Default)]
 pub struct Accuracy {
     pub duck: f32,

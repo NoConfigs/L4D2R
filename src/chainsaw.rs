@@ -8,6 +8,8 @@ pub const ATTRACT_DISTANCE: f32 = 500.;
 pub const ATTACK_CONE: f32 = 30.;
 /// chainsaw_attack_distance (units).
 pub const ATTACK_DISTANCE: f32 = 50.;
+/// chainsaw_attack_force in Source units.
+pub const ATTACK_FORCE: f32 = 400.;
 /// chainsaw_hit_interval (seconds between damage impulses).
 pub const HIT_INTERVAL: f32 = 0.1;
 /// chainsaw_damage per impulse (DMG_CHAINSAW).

@@ -143,6 +143,16 @@ pub struct Charger {
     swing: bool,
 }
 impl Charger {
+    /// The local player's held victim uses the same pound cycle as the
+    /// attacking model. Convert normalized cycle to the victim's authored
+    /// clip length, including the distinct Coach/Producer durations.
+    pub(crate) fn victim_pound_clock(&self, index: usize, duration: f32) -> Option<f32> {
+        if self.stage != Stage::Pummel || self.held != Some(index) || duration <= 0. {
+            return None;
+        }
+        let (length, _, _) = pound_clip(self.pound_label);
+        Some((self.pound / length).clamp(0., 1.) * duration)
+    }
     fn ready(&self) -> bool {
         self.timer.is_some_and(|t| t <= 0.)
     }
@@ -1077,6 +1087,28 @@ fn world_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_pound_victim_uses_attacker_cycle_across_wraps() {
+        for label in ["Charger_pound_down", "Charger_pound_down_coach", "Charger_pound_down_producer"] {
+            let (length, _, _) = pound_clip(label);
+            let mut charger = Charger {
+                stage: Stage::Pummel,
+                held: Some(2),
+                pound_label: label,
+                ..default()
+            };
+            // Deliberately different victim duration, and many cycles.
+            let duration = 1.833;
+            for tick in 0..1800 {
+                charger.pound = (tick as f32 / 30.) % length;
+                let clock = charger.victim_pound_clock(2, duration).unwrap();
+                assert!((clock / duration - charger.pound / length).abs() < 1e-6);
+                assert!(charger.victim_pound_clock(1, duration).is_none());
+            }
+            charger.stage = Stage::Idle;
+            assert!(charger.victim_pound_clock(2, duration).is_none());
+        }
+    }
     #[test]
     fn retail_pound_choice_uses_the_victims_clip_and_walls_or_ceilings() {
         assert_eq!(next_pound("", "models/survivors/survivor_coach.mdl", false, false, (1, 0)), "Charger_pound_down_coach");

@@ -208,7 +208,9 @@ impl Surface {
         let [x, y] = self.coordinates(p);
         let (ix, iy) = (x as i32, y as i32);
         match kind {
-            DamageKind::Bullet | DamageKind::Club => {
+            DamageKind::Chainsaw => {}
+            DamageKind::Melee(flags) if flags & 128 == 0 => {}
+            DamageKind::Bullet | DamageKind::Firearm(_) | DamageKind::Club | DamageKind::Melee(_) => {
                 self.remove(ix, iy);
                 if !self.tile {
                     let fx = x - ix as f32;
@@ -1253,6 +1255,22 @@ mod tests {
             "frame-connected corner lost its native boundary support"
         );
     }
+    #[test]
+    fn melee_trace_only_breaks_individual_glass_panels_with_club_flags() {
+        let (mut logic, id) = owned().expect("missing Sugar Mill glass fixture");
+        let state = &logic.break_surfaces[&id];
+        let p = state.corner + state.u * (state.width * 3.5) + state.v * (state.height * 2.5);
+        let world = logic.world.world_matrix(id).transform_point3(p);
+        let point = Vec3::from_array(crate::binary::source_position(world.to_array()));
+        for kind in [DamageKind::Melee(4), DamageKind::Chainsaw] {
+            assert!(damage_at(&mut logic, id, 100., kind, point));
+            assert!(logic.break_surfaces[&id].initialized);
+            assert!(logic.break_surfaces[&id].intact(3, 2));
+        }
+        assert!(damage_at(&mut logic, id, 175., DamageKind::Melee(128), point));
+        assert!(!logic.break_surfaces[&id].intact(3, 2));
+    }
+
     #[test]
     fn bullet_and_club_are_localized_while_blast_destroys_the_whole_glass_surface() {
         let Some((mut logic, id)) = owned() else {
