@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Left 4 Dead 2, rebuilt from scratch in Rust, for PC and iPhone.</b><br>
-  <sub>Early testing · development progress updated 24 December 2026</sub>
+  <sub>Early testing · approximately 74% toward retail parity (24 December 2026)</sub>
 </p>
 
 ---
@@ -28,21 +28,21 @@ Because the engine is new, the game also runs where Left 4 Dead 2 never did. The
 
 **Last updated: 24 December 2026.** Source baseline: [`c5e3000`](../../commit/c5e3000e746633cc803d194faf8f22a759e31afa).
 
-The percentages below are the previous rough project-wide parity estimates, retained for continuity. The latest evidence is shown separately: targeted tests demonstrate progress in particular behaviours, not an exact increase in whole-game parity. A fresh system-by-system audit is needed to recalculate the percentages.
+These are rough engineering estimates of retail parity, not measured completion percentages or a count of passing tests. The overall estimate has been revised from approximately 72% to 74%, using the prior estimate as a baseline and the average of the modest per-area revisions below. Areas without newly demonstrated progress retain their previous estimates. Broad retail and cross-platform validation still remains.
 
-| Area | Previous estimate | | Latest status |
+| Area | Updated estimate | | Latest status |
 | --- | --- | --- | --- |
 | Director (pacing, hordes, specials, bosses, finales) | 85% | `████████░░` | Existing pacing and finale support; broader retail scenarios remain unverified. |
 | Audio (sound, reverb, music, dialogue) | 82% | `████████░░` | Existing playback and mixing; cue timing needs further retail comparisons. |
-| Engine core (maps, assets, collision, map logic) | 80% | `████████░░` | Runtime entity initialization, animated attachments, collision independent of visibility, template spawning and map restart cleanup improved. |
-| Survivors (movement, weapons, items, bots) | 77% | `███████░░░` | Player/bot firearm penetration, explosive rounds, melee/shoves, chainsaw contacts and water-level checks improved. |
-| Menus and HUD | 69% | `██████░░░░` | Audio-slider touch/mouse interaction fixes on main; iPhone retest needed. |
-| Rendering (lighting, particles, gore, glows) | 61% | `██████░░░░` | Model pose and attachment updates; broader visual parity remains open. |
-| Game modes (campaign, survival, versus, scavenge) | 69% | `███████░░░` | Prop damage and force restrictions respect inactive Survival rounds; broader mode parity remains open. |
-| Infected (commons, specials, Tank, Witch) | 56% | `█████░░░░░` | Posture-specific collision hulls, explosive hit handling and local Charger victim timing improved. |
-| Physics (props, ragdolls) | 50% | `█████░░░░░` | Runtime physics initialization, mass/force rules, motion thresholds, damage profiles and collision tracing improved; full IVP integration still pending. |
+| Engine core (maps, assets, collision, map logic) | 83% | `████████░░` | Runtime entity initialization, animated attachments, collision independent of visibility, template spawning and map restart cleanup improved. |
+| Survivors (movement, weapons, items, bots) | 81% | `████████░░` | Player/bot firearm penetration, explosive rounds, melee/shoves, chainsaw contacts and water-level checks improved. |
+| Menus and HUD | 71% | `███████░░░` | Audio-slider touch/mouse interaction fixes on main; iPhone retest needed. |
+| Rendering (lighting, particles, gore, glows) | 63% | `██████░░░░` | Model pose and attachment updates; broader visual parity remains open. |
+| Game modes (campaign, survival, versus, scavenge) | 70% | `███████░░░` | Prop damage and force restrictions respect inactive Survival rounds; broader mode parity remains open. |
+| Infected (commons, specials, Tank, Witch) | 59% | `█████░░░░░` | Posture-specific collision hulls, explosive hit handling and local Charger victim timing improved. |
+| Physics (props, ragdolls) | 55% | `█████░░░░░` | Runtime physics initialization, mass/force rules, motion thresholds, damage profiles and collision tracing improved; full IVP integration still pending. |
 | Multiplayer | 50% | `█████░░░░░` | Existing PC/iPhone LAN support and Xbox System Link development; end-to-end Xbox interoperability still unverified. |
-| **Overall (historical estimate)** | **≈72%** | `███████░░░` | **New parity work landed; exact overall percentage not remeasured.** |
+| **Overall (estimated)** | **≈74%** | `███████░░░` | **Up approximately 2 percentage points; full parity remains unverified.** |
 
 ### Latest development milestone
 
