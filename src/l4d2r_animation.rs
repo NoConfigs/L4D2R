@@ -269,6 +269,8 @@ struct Playback {
     throw_stage: u8,
     audit_clock: f32,
     item_use_serial: u64,
+    /// Whether the preceding viewmodel frame was actively healing.
+    viewmodel_healing: bool,
     /// Survivor bots: retail facing/aim/locomotion state.
     survivor: SurvivorAnimState,
     /// Gesture slots (survivors, AI Tank punch), layered over the main sequence.
@@ -585,7 +587,10 @@ fn common_lean(lean: f32, transform: &Transform, velocity: Vec3, previous: Vec3,
     let accel = ((velocity - previous) * Vec3::new(1., 0., 1.)) / dt;
     let speed = (velocity * Vec3::new(1., 0., 1.)).length();
     let lateral = accel.dot(right) / crate::collision::UNIT;
-    let target = -NB_LEAN_MAX_ANGLE * (speed / run_speed) * (lateral / NB_ACCELERATION);
+    // Separation and fixed-tick position corrections are not locomotion
+    // acceleration. Clamp the measured substitute to the authored lean range.
+    let target = (-NB_LEAN_MAX_ANGLE * (speed / run_speed) * (lateral / NB_ACCELERATION))
+        .clamp(-NB_LEAN_MAX_ANGLE, NB_LEAN_MAX_ANGLE);
     lean + (target - lean) * (NB_LEAN_RATE * dt).min(1.)
 }
 /// Common infected playback rate (InfectedBody update, server 103f5c30):
@@ -606,6 +611,18 @@ fn common_playback_rate(speed: f32, ground_speed: f32, grounded: bool) -> f32 {
         (speed / ground_speed).min(12.)
     } else {
         1.
+    }
+}
+// Retail infected melee starts with MOTION_CONTROLLED_XY (InfectedAttack).
+// A residual chase/separation speed must not accelerate the authored swings.
+fn common_motion_controlled_attack(activity: &str) -> bool {
+    activity.starts_with("ACT_TERROR_ATTACK") || activity == "ACT_TERROR_REACH_THROUGH_DOOR"
+}
+fn common_activity_rate(activity: &str, speed: f32, ground_speed: f32, grounded: bool) -> f32 {
+    if common_motion_controlled_attack(activity) {
+        1.
+    } else {
+        common_playback_rate(speed, ground_speed, grounded)
     }
 }
 fn ladder_parameters(values: &mut [(String, f32)]) {
@@ -2134,6 +2151,15 @@ impl AnimationLibrary {
         Ok(out)
     }
 }
+// CBaseBackpackItem::StopAction clears the action and CFirstAidKit::
+// OnStopAction emits HEAL_END, even when the first-aid action just began.
+fn viewmodel_healing(state: &Match) -> bool {
+    state.slot == 4 && state.held_class() == "weapon_first_aid_kit"
+        && matches!(state.medical_kind, 1 | 2) && state.action > 0.
+}
+fn viewmodel_heal_ended(previous: bool, state: &Match) -> bool {
+    previous && !viewmodel_healing(state)
+}
 pub fn medical_activity(class: &str, teammate: bool) -> &'static str {
     match class {
         "weapon_upgradepack_incendiary" | "weapon_upgradepack_explosive" => "ACT_VM_PRIMARYATTACK",
@@ -2955,6 +2981,35 @@ mod merge_tests {
                 println!("LADDERPOSE {path} {activity} {} duration={duration}", sk.sequences()[seq].label);
             }
         }
+    }
+    #[test]
+    fn cancelled_healing_releases_viewmodel_hold_immediately() {
+        let mut state = Match::new(&crate::game_state::tests_weapon());
+        state.slot = 4;
+        state.medkit = true;
+        for kind in [1, 2] {
+            state.medical_kind = kind;
+            state.action = 5.;
+            assert!(viewmodel_healing(&state));
+            assert!(!viewmodel_heal_ended(true, &state));
+            state.action = 0.;
+            assert!(viewmodel_heal_ended(true, &state));
+            assert!(!viewmodel_heal_ended(false, &state));
+        }
+        state.medical_kind = 0;
+        assert!(!viewmodel_healing(&state));
+    }
+    #[test]
+    fn common_melee_rate_ignores_residual_chase_speed() {
+        for activity in ["ACT_TERROR_ATTACK_CONTINUOUSLY", "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY",
+                         "ACT_TERROR_ATTACK_DOOR_CONTINUOUSLY", "ACT_TERROR_REACH_THROUGH_DOOR"] {
+            assert_eq!(common_activity_rate(activity, 6., 0.00635, true), 1.);
+            assert_eq!(common_activity_rate(activity, 0., 0.00635, true), 1.);
+        }
+        assert_eq!(common_activity_rate("ACT_TERROR_RUN_INTENSE", 6., 3., true), 2.);
+        // An abrupt lateral correction may not produce a multi-turn pose.
+        let lean = common_lean(0., &Transform::IDENTITY, Vec3::new(6., 0., 6.), Vec3::ZERO, 6., 1./120.);
+        assert!(lean.abs() <= NB_LEAN_MAX_ANGLE);
     }
     #[test]
     fn new_equipped_items_do_not_replay_old_shoves_or_uses() {
@@ -5223,6 +5278,8 @@ pub fn update(
         } else if weapon.is_some() {
             p.seed_viewmodel_events(&state);
             let gun = state.gun();
+            let heal_ended = viewmodel_heal_ended(p.viewmodel_healing, &state);
+            p.viewmodel_healing = viewmodel_healing(&state);
             let reload = state.reload > 0.;
             let duration = sk
                 .sequence_anim(p.sequence)
@@ -5249,6 +5306,11 @@ pub fn update(
                         &["ACT_VM_PULLPIN", "pullpin"]
                     },
                 )
+            } else if heal_ended {
+                // Do not enter the generic non-looping animation hold when
+                // HEAL_END has already cleared the action. A new shove still
+                // wins, and the normal viewmodel fade returns us to idle.
+                choose(sk, &["ACT_VM_IDLE", "a_idle_1", "idle", "a_idle", "idle1"])
             } else if state.item_use_serial != p.item_use_serial && state.medical_kind > 0 {
                 choose(
                     sk,
@@ -5852,7 +5914,8 @@ pub fn update(
             // it plays at rate 1 as in retail.
             1.
         } else if common {
-            common_playback_rate(
+            common_activity_rate(
+                &p.activity,
                 speed,
                 sk.sequence_ground_speed_params(sequence, &parameters) * crate::collision::UNIT,
                 enemy.is_some_and(|e| e.vertical == 0.),
@@ -5872,7 +5935,8 @@ pub fn update(
         };
         // The cycle advances at Studio_CPS of the current blend (looping
         // blends only; one-shot clips keep their authored length).
-        let cycle_scale = if weapon.is_none() && sk.sequences()[sequence].looping() {
+        let common_attack = common && common_motion_controlled_attack(&p.activity);
+        let cycle_scale = if weapon.is_none() && !common_attack && sk.sequences()[sequence].looping() {
             sk.sequence_rate_scale_params(sequence, &parameters)
         } else {
             1.
@@ -6034,6 +6098,7 @@ pub fn update(
         // Do not wrap a one-shot special launch/impact back to its
         // first frame while the action is still holding its end pose.
         let force_enemy_loop = enemy.is_some_and(|e| e.health > 0. && matches!(e.reaction, 0 | 3))
+            && !common_attack
             && !(ai.contains(entity) && matches!(p.activity.as_str(),
                 "ACT_JUMP" | "ACT_TERROR_HUNTER_LUNGE" | "ACT_TERROR_HUNTER_POUNCE"
                     | "ACT_TERROR_HUNTER_LANDING_HARD" | "ACT_TERROR_SLAM_GROUND"));

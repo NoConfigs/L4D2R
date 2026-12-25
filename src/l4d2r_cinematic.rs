@@ -156,6 +156,8 @@ pub struct MapLogic {
     hurt_clock: f32,
     team_contacts: std::collections::HashSet<usize>,
     capture_elevator: bool,
+    /// Last fixed-tick poses of elevators and their parented visual panels.
+    elevator_previous: HashMap<usize, Transform>,
     look_progress: HashMap<usize, f32>,
     pub dialogue: Option<crate::source_dialogue::Dialogue>,
     pub physics: crate::prop_physics::Props,
@@ -667,6 +669,7 @@ impl MapLogic {
             contacts: Default::default(),
             team_contacts: Default::default(),
             capture_elevator: std::env::args().any(|a| a == "--capture-hotel-elevator"),
+            elevator_previous: HashMap::new(),
             hurt_clock: 0.,
             look_progress: Default::default(),
             dialogue: if auditing {
@@ -687,6 +690,33 @@ impl MapLogic {
         result.prepare_skip();
         Ok(result)
     }
+    // Source's C_BaseEntity::CalcAbsolutePosition composes its local pose
+    // with the interpolated parent's world transform. Sample the elevator
+    // hierarchy on *every* fixed tick, even if no render frame occurs, for the
+    // same last-tick interval the rider camera uses.
+    fn sample_elevator_visuals(&mut self) {
+        self.elevator_previous.clear();
+        for (id, ent) in self.world.ents.iter().enumerate() {
+            if !ent.alive {
+                continue;
+            }
+            let mut ancestor = Some(id);
+            for _ in 0..32 {
+                let Some(parent) = ancestor.and_then(|i| self.world.ents.get(i)) else {
+                    break;
+                };
+                if matches!(parent.kind, l4d2r_game_core::entities::Kind::Elevator { .. }) {
+                    self.elevator_previous.insert(id, transform(self.world.world_matrix(id)));
+                    break;
+                }
+                ancestor = parent.parent;
+            }
+        }
+    }
+    pub(crate) fn elevator_visual_pose(&self, id: usize, alpha: f32) -> Option<Transform> {
+        let previous = self.elevator_previous.get(&id)?;
+        Some(interpolate_mover(*previous, transform(self.world.world_matrix(id)), alpha))
+    }
     /// CPU fast-forward belongs to map preparation, not the first playable tick.
     fn prepare_skip(&mut self) {
         if !self.skip {
@@ -705,6 +735,7 @@ impl MapLogic {
     pub fn restart(&mut self) {
         self.prop_swing = PropSwing::default();
         self.generation = self.generation.wrapping_add(1);
+        self.elevator_previous.clear();
         let runtime_effects: Vec<_> = self
             .world
             .ents
@@ -1575,17 +1606,20 @@ impl MoverPose {
         if self.previous.translation.distance_squared(latest.translation) > 1. {
             self.previous = latest;
         }
-        // At rest: exactly the latest pose. Slerping a rotation with itself
-        // is not bit-exact, so every static map entity (pickups, sleeping
-        // props) read as moved each frame and re-ran transform propagation.
-        if self.previous == latest {
-            return latest;
-        }
-        Transform {
-            translation: self.previous.translation.lerp(latest.translation, alpha),
-            rotation: self.previous.rotation.slerp(latest.rotation, alpha),
-            scale: self.previous.scale.lerp(latest.scale, alpha),
-        }
+        interpolate_mover(self.previous, latest, alpha)
+    }
+}
+fn interpolate_mover(previous: Transform, latest: Transform, alpha: f32) -> Transform {
+    // At rest: exactly the latest pose. Slerping a rotation with itself
+    // is not bit-exact, so every static map entity (pickups, sleeping
+    // props) read as moved each frame and re-ran transform propagation.
+    if previous == latest || previous.translation.distance_squared(latest.translation) > 1. {
+        return latest;
+    }
+    Transform {
+        translation: previous.translation.lerp(latest.translation, alpha),
+        rotation: previous.rotation.slerp(latest.rotation, alpha),
+        scale: previous.scale.lerp(latest.scale, alpha),
     }
 }
 pub fn setup(
@@ -1707,6 +1741,7 @@ pub fn tick(
         near.extend(squad.0.iter().filter(|m| !m.state.dead).map(|m| m.position));
         logic.car_alarm_proximity(player, &near);
     }
+    logic.sample_elevator_visuals();
     // Sample support before moving the car; carry riders by its actual delta.
     let platforms = logic
         .world
@@ -2474,10 +2509,19 @@ pub fn presentation(
         if let Some(placement) = placement {
             latest.translation += placement.0;
         }
-        let next = poses
+        let fallback = poses
             .entry(entity)
             .or_insert(MoverPose { previous: latest, current: latest, time: logic.world.time })
             .advance(latest, logic.world.time, alpha);
+        // The rider camera uses the actual preceding fixed tick, not the
+        // preceding frame. Keep the moving car and its button panel on the
+        // same interval; the glow draw copies this exact rendered transform.
+        let next = logic.elevator_visual_pose(id.0, alpha).map_or(fallback, |mut pose| {
+            if let Some(placement) = placement {
+                pose.translation += placement.0;
+            }
+            pose
+        });
         if *t != next {
             *t = next;
         }
@@ -3508,6 +3552,53 @@ mod trigger_tests {
         assert!((pose.advance(at(9.9), 2. / 30., 0.5).translation.y - 9.925).abs() < 1e-5);
         // A teleport is drawn at once.
         assert_eq!(pose.advance(at(-50.), 3. / 30., 0.2).translation.y, -50.);
+    }
+    #[test]
+    fn hotel_elevator_sprite_remains_attached_after_skipped_frames_and_restart() {
+        let root = Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c1m1_hotel.bsp");
+        if !path.exists() { return; }
+        let mut logic = MapLogic::load(root, &path, true).unwrap();
+        let button = logic.world.find("elevator_button")[0];
+        let car = logic.world.find("elevator_1")[0];
+        let panel = logic.world.find("elevator_panel")[0];
+        let sprite = logic.world.find("lobby_sprite")[0];
+        assert_eq!(logic.world.ents[sprite].parent, Some(car));
+        assert_eq!(logic.world.ents[panel].parent, Some(car));
+        assert!(!logic.world.sprite_shown(sprite));
+        logic.world.input(button, "Unlock", "", None, None);
+        logic.world.flush_io();
+        logic.world.use_ent(button, None);
+        logic.world.flush_io();
+        assert!(logic.world.sprite_shown(sprite), "golden sprite is enabled by button");
+        // Advance to actual movement. No rendering happens in these ticks.
+        let pose = |logic: &MapLogic, id| transform(logic.world.world_matrix(id));
+        let start_pos = pose(&logic, car).translation;
+        for _ in 0..300 {
+            logic.sample_elevator_visuals();
+            logic.world.tick(1. / 30.);
+            if pose(&logic, car).translation.distance(start_pos) > 0.1 { break; }
+        }
+        assert!(pose(&logic, car).translation.distance(start_pos) > 0.1);
+        // Three fixed ticks between render samples: previously the sprite
+        // jumped straight to latest and the panel used the stale frame pose.
+        let mut previous = pose(&logic, car).translation;
+        for _ in 0..3 {
+            logic.sample_elevator_visuals();
+            previous = pose(&logic, car).translation;
+            logic.world.tick(1. / 30.);
+        }
+        let current = pose(&logic, car).translation;
+        assert!(previous.distance(current) > 0.001);
+        let offset = pose(&logic, sprite).translation - pose(&logic, panel).translation;
+        // Multiple render frames with no tick use the same two endpoints.
+        for alpha in [0., 0.25, 0.5, 0.75, 1.] {
+            let rendered = |id| logic.elevator_visual_pose(id, alpha).unwrap().translation;
+            assert!(rendered(car).distance(previous.lerp(current, alpha)) < 1e-5);
+            assert!((rendered(sprite) - rendered(panel)).distance(offset) < 1e-4);
+        }
+        logic.restart();
+        assert!(logic.elevator_previous.is_empty(), "no stale samples on restart");
     }
     #[test]
     fn camera_handoff_reaches_player_eye_and_fov_without_endpoint_snap() {

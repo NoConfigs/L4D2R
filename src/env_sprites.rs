@@ -75,7 +75,7 @@ const TRACE_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500)
 /// `L4D2R_NO_SPRITES=1` turns them off.
 pub fn install(app: &mut App) {
     if std::env::var_os("L4D2R_NO_SPRITES").is_none() {
-        app.add_systems(Update, update);
+        app.add_systems(Update, update.after(crate::l4d2r_cinematic::presentation));
     }
 }
 
@@ -134,9 +134,11 @@ pub(crate) fn sprites(entities: &[std::collections::BTreeMap<String, String>]) -
 /// Brings a glow up to date with its map entity.
 fn sync(
     glow: &mut Glow,
-    world: &l4d2r_game_core::entities::EntityWorld,
+    logic: &crate::l4d2r_cinematic::MapLogic,
+    alpha: f32,
     transforms: &mut Query<(&mut Transform, &mut Visibility), With<SpriteDraw>>,
 ) {
+    let world = &logic.world;
     let was = glow.shown;
     glow.shown = world.sprite_shown(glow.id);
     if !glow.shown {
@@ -148,7 +150,10 @@ fn sync(
     }
     if world.ents[glow.id].parent.is_some() || world.changed_parent(glow.id) {
         let at = world.world_matrix(glow.id).w_axis;
-        let at = Vec3::from_array(crate::binary::source_position([at.x, at.y, at.z]));
+        let at = logic.elevator_visual_pose(glow.id, alpha).map_or_else(
+            || Vec3::from_array(crate::binary::source_position([at.x, at.y, at.z])),
+            |pose| pose.translation,
+        );
         if at != glow.position {
             glow.position = at;
             glow.seen = None;
@@ -176,9 +181,10 @@ fn update(
     map: Option<Res<crate::viewer::Map>>,
     source: Option<Res<crate::game_ui::HudSource>>,
     collision: Option<Res<crate::collision::Collision>>,
-    camera: Query<&GlobalTransform, With<crate::viewer::GameCamera>>,
+    camera: Query<&Transform, (With<crate::viewer::GameCamera>, Without<SpriteDraw>)>,
     logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
     time: Res<Time>,
+    fixed: Option<Res<Time<Fixed>>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -262,10 +268,10 @@ fn update(
     // What the map logic did to them since the last frame.
     if let Some(logic) = logic.as_deref() {
         for glow in &mut state.glows {
-            sync(glow, &logic.world, &mut transforms);
+            sync(glow, logic, fixed.as_ref().map_or(1., |t| t.overstep_fraction()), &mut transforms);
         }
     }
-    let Some((eye, forward)) = camera.iter().next().map(|c| (c.translation(), c.forward().as_vec3())) else { return };
+    let Some((eye, forward)) = camera.iter().next().map(|c| (c.translation, c.forward().as_vec3())) else { return };
     let step = (time.delta_secs() / FADE).min(1.);
     let count = state.glows.len();
     let first = state.cursor % count;

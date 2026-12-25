@@ -150,6 +150,8 @@ struct Definition {
     scale_emission_by_parent: bool,
     renderers: Vec<Renderer>,
     ground: Option<(f32, f32, bool)>,
+    /// Normal Align to CP copies this control point's forward at birth.
+    normal_align_cp: Option<usize>,
     position_remap: Option<([f32; 2], [Vec3; 2], [f32; 2], bool)>,
     color_fade: Option<(Vec3, [f32; 2], bool)>,
     pre_age: Option<NoiseRemap>,
@@ -391,6 +393,7 @@ fn definition(elements: &[Element], index: usize) -> Option<Definition> {
             .filter_map(|i| elements.get(*i).and_then(Renderer::parse))
             .collect(),
         ground: None,
+        normal_align_cp: None,
         position_remap: None,
         color_fade: None,
         pre_age: None,
@@ -617,6 +620,9 @@ fn definition(elements: &[Element], index: usize) -> Option<Definition> {
                             vector("tint clamp max", [255.; 3]),
                         ));
                     }
+                }
+                "normal align to cp" => {
+                    d.normal_align_cp = Some(o.number("control_point_number", 0.).clamp(0., 63.) as usize);
                 }
                 "position within sphere random" => {
                     d.distance = o.number("distance_max", 0.);
@@ -2465,7 +2471,13 @@ pub fn update(
                         }
                     }
                 }
-                let mut normal = Vec3::Y;
+                // C_INIT_NormalAlignToCP samples CP forward at the particle's
+                // creation time. In particular, inferno_wall_flat in fire_01
+                // requires a wall-facing normal, not the world-up default.
+                let mut normal = d.normal_align_cp.and_then(|cp| {
+                    let id = if cp == 0 { batch.owner } else { *batch.controls.get(cp - 1)? };
+                    Some(control_forward_normal(logic.world.world_matrix(id)))
+                }).unwrap_or(Vec3::Y);
                 if let Some((length, offset, kill_on_miss)) = d.ground {
                     let hit = collision.physics_trace(
                         position,
@@ -2848,14 +2860,11 @@ pub fn update(
                     let depth = p.position.distance(camera.translation).max(0.01);
                     sprite_extent(live_radius(d, p, origin).unwrap_or(p.radius * scale), depth, batch.sizes)
                 };
-                let (base_right, base_up) = if matches!(renderer.orientation, 2 | 3) {
-                    let normal = if renderer.orientation == 3 {
-                        p.normal
-                    } else {
-                        Vec3::Y
-                    };
-                    let right = normal.any_orthonormal_vector();
-                    (right, normal.cross(right))
+                let (base_right, base_up) = if renderer.orientation == 3 {
+                    normal_aligned_axes(p.normal)
+                } else if renderer.orientation == 2 {
+                    let right = Vec3::Y.any_orthonormal_vector();
+                    (right, Vec3::Y.cross(right))
                 } else {
                     (camera_right, camera_up)
                 };
@@ -3122,6 +3131,19 @@ pub fn update(
     }
     pull.flush(&mut writes);
 }
+fn control_forward_normal(matrix: l4d2r_math::Mat4) -> Vec3 {
+    Vec3::from_array(binary::source_position(matrix.x_axis.truncate().to_array()))
+        .normalize_or(Vec3::Y)
+}
+fn normal_aligned_axes(normal: Vec3) -> (Vec3, Vec3) {
+    // Source spritecard_vsxx ORIENTATION=3 chooses a world-Z (Bevy Y)
+    // trial axis, falling back to X near vertical normals. The authored
+    // sprite rotation is then relative to this exact perpendicular basis.
+    let normal = normal.normalize_or(Vec3::Y);
+    let trial = if normal.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let up = normal.cross(trial).normalize();
+    (normal.cross(up), up)
+}
 fn billboard_axes(right: Vec3, up: Vec3, angle: f32, radius: f32) -> (Vec3, Vec3) {
     let (s, c) = angle.sin_cos();
     ((right * c + up * s) * radius, (up * c - right * s) * radius)
@@ -3137,6 +3159,53 @@ fn screen_velocity_rotation(delta: Vec3, right: Vec3, up: Vec3, forward: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fire_wall_cards_use_authored_control_point_normals() {
+        use crate::source_pcf::Value;
+        let root = Element {
+            name: "inferno_wall_flat".into(),
+            kind: String::new(),
+            attributes: std::collections::BTreeMap::from([
+                ("material".into(), Value::Text("particle/test".into())),
+                ("renderers".into(), Value::Array(vec![Value::Int(1)])),
+                ("initializers".into(), Value::Array(vec![Value::Int(2)])),
+            ]),
+        };
+        let renderer = Element {
+            name: "sprite".into(),
+            kind: String::new(),
+            attributes: std::collections::BTreeMap::from([
+                ("functionName".into(), Value::Text("render_animated_sprites".into())),
+                ("orientation_type".into(), Value::Int(3)),
+            ]),
+        };
+        let align_normal = Element {
+            name: "align".into(),
+            kind: String::new(),
+            attributes: std::collections::BTreeMap::from([
+                ("functionName".into(), Value::Text("Normal Align to CP".into())),
+            ]),
+        };
+        let mut elements = [root, renderer, align_normal];
+        let d = definition(&elements, 0).expect("wall fire definition");
+        assert_eq!(d.normal_align_cp, Some(0));
+        assert_eq!(d.renderers[0].orientation, 3);
+        // Explicit alternate control point must not be discarded either.
+        elements[2].attributes.insert("control_point_number".into(), Value::Int(2));
+        assert_eq!(definition(&elements, 0).unwrap().normal_align_cp, Some(2));
+        // The identity Source control faces X: a particle normal must be
+        // horizontal, so the card lies in a vertical wall, not the floor.
+        let normal = control_forward_normal(l4d2r_math::Mat4::IDENTITY);
+        assert!(normal.abs_diff_eq(Vec3::X, 1e-6));
+        let (right, up) = normal_aligned_axes(normal);
+        let (right, up) = billboard_axes(right, up, 90_f32.to_radians(), 1.);
+        assert!(right.dot(normal).abs() < 1e-6 && up.dot(normal).abs() < 1e-6);
+        assert!(right.y.abs() < 1e-6 && up.y.abs() > 0.999);
+        assert!(right.length() > 0.999 && up.length() > 0.999);
+        let (right, up) = normal_aligned_axes(Vec3::Y);
+        assert!(right.y.abs() < 1e-6 && up.y.abs() < 1e-6);
+        assert!(right.length() > 0.999 && up.length() > 0.999);
+    }
     #[test]
     fn fixed_tick_emission_consumes_short_windows_once_across_render_rates() {
         // A 25ms flash must not disappear when the next map tick is 33ms
