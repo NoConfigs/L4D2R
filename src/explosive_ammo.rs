@@ -224,6 +224,7 @@ pub(crate) fn clip_barrels<T>(path: &mut crate::bullet_penetration::Path<T>,
     map: &MapLogic, origin: Vec3, ray: Vec3, range: f32) {
     if let Some((id, distance)) = map.fuel_barrel_contact(origin, ray, range, path.end) {
         path.end = distance;
+        path.friendly = None;
         path.contacts.clear();
         path.contacts.push((id, distance));
         path.hits.clear();
@@ -231,79 +232,35 @@ pub(crate) fn clip_barrels<T>(path: &mut crate::bullet_penetration::Path<T>,
     }
 }
 
-fn friendly_damage(amount: f32, difficulty: Difficulty) -> f32 {
-    let scale = match difficulty {
-        Difficulty::Easy => 0.,
-        Difficulty::Normal => 0.35 * 0.1,
-        Difficulty::Advanced => 0.35 * 0.3,
-        Difficulty::Expert => 0.5,
-    };
-    let adjusted = amount * scale;
-    if adjusted > 0. { adjusted.max(1.) } else { 0. }
-}
-
-/// Friendly fire forgiveness uses the nearest point on the infinite
-/// eye line, independently of the spread applied to the actual bullet.
-fn aimed_at(eye: Vec3, aim: Vec3, feet: Vec3, height: f32) -> bool {
-    let center = feet + Vec3::Y * (height * 0.5);
-    let delta = eye + aim * (center - eye).dot(aim) - feet;
-    (0.0..=height).contains(&delta.y) && delta.xz().length_squared() <= RADIUS * RADIUS
-}
-
-/// Resolve the first survivor before committing the penetration path.
-/// A shot from an incapacitated player passes through teammates.
+/// Friendly blast damage shares the direct trace's team snapshot.
 pub(crate) fn survivors(c: &Collision, map: Option<&MapLogic>, state: &mut Match,
-    actors: &mut Vec<Hull>, squad: Option<&mut Squad>, feet: Vec3, height: f32, eye: Vec3, aim: Vec3, ray: Vec3,
-    weapon: &Weapon, limit: f32, impact: Impact, difficulty: Difficulty) -> Option<f32> {
-    if crate::xbox_link::joined_xbox() { return None; }
-    let mut local = squad.filter(|_| !crate::net_play::guest());
-    let remote = crate::net_play::remote_survivors();
+    actors: &mut Vec<Hull>, mut squad: Option<&mut Squad>, feet: Vec3, height: f32,
+    eye: Vec3, aim: Vec3, ray: Vec3, weapon: &Weapon, distance: f32, impact: Impact,
+    difficulty: Difficulty, team: &[crate::friendly_fire::Member], direct: Option<usize>) {
+    use crate::friendly_fire::{Recipient, aimed_at, friendly_damage};
+    if crate::xbox_link::joined_xbox() || distance >= weapon.range { return; }
     let first_friend = actors.len();
-    for (i, m) in local.iter().flat_map(|q| q.0.iter().enumerate()).filter(|(_, m)| !m.state.dead) {
-        let h = if m.state.incap { 0.65 } else { crate::special_infected::pinned_height(&m.state).unwrap_or(HEIGHT) };
-        let offset = if m.state.incap { m.state.downed_eye() } else { EYE };
-        actors.push(Hull::player(Subject::Bot(i), m.position, h, m.position + Vec3::Y * offset, m.state.incap));
+    for (index, m) in team.iter().enumerate() {
+        let who = match &m.who {
+            Recipient::Bot(i) => Subject::Bot(*i),
+            Recipient::Remote(_) => Subject::Remote(index),
+        };
+        actors.push(Hull::player(who, m.feet, m.height, m.eye, m.incap));
     }
-    for (i, &(_, p, incap)) in remote.iter().enumerate() {
-        let h = if incap { 0.65 } else { HEIGHT };
-        actors.push(Hull::player(Subject::Remote(i), p, h, p + Vec3::Y * if incap { 0.5 } else { EYE }, incap));
-    }
-    let mut direct = None;
-    let mut distance = limit;
-    if !state.incap {
-        for body in &actors[first_friend..] {
-            if let Some(d) = crate::ray_box(eye, ray, body.lo, body.hi).filter(|d| *d < distance) {
-                distance = d;
-                direct = Some(body.who);
-            }
-        }
-    }
-    if distance >= weapon.range { return None; }
     let raw = weapon.direct_damage(distance, Some(Explosive));
-    let blast = Blast::new(c, eye + ray * distance, raw, direct.is_none() && impact == Impact::World);
+    let blast = Blast::new(c, eye + ray * distance, raw, impact == Impact::World);
     if aimed_at(eye, aim, feet, height) {
         let shooter = Hull::player(Subject::Player, feet, height, eye, state.incap);
         if let Some(hit) = blast.sample(c, map, shooter, actors) {
-            state.damage(friendly_damage(hit.damage, difficulty));
+            state.damage(friendly_damage(hit.damage, difficulty, false));
         }
     }
-    for &body in &actors[first_friend..] {
-        let p = Vec3::new(body.spot.x, body.lo.y, body.spot.z);
-        let h = body.hi.y - body.lo.y;
-        if !aimed_at(eye, aim, p, h) { continue; }
-        let damage = if Some(body.who) == direct { raw } else {
-            let Some(hit) = blast.sample(c, map, body, actors) else { continue };
-            hit.damage
-        };
-        let amount = friendly_damage(damage, difficulty);
-        if amount <= 0. { continue; }
-        match body.who {
-            Subject::Remote(i) => crate::net_play::friendly_fire(&remote[i].0, amount),
-            Subject::Bot(i) => if let Some(q) = local.as_mut() { q.0[i].state.damage(amount); },
-            _ => unreachable!(),
+    for (index, m) in team.iter().enumerate() {
+        if Some(index) == direct { continue; }
+        if let Some(hit) = blast.sample(c, map, actors[first_friend + index], actors) {
+            m.apply(squad.as_deref_mut(), hit.damage, difficulty, false);
         }
     }
-    direct.map(|_| distance)
 }
 
 /// Called once after the squad fire veto and before direct damage.
@@ -581,13 +538,15 @@ mod tests {
 
     #[test]
     fn survivor_forgiveness_checks_eye_line_and_difficulty() {
+        use crate::friendly_fire::{aimed_at, friendly_damage};
         let eye = Vec3::Y * EYE;
         assert!(aimed_at(eye, Vec3::NEG_Z, Vec3::NEG_Z * 2., HEIGHT));
         assert!(!aimed_at(eye, Vec3::NEG_Z, Vec3::new(1., 0., -2.), HEIGHT));
         assert!(!aimed_at(eye, Vec3::NEG_Z, Vec3::NEG_Z * 2., 0.65));
-        assert_eq!(friendly_damage(100., Difficulty::Easy), 0.);
-        assert_eq!(friendly_damage(10., Difficulty::Normal), 1.);
-        assert_eq!(friendly_damage(100., Difficulty::Normal), 3.5);
-        assert_eq!(friendly_damage(100., Difficulty::Expert), 50.);
+        assert_eq!(friendly_damage(100., Difficulty::Easy, false), 0.);
+        assert_eq!(friendly_damage(10., Difficulty::Normal, false), 1.);
+        assert_eq!(friendly_damage(100., Difficulty::Normal, false), 3.5);
+        assert_eq!(friendly_damage(100., Difficulty::Expert, false), 50.);
+        assert_eq!(friendly_damage(100., Difficulty::Expert, true), 5.);
     }
 }

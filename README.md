@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Left 4 Dead 2, rebuilt from scratch in Rust, for PC and iPhone.</b><br>
-  <sub>Early testing · approximately 74% toward retail parity (24 December 2026)</sub>
+  <sub>Early testing · approximately 74% toward retail parity (estimate 24 December 2026)</sub>
 </p>
 
 ---
@@ -46,10 +46,11 @@ These are rough engineering estimates of retail parity, not measured completion 
 
 ### Latest development milestone
 
+- **25 December:** Completed survivor hit ordering and friendly-fire/contact handling for firearms, chainsaw, mounted guns and pinned survivors; 267 selected Codex tests passed. Corrected head light-warp sampling to respect the material's Lambert mode, used the studio model lighting origin for survivors, and blended map ambient probes using distance weights and authored alternate leaves. The combined Windows candidate passed 46 focused combat regressions and 3 lighting/animation regressions, loaded all 2,251 Hotel props with zero diagnostics, and rendered the survivor lineup and bathroom with flashlight off/on. Some bathroom props have black baked lighting authored in the map; these remain dark without a light, and the flashlight reveals their surfaces. Exact side-by-side retail and phone/Xbox comparisons remain outstanding.
 - **23 December:** 56 focused tests passed for runtime entities, animation/bone attachment and collision changes. Windows build validated the Hotel map with all 2,251 prop instances and no diagnostics.
 - **24 December:** 240 selected gameplay tests passed with zero failures. Changes include model-derived prop health and damage/force filters, improved prop movement initialization and contact tracing, weapon-specific hit forces, bullet penetration, explosive damage absorption and shielding, and water checks.
 - **Charger animation:** a shared pound-cycle clock keeps the locally controlled Charger's pinned victim in phase across loop boundaries. Regression test passed; live pin/release/repin retest remains outstanding.
-- **Build status:** the latest source is on main. The current source-triggered [iOS workflow #112](../../actions/runs/51627323333) is separate from the earlier Windows playable build. No claim of a new playable Windows release or live retail/iPhone/Xbox verification for this latest source milestone.
+- **Build status:** the latest source is on main. [iOS workflow #112](../../actions/runs/51627323333) was cancelled before compilation; no IPA was produced. Windows and iOS builds are validated separately; a packaged build is not proof of hardware gameplay parity.
 - **Next:** complete and validate the friendly-fire follow-up, profile gameplay and prop trajectories, and continue retail comparisons for animations, AI, physics, rendering and multiplayer.
 
 ### Done

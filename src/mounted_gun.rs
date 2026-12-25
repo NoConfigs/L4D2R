@@ -917,7 +917,6 @@ pub fn update(
                     let r = crate::collision::RADIUS;
                     let h = if incap { 0.65 } else { crate::collision::HEIGHT };
                     crate::ray_box(eye_at, direction, p - Vec3::new(r, 0., r) - pad, p + Vec3::new(r, h, r) + pad)
-                        .filter(|d| *d > 0.3)
                 };
                 let enemy_d = hit.map_or(world, |h| h.1);
                 let bot = squad.as_ref().and_then(|q| {
@@ -934,20 +933,15 @@ pub fn update(
                 let ally_d = bot.as_ref().map_or(f32::INFINITY, |b| b.1).min(remote.as_ref().map_or(f32::INFINITY, |r| r.1));
                 let damage = crate::infected_population::Kind::Common.max_health();
                 if ally_d < enemy_d {
-                    let factor = match difficulty {
-                        crate::campaign_settings::Difficulty::Easy => 0.,
-                        crate::campaign_settings::Difficulty::Advanced => 0.3,
-                        crate::campaign_settings::Difficulty::Expert => 0.5,
-                        _ => 0.1,
-                    };
-                    if factor > 0. && !crate::xbox_link::joined_xbox() {
+                    let amount = crate::friendly_fire::friendly_damage(damage, difficulty, false);
+                    if amount > 0. && !crate::xbox_link::joined_xbox() {
                         match (bot, remote) {
-                            (Some((i, d)), _) if d <= ally_d && !crate::net_play::guest() => {
-                                if let Some(q) = squad.as_mut() {
-                                    q.0[i].state.damage(damage * factor);
+                            (Some((i, d)), _) if d <= ally_d => {
+                                if let Some(q) = squad.as_mut().filter(|_| !crate::net_play::guest()) {
+                                    q.0[i].state.damage(amount);
                                 }
                             }
-                            (_, Some((name, _))) => crate::net_play::friendly_fire(&name, damage * factor),
+                            (_, Some((name, _))) => crate::net_play::friendly_fire(&name, amount),
                             _ => {}
                         }
                     }
@@ -1039,26 +1033,27 @@ pub fn update(
                         crate::special_infected::tank::shot_at_rocks(eye_at, to.normalize_or_zero(), to.length() + half.x, minigun_damage());
                     }
                 }
-                // ForEachActor also scans survivors: friendly fire at
-                // survivor_friendly_fire_factor_<difficulty>.
-                let factor = match difficulty {
-                    crate::campaign_settings::Difficulty::Easy => 0.,
-                    crate::campaign_settings::Difficulty::Advanced => 0.3,
-                    crate::campaign_settings::Difficulty::Expert => 0.5,
-                    _ => 0.1,
-                };
-                if factor > 0. && !crate::net_play::guest() && !crate::xbox_link::joined_xbox() {
-                    if let Some(q) = squad.as_mut() {
+                // MinigunTargetScan rolls before damage scaling, including
+                // on Easy. The gun is the inflictor, so there is no eye-line veto.
+                if !crate::xbox_link::joined_xbox() {
+                    let amount = crate::friendly_fire::friendly_damage(minigun_damage(), difficulty, false);
+                    let mut scanned = |p: Vec3, incap: bool| {
+                        let roll = rng.random_int(0, 100);
+                        let r = crate::collision::RADIUS;
+                        let h = if incap { 0.65 } else { crate::collision::HEIGHT };
+                        let (lo, hi) = (p - Vec3::new(r, 0., r), p + Vec3::new(r, h, r));
+                        let (lo_s, hi_s) = (source(lo).min(source(hi)), source(lo).max(source(hi)));
+                        minigun_in_cone(origin, along, (lo_s + hi_s) * 0.5, lo_s, hi_s, roll)
+                            .is_some_and(|target| collision.trace(eye_at, bevy(target), Vec3::ZERO).fraction >= 1.)
+                    };
+                    if let Some(q) = squad.as_mut().filter(|_| !crate::net_play::guest()) {
                         for m in q.0.iter_mut().filter(|m| !m.state.dead) {
-                            let roll = rng.random_int(0, 100);
-                            let r = crate::collision::RADIUS;
-                            let h = if m.state.incap { 0.65 } else { crate::collision::HEIGHT };
-                            let (lo, hi) = (m.position - Vec3::new(r, 0., r), m.position + Vec3::new(r, h, r));
-                            let (lo_s, hi_s) = (source(lo).min(source(hi)), source(lo).max(source(hi)));
-                            let Some(target) = minigun_in_cone(origin, along, (lo_s + hi_s) * 0.5, lo_s, hi_s, roll) else { continue };
-                            if collision.trace(eye_at, bevy(target), Vec3::ZERO).fraction >= 1. {
-                                m.state.damage(minigun_damage() * factor);
-                            }
+                            if scanned(m.position, m.state.incap) && amount > 0. { m.state.damage(amount); }
+                        }
+                    }
+                    for (name, p, incap) in crate::net_play::remote_survivors() {
+                        if scanned(p, incap) && amount > 0. {
+                            crate::net_play::friendly_fire(&name, amount);
                         }
                     }
                 }
@@ -1334,6 +1329,17 @@ mod tests {
         run(&mut gun, 22.2, 3.2, Buttons::default());
         assert!(!gun.overheated);
         assert_eq!(gun.minigun_sound(), None);
+    }
+
+    #[test]
+    fn mounted_bullets_scale_friendly_damage_by_difficulty() {
+        use crate::campaign_settings::Difficulty::*;
+        use crate::friendly_fire::friendly_damage;
+        let heavy = crate::infected_population::Kind::Common.max_health();
+        assert_eq!(friendly_damage(heavy, Easy, false), 0.);
+        assert_eq!(friendly_damage(heavy, Normal, false), 1.75);
+        assert_eq!(friendly_damage(heavy, Expert, false), 25.);
+        assert_eq!(friendly_damage(minigun_damage(), Normal, false), 1.12);
     }
 
     #[test]

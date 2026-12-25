@@ -3735,9 +3735,11 @@ pub(crate) fn combat(
         Option<Res<crate::source_director::Director>>,
         Option<Res<crate::survival::Round>>,
         Query<&mind::Mind>,
+        Query<(Entity, &CompanionActor, &Transform), Without<Enemy>>,
+        Query<(Entity, &crate::special_infected::ai::AiSpecial)>,
     ),
 ) {
-    let (mut squad, models, mut canisters, time, director, survival, postures) = targets;
+    let (mut squad, models, mut canisters, time, director, survival, postures, companions, specials) = targets;
     let _timing = crate::performance::scope("game::combat");
     // CChainsaw::ItemPostFrame. Buttons count only where combat below
     // would act on them.
@@ -3930,7 +3932,8 @@ pub(crate) fn combat(
     let origin = body.feet + Vec3::Y * if s.incap { s.downed_eye() } else { body.stance.eye() };
     let rotation = Quat::from_euler(EulerRot::YXZ, body.yaw, body.pitch, 0.);
     let direction = rotation * Vec3::NEG_Z;
-    let range = if shove { 75. * UNIT } else { weapon.range };
+    let range = if shove { 75. * UNIT } else if chainsaw { crate::chainsaw::ATTACK_DISTANCE * UNIT }
+        else { weapon.range };
     if shove {
         if let Some(logic) = cinematic.as_mut() {
             logic.start_prop_swing(s.elapsed, direction);
@@ -4052,43 +4055,18 @@ pub(crate) fn combat(
         crate::ballistics::directions_with_upgrade(weapon, aim, s.shot_serial, cone, laser)
     };
     let explosive = special_round == Some(crate::upgrades::Kind::Explosive);
+    let eye_aim = gun_aim(&body, 0.) * Vec3::NEG_Z;
+    let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
+    let team = crate::friendly_fire::snapshot(squad.as_deref(), origin, eye_aim, |index, model| {
+        if chainsaw { return None; }
+        let (id, _, root) = companions.iter().find(|(_, actor, _)| actor.0 == index)?;
+        animation.as_ref()?.hitboxes(model, id, root, playback.as_deref())
+    });
     for direction in directions.into_iter().take(if explosive { 1 } else { usize::MAX }) {
         let trace = c.trace(origin, origin + direction * range, Vec3::ZERO);
-        if !weapon.melee() {
-            // Carried props lose their map body when picked up; a drop now has
-            // its own hit volume and accumulates damage across pellets/shots.
-            let target = canisters
-                .iter()
-                .filter(|(_, _, _, can)| can.health > 0.)
-                .filter_map(|(id, pickup, hull, _)| {
-                    let d = crate::ray_box(origin, direction, pickup.origin - hull.0, pickup.origin + hull.0)?;
-                    (d <= range * trace.fraction).then_some((id, d))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((id, d)) = target {
-                if let Ok((_, pickup, _, mut can)) = canisters.get_mut(id) {
-                    can.health -= weapon.direct_damage(d, special_round);
-                    if can.health <= 0. {
-                        commands.spawn(crate::projectiles::PropReaction(can.kind, pickup.origin));
-                        commands.entity(id).despawn();
-                    }
-                }
-            }
-        }
-        if chainsaw {
-            if let Some(logic) = cinematic.as_mut() {
-                let end = origin + direction * (crate::chainsaw::ATTACK_DISTANCE * UNIT);
-                let (fraction, owner) = c.melee_contact(origin, end, crate::chainsaw::HULL);
-                if let Some(id) = owner {
-                    logic.melee_map_hit(id, origin, origin.lerp(end, fraction),
-                        direction * crate::chainsaw::ATTACK_FORCE, true, l4d2r_game_core::entities::DamageKind::Chainsaw,
-                        &c, survival.as_deref());
-                }
-            }
-        }
         // Retail penetration: the bullet walks every infected and wall on
         // its path (bullet_penetration). Explosive rounds get one layer.
-        let candidates: Vec<_> = enemies
+        let mut candidates: Vec<_> = enemies
             .iter()
             .filter(|(_, _, enemy)| enemy.health > 0.)
             .filter_map(|(entity, t, enemy)| {
@@ -4110,53 +4088,85 @@ pub(crate) fn combat(
                     tank: enemy.model.contains("hulk"),
                     absorbs: !matches!(weapon.class.as_str(), "weapon_chainsaw" | "weapon_melee_chainsaw")
                         && crate::infected_population::Kind::model(&enemy.model).blocks_front(t, direction),
-                    value: (entity, group),
+                    value: crate::bullet_penetration::Character::Infected((entity, group)),
                 })
             })
             .collect();
-        let penetration = if weapon.melee() {
+        crate::friendly_fire::add_contacts(&mut candidates, &team, origin, direction, range, s.incap, chainsaw);
+        let penetration = if weapon.melee() || chainsaw {
             crate::bullet_penetration::Penetration::default()
         } else {
             weapon.shot_penetration(special_round)
         };
-        let mut path = crate::bullet_penetration::walk(
-            penetration,
-            range,
-            candidates,
-            crate::bullet_penetration::world_wall(&c, origin, direction, range),
-        );
-        if chainsaw {
-            // One hull trace: the first thing touched, no bullet decals.
-            path.hits.truncate(1);
-            if !path.hits.is_empty() || trace.fraction < 1. {
-                s.chainsaw.cut();
+        let mut path = if chainsaw {
+            let end = origin + direction * range;
+            let (fraction, owner) = c.melee_contact(origin, end, crate::chainsaw::HULL);
+            let path = crate::bullet_penetration::walk(penetration, range * fraction, candidates, |_| None);
+            let actor_hit = !path.hits.is_empty() || path.friendly.is_some();
+            if actor_hit || fraction < 1. { s.chainsaw.cut(); }
+            if !actor_hit {
+                if let (Some(id), Some(logic)) = (owner, cinematic.as_mut()) {
+                    logic.melee_map_hit(id, origin, origin.lerp(end, fraction),
+                        direction * crate::chainsaw::ATTACK_FORCE, true, l4d2r_game_core::entities::DamageKind::Chainsaw,
+                        &c, survival.as_deref());
+                }
             }
-            path.marks.clear();
-        }
-        let mut survivor_contact = false;
+            path
+        } else {
+            crate::bullet_penetration::walk(penetration, range, candidates,
+                crate::bullet_penetration::world_wall(&c, origin, direction, range))
+        };
         if explosive {
             use crate::explosive_ammo::Impact;
             if let Some(map) = cinematic.as_deref() {
                 crate::explosive_ammo::clip_barrels(&mut path, map, origin, direction, range);
             }
-            let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
-            let mut impact = Impact::from_path(path.hits.first().map(|h| h.1.0), &path.contacts);
+            let impact = if path.friendly.is_some() { Impact::Survivor }
+                else { Impact::from_path(path.hits.first().map(|h| h.1.0), &path.contacts) };
             let height = if s.incap { 0.65 } else if body.crouched { DUCK_HEIGHT } else { HEIGHT };
             let mut actors = crate::explosive_ammo::infected_hulls(&enemies,
                 |id| postures.get(id).ok(), animation.as_deref(), playback.as_deref());
-            if let Some(d) = crate::explosive_ammo::survivors(&c, cinematic.as_deref(), &mut s,
-                &mut actors, squad.as_deref_mut(), body.feet, height, origin, gun_aim(&body, 0.) * Vec3::NEG_Z,
-                direction, weapon, path.end, impact, difficulty) {
-                path.hits.clear();
-                path.contacts.clear();
-                path.marks.clear();
-                path.end = d;
-                impact = Impact::Survivor;
-                survivor_contact = true;
-            }
+            crate::explosive_ammo::survivors(&c, cinematic.as_deref(), &mut s,
+                &mut actors, squad.as_deref_mut(), body.feet, height, origin, eye_aim,
+                direction, weapon, path.end, impact, difficulty, &team, path.friendly.map(|h| h.0));
             crate::explosive_ammo::detonate(&c, cinematic.as_deref_mut(), survival.as_deref(),
                 &mut enemies, &actors, weapon, body.feet, origin, direction, path.end, impact,
                 crate::game_ui::kill_feed::Killer::Player, difficulty);
+        }
+        let transfer = path.friendly.and_then(|(index, d, group)| {
+            use crate::friendly_fire::DirectHit;
+            let raw = if chainsaw { crate::chainsaw::DAMAGE } else { weapon.direct_damage(d, special_round) };
+            let member = &team[index];
+            match crate::friendly_fire::direct_hit(&member.who, group, chainsaw, false, specials.iter()) {
+                DirectHit::Survivor => member.apply(squad.as_deref_mut(), raw, difficulty, chainsaw),
+                DirectHit::Protected => (),
+                DirectHit::Transfer(id) => {
+                    if enemies.get(id).is_ok_and(|(_, _, e)| e.health > 0.) {
+                        return Some((d, (id, None), Some(raw)));
+                    }
+                }
+            }
+            None
+        });
+        // Dropped canisters have their own hit volume. A bullet stopped
+        // by an intervening body cannot reach one behind it.
+        if !weapon.melee() {
+            let target = canisters.iter()
+                .filter(|(_, _, _, can)| can.health > 0.)
+                .filter_map(|(id, pickup, hull, _)| {
+                    let d = crate::ray_box(origin, direction, pickup.origin - hull.0, pickup.origin + hull.0)?;
+                    (d <= path.end && d <= range * trace.fraction).then_some((id, d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((id, d)) = target {
+                if let Ok((_, pickup, _, mut can)) = canisters.get_mut(id) {
+                    can.health -= weapon.direct_damage(d, special_round);
+                    if can.health <= 0. {
+                        commands.spawn(crate::projectiles::PropReaction(can.kind, pickup.origin));
+                        commands.entity(id).despawn();
+                    }
+                }
+            }
         }
         let nearest = path.hits.first().map_or(path.end, |h| h.0);
         let target = path.hits.first().map(|h| h.1);
@@ -4168,39 +4178,6 @@ pub(crate) fn combat(
                 }
                 for &contact in &path.contacts {
                     logic.firearm_map_hit(origin, direction, contact, weapon, special_round, &c, survival.as_deref(), false);
-                }
-            }
-        }
-        // Friendly fire: a survivor in front of the first infected or wall takes
-        // the hit, scaled like retail's survivor_friendly_fire_factor_<difficulty>
-        // (easy 0, normal 0.1, advanced 0.3, expert 0.5). Melee never hurts teammates.
-        // In a real Xbox's game the Xbox already decides this from our usercmds.
-        if !explosive && !weapon.melee() && !crate::xbox_link::joined_xbox() {
-            use crate::campaign_settings::Difficulty;
-            let factor = match damage_session.as_ref().map(|d| d.difficulty) {
-                Some(Difficulty::Easy) => 0.,
-                Some(Difficulty::Advanced) => 0.3,
-                Some(Difficulty::Expert) => 0.5,
-                _ => 0.1,
-            } * if chainsaw { crate::chainsaw::FRIENDLY_FIRE_SCALE } else { 1. };
-            let struck = |p: Vec3, height: f32| {
-                crate::ray_box(origin, direction, p + Vec3::new(-0.35, 0., -0.35), p + Vec3::new(0.35, height, 0.35))
-                    .filter(|d| *d > 0.3 && *d < nearest)
-            };
-            if factor > 0. {
-                if !crate::net_play::guest() {
-                    if let Some(q) = squad.as_deref_mut() {
-                        for m in q.0.iter_mut().filter(|m| !m.state.dead) {
-                            if let Some(d) = struck(m.position, if m.state.incap { 0.65 } else { HEIGHT }) {
-                                m.state.damage(weapon.direct_damage(d, special_round) * factor);
-                            }
-                        }
-                    }
-                }
-                for (survivor, p, incap) in crate::net_play::remote_survivors() {
-                    if let Some(d) = struck(p, if incap { 0.65 } else { HEIGHT }) {
-                        crate::net_play::friendly_fire(&survivor, weapon.direct_damage(d, special_round) * factor);
-                    }
                 }
             }
         }
@@ -4219,8 +4196,8 @@ pub(crate) fn combat(
         }
         if let Some(kind) = special_round {
             if let Some(fx) = upgrade_fx.as_mut() {
-                if survivor_contact || target.is_some() || trace.fraction < 1. {
-                    fx.hits.push((kind, origin + direction * nearest));
+                if path.friendly.is_some() || target.is_some() || trace.fraction < 1. {
+                    fx.hits.push((kind, origin + direction * path.friendly.map_or(nearest, |h| h.1)));
                 }
             }
         }
@@ -4246,7 +4223,10 @@ pub(crate) fn combat(
                 }
             }
         }
-        for (nearest, (entity, hit_group)) in path.hits {
+        // TakeDamage(info) forwards the original amount without a second
+        // TraceAttack. Preserve any independent penetration hit behind it.
+        for (nearest, (entity, hit_group), forwarded) in transfer.into_iter()
+            .chain(path.hits.into_iter().map(|(d, hit)| (d, hit, None))) {
             if !matches!(
                 weapon.class.as_str(),
                 "weapon_chainsaw" | "weapon_melee_chainsaw"
@@ -4255,7 +4235,7 @@ pub(crate) fn combat(
             }) {
                 continue;
             }
-            if bleeding.insert(entity) {
+            if forwarded.is_none() && bleeding.insert(entity) {
                 if let Some(impacts) = impacts.as_mut() {
                     impacts.blood.push(crate::bullet_impacts::BloodHit {
                         position: origin + direction * nearest,
@@ -4265,7 +4245,7 @@ pub(crate) fn combat(
                 }
             }
             if let Ok((_, transform, mut enemy)) = enemies.get_mut(entity) {
-                if let (Some(impacts), Some(boxes)) = (impacts.as_mut(), hitboxes.get(&entity)) {
+                if let (Some(impacts), Some(boxes), None) = (impacts.as_mut(), hitboxes.get(&entity), forwarded) {
                     if let Some(hit) = boxes.trace(origin, direction, nearest + 0.001) {
                         impacts.gore.push(crate::infected_gore::Hit {
                             damage_force_source: if special_round.is_some() {
@@ -4306,7 +4286,9 @@ pub(crate) fn combat(
                     witch: (victim == crate::studio_hitboxes::Victim::Witch).then(crate::game_modes::witch_shotgun_bonus),
                 };
                 let difficulty = damage_session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
-                enemy.health -= if explosive && crate::explosive_ammo::boomer(&enemy.model) {
+                enemy.health -= if let Some(raw) = forwarded {
+                    raw
+                } else if explosive && crate::explosive_ammo::boomer(&enemy.model) {
                     enemy.health + weapon.direct_damage(nearest, special_round)
                 } else if chainsaw && victim == crate::studio_hitboxes::Victim::Common {
                     // Infected::TraceAttack: DMG_CHAINSAW kills any common
@@ -6312,7 +6294,7 @@ fn squad_ai(
                                 distance: hit.0,
                                 tank: *tank,
                                 absorbs: kind.blocks_front(t, ray),
-                                value: (*id, *t, *kind, hit.0, hit.1, ray, hit.2),
+                                value: crate::bullet_penetration::Character::Infected((*id, *t, *kind, hit.0, hit.1, ray, hit.2)),
                             })
                         })
                         .collect();
@@ -9987,6 +9969,51 @@ mod tests {
         assert!(splash > 250. && splash < 500., "side crate health {splash}");
         let velocity = logic.physics.0[&side].velocity;
         assert!(velocity.x < 0. && velocity.z < 0., "expected radial force, got {velocity:?}");
+    }
+    #[test]
+    fn firearm_pinned_survivor_redirects_pummel_but_absorbs_generic_ride_hit() {
+        use crate::special_infected::{SpecialClass, ai::{AiSpecial, Mode, Victim}};
+        for (class, remaining) in [(SpecialClass::Charger, 14.), (SpecialClass::Jockey, 50.)] {
+            let (mut app, enemy) = game_app();
+            staged_bot(&mut app, Vec3::NEG_Z * 2.);
+            let w = app.world_mut();
+            let mut ai = AiSpecial::new(class);
+            ai.mode = Mode::Pin(Victim::Bot(0));
+            w.entity_mut(enemy).insert(ai);
+            w.get_mut::<Enemy>(enemy).unwrap().model = format!("models/infected/{}.mdl", class.name());
+            // The special is off the ray. Only the survivor trace can damage it.
+            w.get_mut::<Transform>(enemy).unwrap().translation.x = 3.;
+            crate::special_infected::pin_member(&mut w.resource_mut::<Squad>(), 0, class);
+            if class == SpecialClass::Charger {
+                w.query::<&mut Body>().single_mut(w).unwrap().pitch = -0.6;
+            }
+            w.resource_mut::<Input>().fire = true;
+            tick(&mut app);
+            let friend = &app.world().resource::<Squad>().0[0].state;
+            assert_eq!(friend.health, 100.);
+            assert_eq!(friend.damage_serial, 0);
+            assert_eq!(app.world().get::<Enemy>(enemy).unwrap().health, remaining);
+        }
+    }
+    #[test]
+    fn firearm_pistol_stops_at_first_survivor_even_when_friendly_fire_is_zero() {
+        use crate::campaign_settings::{Difficulty, SessionSettings};
+        for (difficulty, damage) in [(Difficulty::Easy, 0.), (Difficulty::Normal, 1.26),
+            (Difficulty::Advanced, 3.78), (Difficulty::Expert, 18.)] {
+            let (mut app, enemy) = game_app();
+            staged_bot(&mut app, Vec3::NEG_Z * 2.75);
+            staged_bot(&mut app, Vec3::NEG_Z * 1.5);
+            let w = app.world_mut();
+            // Keep the target outside the rear bot's same-tick shove range.
+            w.get_mut::<Transform>(enemy).unwrap().translation.z = -6.;
+            w.resource_mut::<SessionSettings>().difficulty = difficulty;
+            w.resource_mut::<Input>().fire = true;
+            tick(&mut app);
+            let q = app.world().resource::<Squad>();
+            assert_eq!(q.0[0].state.health, 100.);
+            assert_eq!(q.0[1].state.health, 100. - damage);
+            assert_eq!(app.world().get::<Enemy>(enemy).unwrap().health, 50.);
+        }
     }
     #[test]
     fn firearm_explosive_survivor_hit_stops_the_round_before_the_infected() {

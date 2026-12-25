@@ -237,11 +237,17 @@ impl AmbientField {
         let leaves = lump(b, 10)?;
         let mut probes = vec![];
         let mut leaf_ranges = vec![];
+        let mut borrowed_leaves = Vec::new();
         for (leaf_id, index) in indices.chunks_exact(4).enumerate() {
             let start = probes.len();
             let leaf = record(leaves, leaf_id, 32)?;
             let first = short(index, 2)? as usize;
-            for i in first..first + short(index, 0)? as usize {
+            let count = short(index, 0)? as usize;
+            // A solid leaf with zero samples uses firstAmbientSample as a leaf ID.
+            if count == 0 && first != 0 {
+                borrowed_leaves.push((leaf_id, first));
+            }
+            for i in first..first + count {
                 let sample = record(samples, i, 28)?;
                 let mut origin = [0.; 3];
                 for axis in 0..3 {
@@ -257,6 +263,16 @@ impl AmbientField {
                 probes.push((leaf_id, origin, cube));
             }
             leaf_ranges.push(start..probes.len());
+        }
+        // Source follows the authored neighbour once, not a map-wide nearest search.
+        for (leaf, neighbour) in borrowed_leaves {
+            // Borrow only directly populated leaves, not inferred chains.
+            if record(indices, neighbour, 4).ok().and_then(|i| short(i, 0).ok()).unwrap_or(0) == 0 {
+                continue;
+            }
+            if let Some(range) = leaf_ranges.get(neighbour).cloned().filter(|r| !r.is_empty()) {
+                leaf_ranges[leaf] = range;
+            }
         }
         Ok(Self {
             nodes: lump(b, 5)?.to_vec(),
@@ -300,16 +316,26 @@ impl AmbientField {
         }
         let leaf = (-1i64 - node as i64).max(0) as usize;
         let distance = |origin: &[f32; 3]| (0..3).map(|i| (origin[i] - p[i]).powi(2)).sum::<f32>();
-        // Stay in the native leaf when possible, avoiding light leaking through walls.
-        // A hinge/attachment inside solid geometry uses the closest valid probe.
-        let nearest = self
-            .leaf_ranges
-            .get(leaf)
-            .and_then(|range| self.probes.get(range.clone()))
-            .unwrap_or(&[])
-            .iter()
-            .min_by(|a, b| distance(&a.1).total_cmp(&distance(&b.1)))
-            .or_else(|| {
+        // Mod_LeafAmbientColorAtPos: inverse-distance-squared interpolation
+        // across the leaf's samples, including its authored borrowed leaf.
+        if let Some(probes) = self.leaf_ranges.get(leaf).and_then(|r| self.probes.get(r.clone())).filter(|p| !p.is_empty()) {
+            let mut cube = [[0.; 3]; 6];
+            let mut total = 0.;
+            for (_, origin, colors) in probes {
+                let weight = 1. / (distance(origin) + 1.);
+                total += weight;
+                for face in 0..6 {
+                    for channel in 0..3 {
+                        cube[face][channel] += colors[face][channel] * weight;
+                    }
+                }
+            }
+            if total > 0. {
+                return cube.map(|face| face.map(|v| v / total));
+            }
+        }
+        // Keep the existing fallback for missing or malformed probe references.
+        let nearest = (|| {
                 // Expanding rings of grid cells; one more ring after the first
                 // hit keeps the nearest exact within a cell.
                 let c = p.map(|v| (v / 256.).floor() as i32);
@@ -345,7 +371,7 @@ impl AmbientField {
                         .iter()
                         .min_by(|a, b| distance(&a.1).total_cmp(&distance(&b.1)))
                 })
-            });
+            })();
         nearest.map(|p| p.2).unwrap_or([[0.5; 3]; 6])
     }
 }
@@ -1970,8 +1996,25 @@ mod tests {
             [[1., 0.5, 0.25]; 6]
         );
         let field = AmbientField::load(&b, true).unwrap();
-        assert_eq!(field.sample([0.; 3]), [[0.5, 0.25, 0.125]; 6]);
-        assert_eq!(field.sample(convert([255.; 3])), [[1., 0.5, 0.25]; 6]);
+        for (pos, expected) in [([0.; 3], 0.5), ([255.; 3], 1.), ([127.5; 3], 0.75)] {
+            let cube = field.sample(convert(pos));
+            assert!((cube[0][0] - expected).abs() < 0.00001);
+        }
+        // Leaf zero borrows the second leaf's lighting data. This must
+        // blend its samples instead of choosing the nearest one.
+        let mut leaves = vec![0; 64];
+        for axis in 0..3 {
+            leaves[32 + 14 + axis * 2..32 + 16 + axis * 2].copy_from_slice(&255i16.to_le_bytes());
+        }
+        for (i, data) in [(10, leaves), (51, vec![0, 0, 1, 0, 2, 0, 0, 0])] {
+            let offset = b.len() as u32;
+            b[12 + i * 16..16 + i * 16].copy_from_slice(&offset.to_le_bytes());
+            b[16 + i * 16..20 + i * 16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend(data);
+        }
+        let borrowed = AmbientField::load(&b, true).unwrap();
+        assert_eq!(borrowed.leaf_ranges[0], borrowed.leaf_ranges[1]);
+        assert!((borrowed.sample(convert([127.5; 3]))[0][0] - 0.75).abs() < 0.00001);
     }
     #[test]
     fn baked_rgb_exponent_and_gutter_are_preserved() {

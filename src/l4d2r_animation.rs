@@ -1198,6 +1198,16 @@ fn draw_bind(mesh: ModelMesh, skeleton: &Skeleton) -> Draw {
     Draw { mesh, bones }
 }
 impl AnimationLibrary {
+    /// Survivor skins use the model's single authored lighting position,
+    /// independent of the material draw and animated mesh bounds.
+    pub(crate) fn survivor_light_origin(&self, path: &str) -> Option<Vec3> {
+        if !path.starts_with("models/survivors/survivor_") {
+            return None;
+        }
+        let origin = self.models.get(path)?.skeleton.root_illumination_origin()?;
+        Some(Vec3::from_array(binary::source_position(origin.to_array())))
+    }
+
     /// Extracted root motion of sequence `label` on model `path` between two
     /// times after its start (seconds, played at rate 1): (forward, left)
     /// distance in Source units and the yaw turned in degrees, as Source's
@@ -2394,6 +2404,19 @@ fn skin(draw: &Draw, globals: &HashMap<String, XMat>) -> (Vec<[f32; 3]>, Vec<[f3
 #[cfg(test)]
 mod merge_tests {
     use super::*;
+    #[test]
+    fn survivor_model_authored_lighting_origin_is_not_head_center() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let assets = RefCell::new(SourceAssets::new(root, vec![]).expect("installed retail fixture"));
+        for (character, expected_z) in [("coach", 37.53559_f32), ("gambler", 36.29092), ("mechanic", 34.650356), ("producer", 32.487022)] {
+            let path = format!("models/survivors/survivor_{character}.mdl");
+            let skeleton = Skeleton::load_with(&path, |path| assets.borrow_mut().read(path).ok()).expect("survivor skeleton");
+            let position = skeleton.root_illumination_origin().expect("authored root lighting origin");
+            assert!((position.z - expected_z).abs() < 0.01);
+            assert!((binary::source_position(position.to_array())[1] - expected_z * 0.0254).abs() < 0.0001);
+        }
+    }
+
     #[test]
     fn item_reach_extends_holds_and_retracts() {
         assert_eq!(item_reach("ACT_VM_IDLE", false), None);

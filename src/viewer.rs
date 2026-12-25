@@ -569,6 +569,11 @@ fn update_model_lighting(
     graphics_originals: Option<Res<crate::graphics_options::Originals>>,
     fog_state: Option<Res<crate::native_fog::Runtime>>,
     appearances: Query<&crate::infected_appearance::Appearance>,
+    survivor_lights: (
+        Option<Res<crate::l4d2r_animation::AnimationLibrary>>,
+        Option<Res<crate::game_state::Squad>>,
+        Query<(&GlobalTransform, Option<&crate::game::CompanionActor>)>,
+    ),
 ) {
     // No scene while a phone map change is between release and apply: drop
     // the lighting material variants now (they hold the old map's textures),
@@ -581,6 +586,19 @@ fn update_model_lighting(
     };
     let _timing = crate::performance::scope("viewer::update_model_lighting");
     let (mut table, mut writes, mut removed) = table;
+    let (animation, squad, roots) = survivor_lights;
+    // Match R_ComputeLightingOrigin for survivor models. Before AnimatedDraw
+    // is assigned, resolve the same model from the existing bot actor.
+    let survivor_origin = |animated: Option<&crate::l4d2r_animation::AnimatedDraw>, parent: Option<&ChildOf>| {
+        let library = animation.as_deref()?;
+        if let Some(draw) = animated {
+            let (root, _) = roots.get(draw.root).ok()?;
+            return library.survivor_light_origin(&draw.model).map(|p| root.transform_point(p));
+        }
+        let (root, actor) = roots.get(parent?.parent()).ok()?;
+        let member = squad.as_deref()?.0.get(actor?.0)?;
+        library.survivor_light_origin(&member.model).map(|p| root.transform_point(p))
+    };
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let legacy = *LEGACY.get_or_init(|| {
         std::env::args().any(|a| a == "--profile-legacy-lighting" || a == "--shared-lighting")
@@ -672,7 +690,8 @@ fn update_model_lighting(
                 );
                 (lo + hi) * 0.5
             };
-            let position = transform.transform_point(center) + Vec3::Y * 0.04;
+            let position = survivor_origin(animated, parent)
+                .unwrap_or_else(|| transform.transform_point(center) + Vec3::Y * 0.04);
             if !resample && state.sample_position.is_some_and(|p| p.distance_squared(position) < 0.09) {
                 continue;
             }
@@ -759,7 +778,8 @@ fn update_model_lighting(
                 .map(|c| c.translation())
                 .unwrap_or(transform.translation())
         } else {
-            transform.transform_point(center) + Vec3::Y * 0.04
+            survivor_origin(animated, parent)
+                .unwrap_or_else(|| transform.transform_point(center) + Vec3::Y * 0.04)
         };
         // A table reset (map change) frees every slot; a draw still tagged with
         // one it no longer owns must re-acquire even if it has not moved.

@@ -7,6 +7,7 @@ mod adrenaline;
 mod low_violence;
 mod bullet_penetration;
 mod explosive_ammo;
+mod friendly_fire;
 mod prop_impact;
 mod mounted_gun;
 mod screen_shake;

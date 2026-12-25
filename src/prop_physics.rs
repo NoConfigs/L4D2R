@@ -958,7 +958,8 @@ mod tests {
         let path = walk::<()>(gun.penetration, gun.range, vec![], walls());
         let [contact] = path.contacts.as_slice() else { panic!("expected a single crate contact") };
         assert_eq!(contact.0, id);
-        let blocker = Target { distance: contact.1 / 2., tank: true, absorbs: false, value: () };
+        let blocker = Target { distance: contact.1 / 2., tank: true, absorbs: false,
+            value: crate::bullet_penetration::Character::Infected(()) };
         assert!(walk(gun.penetration, gun.range, vec![blocker], walls()).contacts.is_empty());
         assert_eq!(logic.world.durability[&id].health, 5000.);
         logic.mode = crate::bsp::MapMode::Survival;

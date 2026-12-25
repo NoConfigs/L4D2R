@@ -891,6 +891,18 @@ impl TransitionGraph {
 }
 
 impl Skeleton {
+    /// Authored studio illumination position when it is relative to the model root.
+    /// Attachment-relative models need the animated attachment frame instead.
+    pub fn root_illumination_origin(&self) -> Option<Vec3> {
+        let mdl = Rd(&self.sources.first()?.mdl);
+        let hdr2 = usize::try_from(mdl.i32(400).ok()?).ok()?;
+        if hdr2 != 0 && mdl.i32(hdr2.checked_add(8)?).ok()? != 0 {
+            return None;
+        }
+        let origin = mdl.vec3(92).ok()?;
+        origin.is_finite().then_some(origin)
+    }
+
     pub fn transition_graph(&self) -> Result<Option<TransitionGraph>> {
         // Even models without transition edges have looping flags and cycle
         // rates that drive prop outputs and the return to a default sequence.

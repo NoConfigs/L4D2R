@@ -83,12 +83,21 @@ pub struct Target<T> {
     pub tank: bool,
     /// Armour that absorbs the hit (riot infected from the front).
     pub absorbs: bool,
-    pub value: T,
+    pub value: Character<T>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Character<T> {
+    Infected(T),
+    Survivor { index: usize, shooter_incap: bool, group: i32 },
 }
 
 /// What one bullet hit.
 #[derive(Debug)]
 pub struct Path<T> {
+    /// Index into this shot's survivor snapshot and distance from muzzle.
+    /// Squad snapshot index, trace distance and survivor hitgroup.
+    pub friendly: Option<(usize, f32, i32)>,
     /// Map contacts in travel order, including the stopping face.
     pub contacts: Vec<(usize, f32)>,
     /// Characters hit, nearest first, with their distances.
@@ -116,7 +125,9 @@ pub fn walk<T>(
     let mut targets = targets.into_iter().peekable();
     let mut layers = pen.layers.max(1);
     let mut from = 0.;
-    let mut path = Path { contacts: Vec::new(), hits: Vec::new(), marks: Vec::new(), end: range };
+    let mut path = Path { friendly: None, contacts: Vec::new(), hits: Vec::new(), marks: Vec::new(), end: range };
+    let mut hit_character = false;
+    let mut through_wall = false;
     // Retail stops the multi-trace after 16 traces.
     for _ in 0..15 {
         let next = wall(from).filter(|w| w.entry < range);
@@ -124,7 +135,24 @@ pub fn walk<T>(
         while let Some(t) = targets.next_if(|t| t.distance < limit) {
             let d = t.distance;
             let (tank, absorbs) = (t.tank, t.absorbs);
-            path.hits.push((d, t.value));
+            match t.value {
+                Character::Infected(value) => path.hits.push((d, value)),
+                Character::Survivor { index, shooter_incap, group } => {
+                    // TraceBulletSegment checks both gates before the
+                    // incapacitated-shooter exception. A free character
+                    // pass still sets m_bHasHitAnyCombatCharacter.
+                    if through_wall || hit_character {
+                        path.end = d;
+                        return path;
+                    }
+                    if shooter_incap {
+                        hit_character = true;
+                        continue;
+                    }
+                    path.friendly = Some((index, d, group));
+                }
+            }
+            hit_character = true;
             if pen.explosive || tank || absorbs || (pen.max_distance > 0. && d > pen.max_distance) {
                 path.end = d;
                 return path;
@@ -163,7 +191,10 @@ pub fn walk<T>(
         if (!w.window && exit - w.entry > allowed) || exit >= range {
             return path;
         }
-        if !w.window { layers -= 1; }
+        if !w.window {
+            layers -= 1;
+            through_wall = true;
+        }
         if !w.window && w.mark_exit {
             path.marks.push((exit, -w.normal, w.exit_material));
         }
@@ -282,13 +313,54 @@ mod tests {
         Penetration { explosive: false, layers: 2, power: 50. * UNIT, max_distance: 0., character_distance: 0. }
     }
     fn target(d: f32, id: u32) -> Target<u32> {
-        Target { distance: d * UNIT, tank: false, absorbs: false, value: id }
+        Target { distance: d * UNIT, tank: false, absorbs: false, value: Character::Infected(id) }
     }
     fn no_wall(_: f32) -> Option<Wall> {
         None
     }
     fn ids(p: &Path<u32>) -> Vec<u32> {
         p.hits.iter().map(|h| h.1).collect()
+    }
+    fn teammate(d: f32, index: usize, shooter_incap: bool) -> Target<u32> {
+        Target { distance: d * UNIT, tank: false, absorbs: false,
+            value: Character::Survivor { index, shooter_incap, group: 2 } }
+    }
+
+    #[test]
+    fn friendly_fire_is_ordered_with_characters_and_spends_layers() {
+        let range = 500. * UNIT;
+        let hit = walk(rifle(), range, vec![target(300., 3), teammate(100., 4, false),
+            target(200., 2)], no_wall);
+        assert_eq!(hit.friendly, Some((4, 100. * UNIT, 2)));
+        assert_eq!(ids(&hit), [2]);
+        assert_eq!(hit.end, 200. * UNIT);
+        let free = Penetration { character_distance: range, ..rifle() };
+        let protected = walk(free, range, vec![target(100., 1), teammate(200., 4, false),
+            target(300., 3)], no_wall);
+        assert_eq!(protected.friendly, None);
+        assert_eq!(ids(&protected), [1]);
+        assert_eq!(protected.end, 200. * UNIT);
+        let second = walk(free, range, vec![teammate(200., 3, false), teammate(100., 4, false)], no_wall);
+        assert_eq!(second.friendly, Some((4, 100. * UNIT, 2)));
+        assert_eq!(second.end, 200. * UNIT);
+        let incap = walk(rifle(), range, vec![teammate(100., 3, true), target(200., 2), target(300., 1)], no_wall);
+        assert_eq!(incap.friendly, None);
+        assert_eq!(ids(&incap), [2, 1]);
+    }
+
+    #[test]
+    fn friendly_fire_stops_after_a_wall_but_free_window_passage_is_preserved() {
+        let shot = |window| walk(rifle(), 500. * UNIT, vec![teammate(100., 4, false), target(200., 1)],
+            |from| (from < 50. * UNIT).then_some(Wall { owner: Some(5), window,
+                entry: 50. * UNIT, exit: Some(52. * UNIT), normal: Vec3::NEG_X,
+                material: b'Y', exit_material: b'Y', mark_entry: false, mark_exit: false }));
+        let wall = shot(false);
+        assert_eq!(wall.contacts, [(5, 50. * UNIT)]);
+        assert!(wall.friendly.is_none() && wall.hits.is_empty());
+        assert_eq!(wall.end, 100. * UNIT);
+        let glass = shot(true);
+        assert_eq!(glass.friendly, Some((4, 100. * UNIT, 2)));
+        assert_eq!(ids(&glass), [1]);
     }
 
     #[test]

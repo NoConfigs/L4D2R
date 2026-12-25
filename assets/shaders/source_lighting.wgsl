@@ -120,10 +120,15 @@ struct SourceLight {
 #endif
 #ifdef SOURCE_CAP_PHONG
 // Phong diffuse for one light; `$lightwarptexture` (fresnel.w, bound in the
-// emission slot) replaces it with 2 x the ramp at the half-Lambert value.
+// emission slot) replaces it with 2 x the ramp at the selected Lambert value.
 fn cap_light(ndotl: f32) -> vec3<f32> {
     if source_uniform.cap_phong.fresnel.w > 0.5 {
-        let uv = vec2<f32>(clamp(ndotl * 0.5 + 0.5, 0.0, 1.0), 0.5);
+        // Source uses the material's Lambert mode before looking up the ramp.
+        // Do not wrap back-facing normals on $halflambert 0 materials.
+        let lambert = pow(clamp(ndotl, 0.0, 1.0), source_uniform.cap_phong.params.y);
+        let half_lambert = clamp(ndotl * 0.5 + 0.5, 0.0, 1.0);
+        let coordinate = select(lambert, half_lambert, source_uniform.cap_phong.controls.z > 0.5);
+        let uv = vec2<f32>(coordinate, 0.5);
 #ifdef SOURCE_MOBILE_SAMPLERS
         return 2.0 * textureSampleLevel(emission_texture, pbr_bindings::base_color_sampler, uv, 0.0).rgb;
 #else
