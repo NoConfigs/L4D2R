@@ -521,12 +521,15 @@ pub fn laser(
         time.elapsed_secs(),
     );
     let (start, finish) = (bevy_point(start), bevy_point(finish));
-    let hit = collision.trace(start, finish, Vec3::ZERO);
+    let (hit, surface) = collision.trace_with_surface(start, finish, Vec3::ZERO);
     let mut beam_length = fp::BEAM_LENGTH;
     // A short trace while running up a steep slope hides the dot.
-    let ground = collision.trace(body.feet + Vec3::Y * 32. * UNIT, body.feet - Vec3::Y * 32. * UNIT, Vec3::ZERO);
     let speed = (body.velocity * Vec3::new(1., 0., 1.)).length() / UNIT;
-    if ground.fraction < 1. && ground.normal.y < 0.85 && speed > 1.05 * 150. && hit.fraction * fp::RANGE < 196. {
+    let steep_run = speed > 1.05 * 150. && hit.fraction * fp::RANGE < 196. && {
+        let ground = collision.trace(body.feet + Vec3::Y * 32. * UNIT, body.feet - Vec3::Y * 32. * UNIT, Vec3::ZERO);
+        ground.fraction < 1. && ground.normal.y < 0.85
+    };
+    if steep_run {
         hide_dot = true;
     } else {
         if hit.start_solid {
@@ -535,12 +538,9 @@ pub fn laser(
             beam_length = 0.;
         }
         // !tr.DidHit() || tr.surface.flags & SURF_SKY (0x4).
-        let sky = hit.fraction < 1.
-            && collision
-                .source_ray(source(start).to_array(), source(finish).to_array(), l4d2r_game_core::trace::MASK_SHOT, true)
-                .and_then(|(_, _, texinfo, _)| texinfo)
-                .and_then(|id| logic.world.bsp.texinfo.get(id))
-                .is_some_and(|info| info.flags & 0x4 != 0);
+        // Use the same MASK_SHOT impact's surface flags, not a second
+        // 200,000-unit ray with different owner filtering.
+        let sky = hit.fraction < 1. && surface.texture.is_some_and(|(_, flags)| flags & 0x4 != 0);
         if hit.fraction >= 1. || sky {
             hide_dot = true;
         }

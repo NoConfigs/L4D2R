@@ -2183,6 +2183,11 @@ pub fn tick(
                 continue;
             }
             if let Some(d) = logic.world.durability.get(ent) {
+                // Event_Killed emits the physics break sound only when at
+                // least one damage state remains to be crossed.
+                if logic.door_damage.get(ent).is_some_and(|p| {
+                    p.current.is_some_and(|stage| stage + 1 >= p.stages.len())
+                }) { continue; }
                 if d.sound.is_empty() { continue; }
                 let p = logic.world.world_matrix(*ent).w_axis.truncate();
                 sounds.play(
@@ -2228,6 +2233,12 @@ pub fn tick(
             let at = Some(Vec3::from_array(crate::binary::source_position(
                 p.to_array(),
             )));
+            if output == "DamageStage" {
+                if let Some(d) = logic.world.durability.get(ent).filter(|d| !d.sound.is_empty()) {
+                    sounds.play(&d.sound, at);
+                }
+                continue;
+            }
             if output == "Pound" {
                 if let Some(profile) = logic.door_damage.get(ent) { sounds.play(&profile.pound, at); }
                 continue;

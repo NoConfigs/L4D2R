@@ -13,6 +13,17 @@ use std::{
 };
 pub type ModelKey = (String, usize, usize);
 
+/// Carried physics props can resolve to one MDL for the world pickup, third
+/// person weapon and first person weapon. Reserve a render-only variant for
+/// the posed viewmodel when the real asset is shared with world geometry.
+pub(crate) fn weapon_display_key(weapon: &crate::game_state::Weapon) -> ModelKey {
+    if weapon.view_model.is_empty() {
+        return (weapon.model.clone(), 0, 0);
+    }
+    let aliases_world = weapon.view_model == weapon.model || weapon.view_model == weapon.player_model;
+    (weapon.view_model.clone(), 0, if aliases_world { usize::MAX } else { 0 })
+}
+
 fn initial_prop_animation(entity: &std::collections::BTreeMap<String, String>) -> Option<&str> {
     let get = |key: &str| entity.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, value)| value.as_str());
@@ -231,6 +242,85 @@ mod pickup_tests {
         }
     }
     #[test]
+    fn streets_propane_world_draws_stay_native_after_held_arms_are_merged() {
+        let root = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c1m2_streets.bsp");
+        if !path.is_file() { return; }
+        let mut assets = SourceAssets::new(root, vec![]).unwrap();
+        let weapon = crate::game_state::Weapon::load(&mut assets, "weapon_propanetank").unwrap();
+        assert_eq!(weapon.model, weapon.view_model);
+        assert_eq!(weapon.model, weapon.player_model);
+        let world_key = (weapon.model.clone(), 0, 0);
+        let held_key = weapon_display_key(&weapon);
+        assert_ne!(world_key, held_key);
+
+        // Use the actual Streets BSP entity IDs, but load only the canister
+        // meshes; the remainder of the map is irrelevant to alias isolation.
+        let mut world = crate::bsp::load_file(&path, root).unwrap();
+        world.props.retain(|p| p.model == weapon.model && p.entity_index.is_some());
+        let ids: BTreeSet<_> = world.props.iter().filter_map(|p| p.entity_index).collect();
+        assert_eq!(ids.len(), 10, "native Streets propane props");
+        for (id, entity) in world.entities.iter_mut().enumerate() {
+            if !ids.contains(&id) { entity.clear(); }
+        }
+        world.surfaces.clear();
+        world.cubemaps.clear();
+        world.suns.clear();
+        let mut scene = Scene::load(root, world).unwrap();
+        assert_eq!(scene.world.props.len(), ids.len(), "one prop per BSP entity");
+        let original = scene.models[&world_key].clone();
+        let pose = scene.pose_weapon_viewmodel(root, &weapon, &["ACT_VM_IDLE_GASCAN"]).unwrap();
+        let arms = crate::campaign_settings::Survivor::Nick.arms();
+        scene.merge_weapon_view_arms(root, &weapon, &arms, &pose).unwrap();
+        let native = &scene.models[&world_key];
+        let held = &scene.models[&held_key];
+        assert_eq!(native.len(), original.len());
+        assert!(held.len() > native.len(), "only held representation contains arms");
+        for (a,b) in native.iter().zip(&original) {
+            assert_eq!(a.material, b.material);
+            assert_eq!(a.positions, b.positions, "world model not re-posed or moved");
+            assert_eq!(a.normals, b.normals);
+        }
+        // The staircase canister reported by the player should be close to
+        // its physical support, not carry first-person offsets below the floor.
+        use bevy::math::Vec3;
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let mut collision = crate::collision::Collision::load(&path).unwrap();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let id = logic.world.find_hammer_id("1111278")[0];
+        assert!(ids.contains(&id));
+        assert!(crate::loot::physical_pickup(&logic, id));
+        let transform = crate::l4d2r_cinematic::transform(logic.world.world_matrix(id));
+        let (lo, hi) = native.iter().flat_map(|draw| &draw.positions).fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lo, hi), p| {
+                let p = transform.transform_point(Vec3::from_array(*p));
+                (lo.min(p), hi.max(p))
+            });
+        let center = (lo + hi) * 0.5;
+        let start = center + Vec3::Y * 0.3;
+        let end = center - Vec3::Y * 1.;
+        let floor = collision.prop_trace(id, start, end, Vec3::ZERO);
+        assert!(!floor.start_solid && floor.fraction < 1. && floor.normal.y > 0.7);
+        let distance = lo.y - start.lerp(end, floor.fraction).y;
+        assert!(distance.abs() < 0.13, "native propane bottom vs floor: {distance:.3}m");
+        let binding = crate::loot::PickupMapEntity(id);
+        let pickup = crate::game::Pickup { class: weapon.class.clone(), origin: center };
+        assert!(crate::loot::pickup_active(Some(&binding), Some(&logic)));
+        let old_center = crate::loot::current_pickup_center(&pickup, Some(&binding), Some(&logic));
+        logic.world.ents[id].me.origin.x += 8.;
+        let moved = crate::loot::current_pickup_center(&pickup, Some(&binding), Some(&logic));
+        assert!((moved - old_center - Vec3::X * (8. * crate::collision::UNIT)).length() < 0.001);
+        // The interaction consumes the original MapEntity, so no stale
+        // pickup target (or second rendered prop) can remain active.
+        logic.world.ents[id].alive = false;
+        assert!(!crate::loot::pickup_active(Some(&binding), Some(&logic)));
+        // The base representation remains separate when the canister
+        // is dynamically dropped from the player's hands.
+        scene.add_models(root, &[weapon.model.clone()]).unwrap();
+        assert_eq!(scene.models[&world_key].len(), original.len());
+    }
+    #[test]
     fn named_melee_spawn_preserves_native_weapon() {
         let e = kv::entities(r#"{"classname" "weapon_melee_spawn" "melee_weapon" "fireaxe" "model" "models/weapons/melee/w_fireaxe.mdl"}"#).remove(0);
         assert_eq!(pickup_class(&e, 0).as_deref(), Some("weapon_melee_fireaxe"));
@@ -349,6 +439,49 @@ impl Scene {
         println!("Native posed model: {path}; camera bone {:?}", pose.camera);
         Ok(pose)
     }
+    /// Pose the first-person representation independently when the same MDL
+    /// is also a world prop. In particular, the propane script uses one
+    /// path for all three uses; camera-relative vertices and merged arms
+    /// must never replace the real physics model's geometry.
+    pub(crate) fn pose_weapon_viewmodel(
+        &mut self,
+        root: &Path,
+        weapon: &crate::game_state::Weapon,
+        preferences: &[&str],
+    ) -> io::Result<studio::pose::Pose> {
+        let path = &weapon.view_model;
+        let key = weapon_display_key(weapon);
+        if key.2 == 0 {
+            return self.pose_model(root, path, preferences, None, true);
+        }
+        self.add_models(root, &[path.clone()])?;
+        let mut assets = SourceAssets::new(root, vec![])?;
+        let pose = studio::pose::sample_l4d2r(&mut assets, path, preferences, 0.)?;
+        // Reload native bind vertices: the existing world key may already
+        // contain a sequence-zero pose and must not be skinned a second time.
+        let mut draws = studio::load(&mut assets, path, 0, 0)?;
+        studio::pose::apply(&mut assets, path, &mut draws, &pose, true)?;
+        self.models.insert(key, draws);
+        Ok(pose)
+    }
+
+    /// Merge the arms onto the first-person pose only; world props don't
+    /// carry any survivor arm meshes even when their MDL is also a viewmodel.
+    pub(crate) fn merge_weapon_view_arms(
+        &mut self,
+        root: &Path,
+        weapon: &crate::game_state::Weapon,
+        arms: &str,
+        pose: &studio::pose::Pose,
+    ) -> io::Result<()> {
+        let mut assets = SourceAssets::new(root, vec![])?;
+        let mut draws = studio::load(&mut assets, arms, 0, 0)?;
+        studio::pose::apply(&mut assets, arms, &mut draws, pose, true)?;
+        self.add_models(root, &[arms.into()])?;
+        self.models.get_mut(&weapon_display_key(weapon)).unwrap().extend(draws);
+        Ok(())
+    }
+
     /// Door replacements and break pieces use the same initial-pose path as map props.
     pub fn add_posed_props(&mut self, root: &Path, paths: &[String]) -> io::Result<()> {
         self.add_models(root,paths)?;
@@ -365,7 +498,13 @@ impl Scene {
             if self.models.contains_key(&key) {
                 continue;
             }
-            let draws = studio::load(&mut assets, path, 0, 0)?;
+            // The same canister may be dropped on maps without an authored
+            // spawn, which still requires the stock sequence-zero world pose.
+            let draws = if crate::source_breakables::explosive_kind(path).is_some() {
+                studio::load_posed_prop(&mut assets, path)?
+            } else {
+                studio::load(&mut assets, path, 0, 0)?
+            };
             for draw in &draws {
                 if self.materials.contains_key(&draw.material) {
                     continue;
@@ -394,6 +533,14 @@ impl Scene {
             let Some(weapon) = pickup_class(e, index) else {
                 continue;
             };
+            // A carried prop in a BSP is already rendered and positioned
+            // by its map physics entity. Register its use target separately
+            // (campaign.pickups), but don't insert a second model draw.
+            if class.starts_with("prop_physics")
+                && world.props.iter().any(|p| p.entity_index == Some(index))
+            {
+                continue;
+            }
             let script = weapon
                 .strip_prefix("weapon_melee_")
                 .map(|name| format!("scripts/melee/{name}.txt"))
@@ -515,7 +662,13 @@ impl Scene {
                     Ok(mut meshes) => {
                         if pickup_keys.contains(&key) || posed_prop_keys.contains(&key) {
                             let initial=initial_sequences.get(&key).map(String::as_str);
-                            let preferences: &[&str] = if pickup_keys.contains(&key) { &["idle"] }
+                            // Both native canister MDLs have sequence zero
+                            // named "idle", AND sequence two ACT_VM_IDLE_GASCAN.
+                            // Empty preferences in sample_l4d2r select that
+                            // viewmodel activity, not the world prop's pose.
+                            let preferences: &[&str] = if pickup_keys.contains(&key)
+                                || crate::source_breakables::explosive_kind(&p.model).is_some()
+                            { &["idle"] }
                                 else if let Some(name)=initial { &[name] }
                                 else if p.classname.starts_with("prop_door_rotating") { &["closed", "idle"] }
                                 else { &[] };

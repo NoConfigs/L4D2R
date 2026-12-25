@@ -28,6 +28,34 @@ pub struct Navigation {
 mod tests {
     use super::*;
     #[test]
+    fn all_actor_routes_approach_large_area_edge_not_disconnected_nearby_center() {
+        let mut mesh = parse_nav(&std::fs::read(crate::test_lab::path().with_extension("nav")).unwrap()).unwrap();
+        let mut broad = mesh.areas[0].clone();
+        broad.id = 10;
+        broad.nw = [0., 0., 0.]; broad.se = [1000., 100., 0.];
+        broad.ne_z = 0.; broad.sw_z = 0.;
+        broad.connections = Default::default(); broad.ladders = Default::default();
+        broad.spawn_attributes = 0;
+        let mut island = broad.clone();
+        island.id = 20; island.nw = [-85., 120., 0.]; island.se = [-35., 170., 0.];
+        mesh.areas = vec![broad, island];
+        mesh.ladders.clear();
+        let mut nav = Navigation{graph:Some(Mutex::new(NavGraph::new(Arc::new(mesh)))),..default()};
+        let world = |x, y, z| Vec3::from_array(binary::source_position([x,y,z]));
+        let start = world(80.,50.,0.);
+        let goal = world(-5.,50.,0.);
+        nav.begin_infected_tick(&HashSet::from([11,12]));
+        assert!((nav.toward(0,start,goal,0.016) - (goal-start)).length() < 1e-4);
+        assert!((nav.toward_infected(11,start,goal,0.016) - (goal-start)).length() < 1e-4);
+        assert!((nav.toward_special(12,start,goal,0.016) - (goal-start)).length() < 1e-4);
+    }
+    #[test]
+    fn survivor_portal_arrival_handles_stairs_but_not_upper_floor() {
+        assert!(survivor_portal_arrived(Vec3::ZERO, Vec3::new(0.2, 0.65, 0.), true));
+        assert!(!survivor_portal_arrived(Vec3::ZERO, Vec3::new(0.2, 0.65, 0.), false));
+        assert!(!survivor_portal_arrived(Vec3::ZERO, Vec3::new(0.2, 2.0, 0.), true));
+    }
+    #[test]
     fn survivor_routes_skip_infected_only_ladders() {
         let root = std::path::Path::new("C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2");
         if !root.exists() {
@@ -215,6 +243,17 @@ struct Route {
 }
 fn source(p: Vec3) -> l4d2r_math::Vec3 {
     l4d2r_math::Vec3::new(p.x, -p.z, p.y) / 0.0254
+}
+fn survivor_portal_arrived(position: Vec3, point: Vec3, intermediate: bool) -> bool {
+    let delta = point - position;
+    // Portal heights are averaged across the two adjacent areas; stair
+    // transitions need a horizontal proximity check, with a conservative
+    // height limit to avoid skipping an actual climb or another floor.
+    if intermediate && delta.y.abs() < 0.8 {
+        (delta * Vec3::new(1., 0., 1.)).length() < 0.55
+    } else {
+        delta.length() < 0.55
+    }
 }
 impl Navigation {
     pub fn load(world: &Path) -> Self {
@@ -555,11 +594,10 @@ impl Navigation {
         // feet: arrival is horizontal. A waypoint already passed along the
         // route is skipped instead of being walked back to.
         if !infected {
-            // Survivor bots keep their original 3D arrival radius. A ladder
-            // waypoint is left for `take_ladder`.
+            // A ladder waypoint is left for `take_ladder`.
             while route.next < route.points.len()
                 && route.ladders.get(route.next).is_none_or(|l| l.is_none())
-                && (route.points[route.next] - position).length() < 0.55
+                && survivor_portal_arrived(position, route.points[route.next], route.next + 1 < route.points.len())
             {
                 route.next += 1;
             }

@@ -62,6 +62,13 @@ impl PartialOrd for Node {
     }
 }
 
+// Retail nearest-area compares distance to the closest surface point, not the area centre.
+fn surface_distance_squared(a: &NavArea, p: Vec3) -> f32 {
+    let (lo, hi) = (a.min_xy(), a.max_xy());
+    let x = p.x.clamp(lo[0], hi[0]);
+    let y = p.y.clamp(lo[1], hi[1]);
+    Vec3::new(x, y, a.z_at(x, y)).distance_squared(p)
+}
 fn center(a: &NavArea) -> Vec3 {
     Vec3::from(a.center())
 }
@@ -134,14 +141,14 @@ impl NavGraph {
     }
 
     /// Retail GetNearestNavArea with a maximum distance: the area under
-    /// `p`, else the nearest area whose centre is within `max` units.
+    /// `p`, else the nearest area whose surface is within `max` units.
     pub fn nearest_area_within(&self, p: Vec3, max: f32) -> Option<usize> {
         self.find_area(p).or_else(|| {
             self.nearest_area(p)
-                .filter(|&a| center(&self.mesh.areas[a]).distance(p) <= max)
+                .filter(|&a| surface_distance_squared(&self.mesh.areas[a], p) < max * max)
         })
     }
-    /// Nearest area by centre distance (fallback when `p` is off-mesh).
+    /// Nearest area by closest surface-point distance (fallback when `p` is off-mesh).
     pub fn nearest_area(&self, p: Vec3) -> Option<usize> {
         self.find_area(p).or_else(|| {
             self.mesh
@@ -149,10 +156,7 @@ impl NavGraph {
                 .iter()
                 .enumerate()
                 .min_by(|a, b| {
-                    center(a.1)
-                        .distance_squared(p)
-                        .partial_cmp(&center(b.1).distance_squared(p))
-                        .unwrap()
+                    surface_distance_squared(a.1, p).total_cmp(&surface_distance_squared(b.1, p))
                 })
                 .map(|a| a.0)
         })
@@ -380,20 +384,14 @@ impl NavGraph {
 
     /// Waypoints including ladder climbs: for a ladder edge the point at the ladder bottom (with `ladder_top`), then the
     /// arrival area's centre.
-    /// The `k` areas closest to `p` (point-to-rectangle distance in XY, plus a height penalty).
+    /// The `k` areas closest to `p` (closest surface-point distance in 3D).
     pub fn nearest_areas(&self, p: Vec3, k: usize) -> Vec<usize> {
         let mut v: Vec<(f32, usize)> = self
             .mesh
             .areas
             .iter()
             .enumerate()
-            .map(|(i, a)| {
-                let (lo, hi) = (a.min_xy(), a.max_xy());
-                let dx = (lo[0] - p.x).max(0.0).max(p.x - hi[0]);
-                let dy = (lo[1] - p.y).max(0.0).max(p.y - hi[1]);
-                let dz = (a.z_at(p.x.clamp(lo[0], hi[0]), p.y.clamp(lo[1], hi[1])) - p.z).abs();
-                ((dx * dx + dy * dy).sqrt() + dz * 0.5, i)
-            })
+            .map(|(i, a)| (surface_distance_squared(a, p), i))
             .collect();
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
         v.into_iter().take(k).map(|x| x.1).collect()
@@ -505,5 +503,32 @@ impl NavGraph {
         let mut pts: Vec<Vec3> = chain.windows(2).map(|w| self.portal(w[0], w[1])).collect();
         pts.push(goal);
         Some(pts)
+    }
+}
+
+#[cfg(test)]
+mod nearest_surface_tests {
+    use super::*;
+
+    #[test]
+    fn nearest_nav_area_uses_the_surface_not_its_center() {
+        let mut mesh = l4d2_formats::nav::parse_nav(
+            &std::fs::read(crate::test_lab::path().with_extension("nav")).unwrap()
+        ).unwrap();
+        let mut broad = mesh.areas[0].clone();
+        broad.nw = [0., 0., 0.]; broad.se = [1000., 100., 100.];
+        broad.ne_z = 100.; broad.sw_z = 0.;
+        let mut small = broad.clone();
+        small.id += 1; small.nw = [-85., 120., 0.]; small.se = [-35., 170., 0.];
+        small.ne_z = 0.; small.sw_z = 0.;
+        mesh.areas = vec![broad, small];
+        mesh.ladders.clear();
+        let graph = NavGraph::new(std::sync::Arc::new(mesh));
+        let p = Vec3::new(-5., 50., 0.);
+        assert_eq!(graph.find_area(p), None);
+        assert_eq!(graph.nearest_area(p), Some(0));
+        assert_eq!(graph.nearest_area_within(p, 10.), Some(0));
+        assert_eq!(graph.nearest_area_within(p, 4.), None);
+        assert_eq!(graph.nearest_areas(p, 2), vec![0, 1]);
     }
 }

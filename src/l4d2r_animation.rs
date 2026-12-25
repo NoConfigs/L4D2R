@@ -4889,7 +4889,12 @@ pub fn update(
             let Some(model) = library.models.get(&path) else {
                 continue;
             };
-            let Some(handles) = models.0.get(&(path.clone(), 0, 0)) else {
+            let render_key = if let Some(w) = weapon {
+                crate::scene::weapon_display_key(rules.weapons.get(&w.0).unwrap_or(&rules.pistol))
+            } else {
+                (path.clone(), 0, 0)
+            };
+            let Some(handles) = models.0.get(&render_key) else {
                 continue;
             };
             let Some(index) = handles.iter().position(|(h, _)| *h == mesh.0) else {
@@ -5278,6 +5283,11 @@ pub fn update(
         } else if weapon.is_some() {
             p.seed_viewmodel_events(&state);
             let gun = state.gun();
+            let idle_names: &[&str] = if state.held_class() == "weapon_propanetank" {
+                &["ACT_VM_IDLE_GASCAN", "propane_idle", "idle"]
+            } else {
+                &["ACT_VM_IDLE", "a_idle_1", "idle", "a_idle", "idle1"]
+            };
             let heal_ended = viewmodel_heal_ended(p.viewmodel_healing, &state);
             p.viewmodel_healing = viewmodel_healing(&state);
             let reload = state.reload > 0.;
@@ -5310,7 +5320,7 @@ pub fn update(
                 // Do not enter the generic non-looping animation hold when
                 // HEAL_END has already cleared the action. A new shove still
                 // wins, and the normal viewmodel fade returns us to idle.
-                choose(sk, &["ACT_VM_IDLE", "a_idle_1", "idle", "a_idle", "idle1"])
+                choose(sk, idle_names)
             } else if state.item_use_serial != p.item_use_serial && state.medical_kind > 0 {
                 choose(
                     sk,
@@ -5399,7 +5409,7 @@ pub fn update(
                         .unwrap_or("");
                     hand_reach(label, state.hint.contains("Pick up"), state.reviving.is_some())
                         .and_then(|names| choose(sk, names))
-                        .or_else(|| choose(sk, &["ACT_VM_IDLE", "a_idle_1", "idle", "a_idle", "idle1"]))
+                        .or_else(|| choose(sk, idle_names))
                         .unwrap_or(0)
                 }
             }

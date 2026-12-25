@@ -878,20 +878,27 @@ impl Tracer {
         let list = cached.unwrap_or_else(|| {
             let mut seen: Vec<u32> = Vec::new();
             let mut candidates: Vec<u32> = Vec::new();
-            for x in (lo.x / 256.0).floor() as i32..=(hi.x / 256.0).floor() as i32 {
-                for y in (lo.y / 256.0).floor() as i32..=(hi.y / 256.0).floor() as i32 {
-                    candidates.clear();
-                    for z in (lo.z / 256.0).floor() as i32..=(hi.z / 256.0).floor() as i32 {
-                        if let Some(list) = self.obb_grid.get(&(x, y, z)) {
-                            candidates.extend_from_slice(list);
+            let cells = (b.x as i64 - a.x as i64 + 1)
+                .saturating_mul(b.y as i64 - a.y as i64 + 1)
+                .saturating_mul(b.z as i64 - a.z as i64 + 1);
+            if cells > 4096 {
+                seen = sparse_obb_candidates(&self.obb_grid, [a.x, a.y, a.z], [b.x, b.y, b.z]);
+            } else {
+                for x in (lo.x / 256.0).floor() as i32..=(hi.x / 256.0).floor() as i32 {
+                    for y in (lo.y / 256.0).floor() as i32..=(hi.y / 256.0).floor() as i32 {
+                        candidates.clear();
+                        for z in (lo.z / 256.0).floor() as i32..=(hi.z / 256.0).floor() as i32 {
+                            if let Some(list) = self.obb_grid.get(&(x, y, z)) {
+                                candidates.extend_from_slice(list);
+                            }
                         }
-                    }
-                    // Keep the previous XY-column's insertion order for ties.
-                    candidates.sort_unstable();
-                    candidates.dedup();
-                    for &i in &candidates {
-                        if !seen.contains(&i) {
-                            seen.push(i);
+                        // Keep the previous XY-column's insertion order for ties.
+                        candidates.sort_unstable();
+                        candidates.dedup();
+                        for &i in &candidates {
+                            if !seen.contains(&i) {
+                                seen.push(i);
+                            }
                         }
                     }
                 }
@@ -1711,38 +1718,46 @@ impl Tracer {
             (lo.y / DISP_CELL).floor() as i32,
             (hi.y / DISP_CELL).floor() as i32,
         );
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                let Some(list) = self.disp.grid.get(&(x, y)) else {
+        let cells = (x1 as i64 - x0 as i64 + 1).saturating_mul(y1 as i64 - y0 as i64 + 1);
+        let mut occupied = Vec::new();
+        if cells > 4096 {
+            occupied.extend(self.disp.grid.keys().copied().filter(|&(x, y)| {
+                x >= x0 && x <= x1 && y >= y0 && y <= y1
+            }));
+            occupied.sort_unstable();
+        }
+        // Keep short movement traces allocation-free; only long rays use
+        // the sorted sparse keys.
+        let dense = (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y)))
+            .take(if cells > 4096 { 0 } else { usize::MAX });
+        for (x, y) in dense.chain(occupied) {
+            let Some(list) = self.disp.grid.get(&(x, y)) else { continue; };
+            for &ti in list {
+                if dv[ti as usize] == stamp {
                     continue;
-                };
-                for &ti in list {
-                    if dv[ti as usize] == stamp {
-                        continue;
+                }
+                dv[ti as usize] = stamp;
+                let t = &self.disp.tris[ti as usize];
+                if t.contents & w.mask == 0 || t.mins.cmpgt(hi).any() || t.maxs.cmplt(lo).any()
+                {
+                    continue;
+                }
+                // c13m1's creek water surface is a displacement flagged
+                // no hull / no ray collision: survivors wade through it.
+                let point = w.mins == Vec3::ZERO && w.maxs == Vec3::ZERO;
+                if (point && t.no_ray) || (!point && t.no_hull) {
+                    continue;
+                }
+                if w.start == w.end {
+                    if test_planes(w, &t.planes) {
+                        w.trace.fraction = 0.0;
+                        w.trace.start_solid = true;
+                        w.trace.all_solid = true;
+                        w.trace.contents = t.contents;
+                        return;
                     }
-                    dv[ti as usize] = stamp;
-                    let t = &self.disp.tris[ti as usize];
-                    if t.contents & w.mask == 0 || t.mins.cmpgt(hi).any() || t.maxs.cmplt(lo).any()
-                    {
-                        continue;
-                    }
-                    // c13m1's creek water surface is a displacement flagged
-                    // no hull / no ray collision: survivors wade through it.
-                    let point = w.mins == Vec3::ZERO && w.maxs == Vec3::ZERO;
-                    if (point && t.no_ray) || (!point && t.no_hull) {
-                        continue;
-                    }
-                    if w.start == w.end {
-                        if test_planes(w, &t.planes) {
-                            w.trace.fraction = 0.0;
-                            w.trace.start_solid = true;
-                            w.trace.all_solid = true;
-                            w.trace.contents = t.contents;
-                            return;
-                        }
-                    } else {
-                        clip_planes(w, &t.planes, t.contents);
-                    }
+                } else {
+                    clip_planes(w, &t.planes, t.contents);
                 }
             }
         }
@@ -1757,6 +1772,25 @@ impl Tracer {
             0
         }
     }
+}
+
+/// Enumerate only occupied cells for long point traces (e.g. 200k-unit
+/// laser rays). Sorting by XY column then collider index preserves the dense
+/// traversal's hit tie order even for OBBs spanning multiple Z cells.
+fn sparse_obb_candidates(
+    grid: &HashMap<(i32, i32, i32), Vec<u32>>,
+    a: [i32; 3],
+    b: [i32; 3],
+) -> Vec<u32> {
+    let mut items = Vec::new();
+    for (&(x, y, z), indices) in grid {
+        if x >= a[0] && x <= b[0] && y >= a[1] && y <= b[1] && z >= a[2] && z <= b[2] {
+            items.extend(indices.iter().map(|&i| (x, y, i)));
+        }
+    }
+    items.sort_unstable();
+    let mut seen = std::collections::HashSet::new();
+    items.into_iter().filter_map(|(_, _, i)| seen.insert(i).then_some(i)).collect()
 }
 
 /// Keep the closer of two traces over the same path; start-solid is sticky.
@@ -2119,6 +2153,40 @@ mod brush_cache_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn long_laser_sparse_candidates_preserve_dense_column_order() {
+        let grid = HashMap::from([
+            ((-2, 0, 2), vec![6, 3, 2]),
+            ((-2, 0, 3), vec![1, 3]),
+            ((-1, 0, 0), vec![0, 6]),
+            ((-2, 1, 1), vec![5, 4]),
+            ((0, 0, -5), vec![9]),
+            ((4000, 0, 0), vec![8]),
+        ]);
+        assert_eq!(
+            sparse_obb_candidates(&grid, [-1000, -1000, -4], [1000, 1000, 1000]),
+            vec![1, 2, 3, 6, 4, 5, 0]
+        );
+    }
+    #[test]
+    fn long_laser_diagonal_finds_same_nearest_obb_as_short_ray() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maps/rewrite_lab.bsp");
+        let bsp = std::sync::Arc::new(Bsp::parse(std::fs::read(path).unwrap()).unwrap());
+        let mut tracer = Tracer::new(bsp);
+        let mut nearest = Obb::new(Vec3::splat(100.), Vec3::splat(10.), Mat3::IDENTITY, CONTENTS_SOLID);
+        nearest.owner = 17;
+        let mut later = Obb::new(Vec3::splat(500.), Vec3::splat(10.), Mat3::IDENTITY, CONTENTS_SOLID);
+        later.owner = 25;
+        tracer.set_obbs(vec![later, nearest]);
+        let trace = |end| tracer.trace_obbs_filtered(
+            Trace::new(Vec3::ZERO, end), Vec3::ZERO, end,
+            Vec3::ZERO, Vec3::ZERO, CONTENTS_SOLID, None);
+        let short = trace(Vec3::splat(1000.));
+        let long = trace(Vec3::splat(110_000.));
+        assert_eq!(short.hit_owner(), Some(17));
+        assert_eq!(long.hit_owner(), short.hit_owner());
+        assert!(short.end_pos.distance(long.end_pos) < 0.1);
     }
     #[test]
     fn stacked_prop_grid_matches_full_height_column_traces() {

@@ -866,30 +866,21 @@ pub(crate) fn prepare(
             scene.add_models(root, &[weapon.player_model.clone()])?;
         }
         if crate::special_infected::SpecialClass::from_weapon(&weapon.class).is_some() {
-            scene.pose_model(root, &weapon.view_model, &["idle"], None, true)?;
+            scene.pose_weapon_viewmodel(root, weapon, &["idle"])?;
             continue;
         }
         if !weapon.view_model.is_empty() {
-            let pose = scene.pose_model(
-                root,
-                &weapon.view_model,
-                &["a_idle_1", "idle", "a_idle", "idle1"],
-                None,
-                true,
-            );
+            let preferences: &[&str] = if weapon.class == "weapon_propanetank" {
+                // CPropaneTank::TranslateViewmodelActivity maps the held
+                // idle to ACT_VM_IDLE_GASCAN, not the physics model's idle.
+                &["ACT_VM_IDLE_GASCAN", "propane_idle", "idle"]
+            } else {
+                &["a_idle_1", "idle", "a_idle", "idle1"]
+            };
+            let pose = scene.pose_weapon_viewmodel(root, weapon, preferences);
             if let Ok(pose) = pose {
                 let arms_path = session.survivor.arms();
-                let arms = arms_path.as_str();
-                let mut assets = SourceAssets::new(root, vec![])?;
-                let mut draws = crate::studio::load(&mut assets, arms, 0, 0)?;
-                crate::studio::pose::apply(&mut assets, arms, &mut draws, &pose, true)?;
-                // Load arm materials once, then share the weapon's posed draws.
-                scene.add_models(root, &[arms.into()])?;
-                scene
-                    .models
-                    .get_mut(&(weapon.view_model.clone(), 0, 0))
-                    .unwrap()
-                    .extend(draws);
+                scene.merge_weapon_view_arms(root, weapon, &arms_path, &pose)?;
             } else if let Err(e) = pose {
                 eprintln!("Viewmodel {}: {e}", weapon.class);
                 weapon.view_model.clear();
@@ -1329,7 +1320,28 @@ pub fn run(root: &Path, path: &Path, capture: Option<String>, verify: bool) -> i
     // A command aimed at an object a map release already removed must not
     // close the game (Bevy's default panics). Log it and carry on.
     app.set_error_handler(bevy::ecs::error::warn);
+    // Opt-in, parity-neutral scheduler/render experiments. The normal game
+    // keeps Bevy's current defaults until a matched benchmark justifies a change.
+    let profile_args: Vec<String> = std::env::args().collect();
+    if profile_args.iter().any(|a| a == "--profile-direct-draws") {
+        app.world_mut().register_required_components::<Camera3d, bevy::render::view::NoIndirectDrawing>();
+    }
+    let mut task_pool = bevy::app::TaskPoolOptions::default();
+    if let Some(workers) = profile_args.windows(2)
+        .find(|a| a[0] == "--profile-compute-threads")
+        .and_then(|a| a[1].parse::<usize>().ok())
+        .filter(|n| *n > 0 && *n <= std::thread::available_parallelism().map_or(1, |n| n.get()))
+    {
+        task_pool.io.min_threads = 1;
+        task_pool.io.max_threads = 1;
+        task_pool.async_compute.min_threads = 1;
+        task_pool.async_compute.max_threads = 1;
+        task_pool.compute.min_threads = workers;
+        task_pool.compute.max_threads = workers;
+        println!("Performance experiment: {workers} compute threads, one IO and one async thread");
+    }
     let plugins = DefaultPlugins
+        .set(bevy::app::TaskPoolPlugin { task_pool_options: task_pool })
         .set(crate::viewer::render_plugin())
         .set(AssetPlugin {
             // iOS: relative to the app bundle (Bevy's base path is the
@@ -2184,8 +2196,8 @@ fn initialize(
             }
         }
     }
-    let (path, transform) = weapon_display(&rules.pistol);
-    if let Some(draws) = models.0.get(&(path.into(), 0, 0)) {
+    let (_, transform) = weapon_display(&rules.pistol);
+    if let Some(draws) = models.0.get(&crate::scene::weapon_display_key(&rules.pistol)) {
         let weapon = commands
             .spawn((
                 transform,
@@ -3127,8 +3139,8 @@ fn sync_weapon(
         return;
     }
     let weapon = rules.weapons.get(class).unwrap_or(&rules.pistol);
-    let (path, transform) = weapon_display(weapon);
-    if let Some(draws) = models.0.get(&(path.into(), 0, 0)) {
+    let (_, transform) = weapon_display(weapon);
+    if let Some(draws) = models.0.get(&crate::scene::weapon_display_key(weapon)) {
         let root = commands
             .spawn((
                 transform,
@@ -5162,7 +5174,23 @@ fn survivor_spacing(me: usize, at: Vec3, others: &[(usize, Vec3)]) -> Vec3 {
     }
     push
 }
-/// Horizontal move that takes a bot out of any teammate hull it overlaps.
+// Source AvoidPlayers: only actual AABB overlap triggers a lateral movement
+// command. Human movement has priority over bots, but is not a physical impulse
+// on them. sb_pushscale defaults to 1; the 500u/s separation is bounded by maxspeed.
+fn human_avoidance_wish(at: Vec3, human: Vec3, human_height: f32, velocity: Vec3, aim: Vec3, max_speed: f32) -> Vec3 {
+    let delta = human + Vec3::Y * (human_height * 0.5) - (at + Vec3::Y * (HEIGHT * 0.5));
+    let width = 2. * RADIUS;
+    if delta.x.abs() >= width || delta.z.abs() >= width || human.y >= at.y + HEIGHT || at.y >= human.y + human_height {
+        return Vec3::ZERO;
+    }
+    let strength = (1. - delta.length() / (width * 2_f32.sqrt())).clamp(0., 1.) * 500. * UNIT;
+    let flat = Vec3::new(velocity.x, 0., velocity.z);
+    let heading = if flat.length_squared() > 0.1 * UNIT * UNIT { flat } else { aim };
+    let side = Vec3::Y.cross(heading).normalize_or_zero();
+    let direction = if delta.dot(side) < 0. { side } else { -side };
+    direction * strength.min(max_speed)
+}
+/// Horizontal move that takes a bot out of any bot teammate hull it overlaps.
 fn survivor_overlap(me: usize, at: Vec3, others: &[(usize, Vec3)]) -> Option<Vec3> {
     let mut push = Vec3::ZERO;
     for (key, p) in others {
@@ -5976,7 +6004,9 @@ fn squad_ai(
         // teammate's way: steer off anyone inside SURVIVOR_SPACING, and step
         // aside while idle instead of standing inside them.
         let player_solid = !s.infected && !s.dead && !s.incap;
-        let others = survivor_obstacles(index, &positions, player_solid.then_some(body.feet));
+        // Bot/bot navigation spacing stays intact. Human overlap is a lateral
+        // input below, not a radial shove at 48u followed by teleporting out.
+        let others = survivor_obstacles(index, &positions, None);
         let crowd = survivor_spacing(index, member.position, &others);
         intent[index] = Vec3::ZERO;
         let wish = if wish.length_squared() > 1e-6 {
@@ -6044,6 +6074,17 @@ fn squad_ai(
         if member.position != bot_velocity[index].1 {
             bot_velocity[index].0 = Vec3::ZERO;
         }
+        let wish = if player_solid && !member.state.incap && member.revive_time <= 0. {
+            let max_speed = bot_move_speed(&member.state, bot_wade, s.walk_flag, member.position.distance(body.feet));
+            let avoidance = human_avoidance_wish(
+                member.position, body.feet, if body.crouched { DUCK_HEIGHT } else { HEIGHT },
+                bot_velocity[index].0, member.aim, max_speed,
+            );
+            let support = member.position + avoidance.normalize_or_zero() * 20. * UNIT;
+            if avoidance != Vec3::ZERO && c.grounded(support, HEIGHT) {
+                (wish + avoidance).clamp_length_max(max_speed)
+            } else { wish }
+        } else { wish };
         let capped = backing_walk(wish, member.aim, bot_velocity[index].0);
         // Capture the gait the bot asked for, before acceleration or collision
         // changes its speed. Keep the preceding gait while slowing to a stop.
@@ -6075,7 +6116,10 @@ fn squad_ai(
         if member.state.common_hit_speed < 1. {
             member.state.recover_common_ground_speed(c.grounded(member.position, HEIGHT), dt);
         }
-        // Never end a step inside a teammate's hull.
+        // Recovery is not movement: do not store its displacement as momentum,
+        // even when the correction happens to oppose the requested velocity.
+        let walked = member.position;
+        // Never end a step inside another bot teammate's hull.
         if let Some(push) = survivor_overlap(index, member.position, &others) {
             if !(grounded && bot_lethal_drop_ahead(&c, member.position, push, 1.)) {
                 member.position = c.walk(member.position, push, HEIGHT, grounded);
@@ -6083,7 +6127,7 @@ fn squad_ai(
         }
         // Keep what collision actually allowed, so walls absorb velocity.
         if dt > 0. {
-            let moved = (member.position - before) * Vec3::new(1., 0., 1.) / dt;
+            let moved = (walked - before) * Vec3::new(1., 0., 1.) / dt;
             bot_velocity[index].0 = if moved.length() > velocity.length() + 0.01 { velocity } else { moved };
         }
         bot_velocity[index].1 = member.position;
@@ -9497,6 +9541,23 @@ mod tests {
             for _ in 0..120 {app.world_mut().run_system_once(move_player).unwrap();}
             assert_eq!(app.world().resource::<Match>().health,100.,"ordinary jump {hz}");
         }
+    }
+    #[test]
+    fn bot_human_overlap_only_adds_lateral_movement_input() {
+        let speed = 220. * UNIT;
+        let at = Vec3::ZERO;
+        // Mere proximity is not a physical push.
+        assert_eq!(human_avoidance_wish(at, Vec3::X * 40. * UNIT, HEIGHT, Vec3::ZERO, Vec3::X, speed), Vec3::ZERO);
+        // Head-on, choose a side instead of being pushed straight backwards.
+        let away = human_avoidance_wish(at, Vec3::X * 10. * UNIT, HEIGHT, Vec3::ZERO, Vec3::X, speed);
+        assert!(away.x.abs() < 1e-6 && away.z.abs() > 0. && away.length() <= speed + 1e-6);
+        // Moving bot sidesteps away from the side occupied by the human.
+        let side = human_avoidance_wish(at, Vec3::Z * 25. * UNIT, HEIGHT, Vec3::X, Vec3::X, speed);
+        assert!(side.z < 0. && side.x.abs() < 1e-6);
+        assert_eq!(human_avoidance_wish(at, Vec3::Y * HEIGHT * 2., HEIGHT, Vec3::ZERO, Vec3::X, speed), Vec3::ZERO);
+        // The command is accelerated by regular movement, never a position snap.
+        let v = crate::player_movement::horizontal(Vec3::ZERO, away, away.length(), true, 1. / 60.);
+        assert!(v.length() < away.length());
     }
     #[test]
     fn survivor_bots_keep_out_of_each_others_hulls() {

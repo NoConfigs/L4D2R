@@ -31,6 +31,63 @@ pub enum Label {
 }
 #[derive(Component)]
 pub struct HintIcon;
+#[derive(Component)]
+pub struct HintRoot;
+
+// The native locator presents for 2.25s, travels to its subject over 1.75s,
+// fades over .3s and pulses for the first second. Keep state outside map logic
+// because this is presentation only and must not change simulation timing.
+#[derive(Default)]
+pub struct HintMotion {
+    lesson: Option<(String, String, String)>,
+    age: f32,
+    alpha: f32,
+    position: Vec2,
+}
+impl HintMotion {
+    fn advance(&mut self, next: Option<(String, String, String)>, dt: f32, hide: bool) {
+        if hide { *self = Self::default(); return; }
+        if let Some(next) = next {
+            if self.lesson.as_ref() != Some(&next) {
+                self.lesson = Some(next);
+                self.age = 0.;
+                self.alpha = 0.;
+            }
+            self.age += dt;
+            self.alpha = (self.alpha + dt / 0.3).min(1.);
+        } else {
+            self.alpha = (self.alpha - dt / 0.3).max(0.);
+            if self.alpha == 0. { self.lesson = None; }
+        }
+    }
+}
+fn locator_position(age: f32, target: Option<Vec2>) -> Vec2 {
+    let center = Vec2::new(0.32, 0.57);
+    let travel = ((age - 2.25) / 1.75).clamp(0., 1.);
+    center.lerp(target.unwrap_or(center), travel * travel)
+}
+fn locator_target(camera: &Camera, pose: &Transform, point: Vec3) -> Option<(Vec2, bool)> {
+    let size = camera.logical_viewport_size()?;
+    if size.x <= 0. || size.y <= 0. { return None; }
+    let uv = camera.world_to_viewport(&GlobalTransform::from(*pose), point)
+        .ok().map(|p| p / size).filter(|p| p.is_finite());
+    let (uv, on_screen) = if let Some(uv) = uv {
+        (uv, uv.x >= 0. && uv.x <= 1. && uv.y >= 0. && uv.y <= 1.)
+    } else {
+        let delta = pose.rotation.inverse() * (point - pose.translation);
+        let d = Vec2::new(delta.x, -delta.y).normalize_or_zero();
+        (Vec2::splat(0.5) + if d == Vec2::ZERO { Vec2::X } else { d } * 0.6, false)
+    };
+    Some((uv.clamp(Vec2::new(0.05, 0.12), Vec2::new(0.60, 0.82)), on_screen))
+}
+fn locator_scale(age: f32, mode: i32) -> f32 {
+    let frequency = if age < 1. { 1. } else { match mode { 1 => 1., 2 => 2., 3 => 4., _ => 0. } };
+    1. + 0.75 * (age * std::f32::consts::PI * frequency).sin().abs()
+}
+fn locator_alpha(age: f32, mode: i32) -> f32 {
+    let hz = match mode { 1=>3., 2=>7., 3=>10., _=>0. };
+    if hz == 0. { 1. } else { 0.5 + 0.5 * (age * hz).sin().abs() }
+}
 #[derive(Resource, Default)]
 pub struct NativeHints {
     strings: HashMap<String, String>,
@@ -1087,6 +1144,7 @@ pub fn setup(
                 ..default()
             },
             BackgroundColor(Color::NONE),
+            HintRoot,
         ))
         .id();
     commands.spawn((
@@ -1329,10 +1387,17 @@ pub fn update(
     squad: Res<Squad>,
     handles: Res<HudImages>,
     hints: Res<NativeHints>,
-    logic: Option<Res<crate::l4d2r_cinematic::MapLogic>>,
-    camera: Query<&Transform, With<crate::viewer::GameCamera>>,
+    (logic, camera, pickups): (Option<Res<crate::l4d2r_cinematic::MapLogic>>,
+        Query<(&Transform, Option<&Camera>), With<crate::viewer::GameCamera>>,
+        Query<(&crate::game::Pickup, Option<&crate::loot::PickupMapEntity>), Without<crate::game::Taken>>),
+    (mut hint_motion, hint_time, mut hint_roots): (
+        Local<HintMotion>, Option<Res<Time>>,
+        Query<&mut Node, (With<HintRoot>, Without<PrimaryIcon>, Without<HealthFill>,
+            Without<InventoryIcon>, Without<WeaponPanel>)>,
+    ),
+
     mut hint_icons: Query<
-        &mut ImageNode,
+        (&mut ImageNode, Option<&mut UiTransform>),
         (With<HintIcon>, Without<PrimaryIcon>, Without<HealthFill>),
     >,
     mut primary: Query<
@@ -1420,18 +1485,45 @@ pub fn update(
         );
     }
     let mut lesson = None;
+    let mut anchor = None;
+    let mut pulse = 0;
+    let mut alpha_mode = 0;
+    let mut tint = Color::WHITE;
+    let camera_view = camera.iter().next();
     // Hints give way to the progress bar (healing, defibrillating, reviving,
     // deploying), which sits in the same place on screen.
     let progress_bar = crate::progress_bar::content(&s, &squad, |_| String::new()).is_some();
-    if !s.infected
-        && !s.paused
-        && !s.dead
-        && !s.incap
-        && !progress_bar
-        && !logic.as_ref().is_some_and(|l| l.active)
-    {
+    let hide_hint = s.infected || s.paused || s.dead || s.incap || progress_bar
+        || logic.as_ref().is_some_and(|l| l.active);
+    if !hide_hint {
         if let Some((id, _)) = logic.as_ref().and_then(|l| l.hud_hint) {
-            let e = &logic.as_ref().unwrap().world.ents[id];
+            let logic = logic.as_ref().unwrap();
+            let e = &logic.world.ents[id];
+            let static_hint = e.me.classname == "env_hudhint" || e.me.kv_i32("hint_static") == Some(1);
+            pulse = e.me.kv_i32("hint_pulseoption").unwrap_or(0);
+            alpha_mode = e.me.kv_i32("hint_alphaoption").unwrap_or(0);
+            if let Some(rgb) = e.me.kv("hint_color") {
+                let values: Vec<u8> = rgb.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                if values.len() >= 3 { tint = Color::srgb_u8(values[0], values[1], values[2]); }
+            }
+            let mut offscreen = false;
+            let mut in_range = true;
+            if !static_hint {
+                if let Some((target_id, _)) = e.me.kv("hint_target").and_then(|name|
+                    logic.world.ents.iter().enumerate().find(|(_, target)| target.alive && target.me.targetname == name)) {
+                    let world = logic.world.world_matrix(target_id).transform_point3(l4d2r_math::Vec3::ZERO);
+                    let mut point = Vec3::from_array(crate::binary::source_position(world.to_array()));
+                    point.y += e.me.kv_f32("hint_icon_offset").unwrap_or(0.) * crate::collision::UNIT;
+                    if let Some((pose, Some(cam))) = camera_view {
+                        in_range = e.me.kv_f32("hint_range").is_none_or(|r| r <= 0. || point.distance(pose.translation) <= r * crate::collision::UNIT);
+                        if let Some((uv, visible)) = locator_target(cam, pose, point) {
+                            anchor = Some(uv);
+                            offscreen = !visible;
+                        }
+                    }
+                }
+            }
+            if in_range && !(offscreen && e.me.kv_i32("hint_nooffscreen") == Some(1)) {
             lesson = Some((
                 hints.caption(
                     e.me.kv("hint_caption")
@@ -1439,11 +1531,12 @@ pub fn update(
                         .unwrap_or(""),
                 ),
                 NativeHints::binding(e.me.kv("hint_binding").unwrap_or("")).to_owned(),
-                match e.me.kv("hint_icon_onscreen").unwrap_or("icon_tip") {
+                match e.me.kv(if offscreen { "hint_icon_offscreen" } else { "hint_icon_onscreen" }).unwrap_or("icon_tip") {
                     "use_binding" => "icon_key_generic".into(),
                     icon => icon.to_lowercase(),
                 },
             ));
+            }
         } else if s.slot == 4 && s.medkit && s.action <= 0. {
             // The instructor hint gives way to the progress bar while healing.
             lesson = Some((
@@ -1454,7 +1547,8 @@ pub fn update(
         } else if rules
             .weapons
             .get(&s.gun().class)
-            .is_some_and(|w| !w.melee() && s.gun().ammo as f32 <= w.clip as f32 * 0.4)
+            .is_some_and(|w| !w.melee() && w.clip > 0 && s.gun().ammo as f32 <= w.clip as f32 * 0.4
+                && (w.infinite() || s.gun().reserve > 0))
             && s.reload <= 0.
         {
             lesson = Some((
@@ -1468,7 +1562,7 @@ pub fn update(
                 "4".into(),
                 "icon_key_generic".into(),
             ));
-        } else if !s.hint.is_empty() {
+        } else if s.hint.contains("Pick up ") {
             let item = s
                 .hint
                 .split("Pick up ")
@@ -1477,6 +1571,23 @@ pub fn update(
                 .replace("weapon_melee_", "")
                 .replace("weapon_", "")
                 .replace('_', " ");
+            if let Some((pose, Some(cam))) = camera_view {
+                anchor = pickups.iter().filter(|(p, b)| crate::loot::pickup_active(*b, logic.as_deref()) &&
+                    item == match p.class.as_str() {
+                        "upgrade_laser_sight" => "laser sight".into(),
+                        "upgrade_ammo_incendiary" => "incendiary rounds".into(),
+                        "upgrade_ammo_explosive" => "explosive rounds".into(),
+                        "weapon_upgradepack_incendiary" => "incendiary ammo pack".into(),
+                        "weapon_upgradepack_explosive" => "explosive ammo pack".into(),
+                        _ => p.class.trim_start_matches("weapon_").replace('_', " "),
+                    })
+                    .filter_map(|(p, b)| {
+                        let point = crate::loot::current_pickup_center(p, b, logic.as_deref()) + Vec3::Y * 0.12;
+                        crate::game::pickup_aim_score(pose.translation, pose.forward().as_vec3(), point)
+                            .map(|score| (score, point))
+                    }).max_by(|a,b| a.0.total_cmp(&b.0))
+                    .and_then(|(_,p)| locator_target(cam, pose, p)).map(|(uv,_)|uv);
+            }
             lesson = Some((
                 format!(
                     "{} {}",
@@ -1486,17 +1597,15 @@ pub fn update(
                 "E".into(),
                 "icon_key_generic".into(),
             ));
-        } else if let (Some(logic), Some(camera)) = (logic.as_ref(), camera.iter().next()) {
+        } else if let (Some(logic), Some((camera, cam))) = (logic.as_ref(), camera_view) {
             let eye = camera.translation;
             let direction = camera.forward().as_vec3();
-            if logic.world.ents.iter().enumerate().any(|(id, e)| {
-                matches!(e.kind, l4d2r_game_core::entities::Kind::Door(_))
-                    && e.alive
-                    && logic
-                        .bounds(id)
-                        .and_then(|(lo, hi)| crate::ray_box(eye, direction, lo, hi))
-                        .is_some_and(|d| d < 2.44)
-            }) {
+            if let Some((distance, _)) = logic.world.ents.iter().enumerate().filter_map(|(id, e)| {
+                if !matches!(e.kind, l4d2r_game_core::entities::Kind::Door(_)) || !e.alive { return None; }
+                let (lo, hi) = logic.bounds(id)?;
+                crate::ray_box(eye, direction, lo, hi).filter(|d| *d < 2.44).map(|d| (d, id))
+            }).min_by(|a,b| a.0.total_cmp(&b.0)) {
+                anchor = cam.and_then(|cam| locator_target(cam, camera, eye + direction * distance)).map(|(uv,_)|uv);
                 lesson = Some((
                     hints.caption("#L4D_Instructor_explain_use_door"),
                     "E".into(),
@@ -1505,15 +1614,24 @@ pub fn update(
             }
         }
     }
-    for mut icon in &mut hint_icons {
+    let active_lesson = lesson.is_some();
+    let dt = hint_time.as_ref().map_or(1. / 60., |t| t.delta_secs().min(0.1));
+    hint_motion.advance(lesson, dt, hide_hint);
+    if active_lesson { hint_motion.position = locator_position(hint_motion.age, anchor); }
+    let alpha = hint_motion.alpha * locator_alpha(hint_motion.age, alpha_mode);
+    let scale = locator_scale(hint_motion.age, pulse);
+    for mut node in &mut hint_roots {
+        set_field(&mut node, |v| &mut v.left, percent(hint_motion.position.x * 100.));
+        set_field(&mut node, |v| &mut v.top, percent(hint_motion.position.y * 100.));
+        set_field(&mut node, |v| &mut v.display, if hint_motion.lesson.is_some() { Display::Flex } else { Display::None });
+    }
+    let lesson = hint_motion.lesson.as_ref();
+    for (mut icon, transform) in &mut hint_icons {
+        if let Some(mut transform) = transform { transform.scale = Vec2::splat(scale); }
         set_field(
             &mut icon,
             |v| &mut v.color,
-            if lesson.is_some() {
-                Color::WHITE
-            } else {
-                Color::NONE
-            },
+            Color::WHITE.with_alpha(alpha),
         );
         if let Some((_, _, name)) = &lesson {
             set_field(
@@ -1530,6 +1648,8 @@ pub fn update(
     for (label, mut text, font, text_color) in &mut labels {
         if let Some(mut color) = text_color {
             match label {
+                Label::Instructor => color.set_if_neq(TextColor(tint.with_alpha(alpha))),
+                Label::HintBinding => color.set_if_neq(TextColor(Color::BLACK.with_alpha(alpha))),
                 Label::Ammo => color.set_if_neq(TextColor(selected_color(panel_selected))),
                 Label::Reserve => color.set_if_neq(TextColor(if panel_selected {
                     Color::srgb(93. / 255., 142. / 255., 32. / 255.)
@@ -2113,6 +2233,31 @@ pub fn death_presentation(
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+    #[test]
+    fn locator_hint_fades_and_restarts_on_new_lesson() {
+        let mut m = HintMotion::default();
+        let a = ("reload".into(),"R".into(),"icon_key_generic".into());
+        m.advance(Some(a),0.15,false);
+        assert!((m.alpha-0.5).abs()<0.001);
+        m.advance(None,0.075,false);
+        assert!((m.alpha-0.25).abs()<0.001 && m.lesson.is_some());
+        m.advance(None,0.3,false);
+        assert!(m.lesson.is_none());
+        m.advance(Some(("heal".into(),"4".into(),"icon_tip".into())),0.15,false);
+        assert!((m.age-0.15).abs()<0.001);
+        m.advance(None,0.01,true);
+        assert!(m.lesson.is_none());
+    }
+    #[test]
+    fn locator_hint_moves_from_presentation_to_subject_and_pulses() {
+        let target = Vec2::new(0.5,0.2);
+        assert_eq!(locator_position(2.25,Some(target)), Vec2::new(0.32,0.57));
+        assert!(locator_position(4.,Some(target)).distance(target) < 0.0001);
+        assert!(locator_position(3.,Some(target)).y < 0.57);
+        assert!((locator_scale(0.5,0)-1.75).abs()<0.001);
+        assert_eq!(locator_scale(2.,0),1.);
+        assert_eq!(locator_alpha(2.,0),1.);
+    }
     #[test]
     fn health_number_uses_the_retail_tier_colours() {
         let pistol = crate::game_state::tests_weapon();

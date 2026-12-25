@@ -543,15 +543,18 @@ fn sync(
                 {
                     return None;
                 }
+                // Physical carryables move with their live physics body;
+                // their initial Pickup origin is only the spawn transform.
+                let origin = crate::loot::current_pickup_center(pickup, binding, Some(&logic));
                 pickup_glow_score(
                     eye,
                     forward,
-                    pickup.origin,
+                    origin,
                     settings.get("glow_use_tolerance", 0.85).clamp(0., 1.),
                     legacy,
                     || {
                         traces += 1;
-                        let target = pickup.origin + Vec3::Y * 0.12;
+                        let target = origin + Vec3::Y * 0.12;
                         // Items inside a prop (a health cabinet's pills) ignore
                         // that prop, like the use trace (game::interact): the
                         // cabinet's collision encloses them, so they never glowed.
@@ -608,72 +611,83 @@ fn sync(
     let highlighted = if enabled && !state.infected && !state.dead {
         map_highlights(&logic, eye)
     } else { Default::default() };
-    for (entity, binding) in &map_draws {
-        if !highlighted.contains(&binding.0) {
-            continue;
-        }
-        let Some(e) = logic.world.ents.get(binding.0) else {
-            continue;
-        };
-        let tint =
-            e.me.kv("glowcolor")
-                .and_then(|v| {
-                    let rgb: Vec<f32> = v
-                        .split_whitespace()
-                        .filter_map(|s| s.parse().ok())
-                        .collect();
-                    (rgb.len() == 3 && rgb.iter().any(|v| *v > 0.))
-                        .then(|| Color::srgb(rgb[0] / 255., rgb[1] / 255., rgb[2] / 255.))
+    // Most gameplay frames have no authored highlight or focused object.
+    // No source discovery is needed then, but existing mask draws still go
+    // through the cleanup and visibility update below.
+    static LEGACY_ENUMERATION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enumerate_all = *LEGACY_ENUMERATION.get_or_init(|| std::env::args().any(|a| a == "--profile-legacy-glow-enumeration"));
+    if !highlighted.is_empty() || enumerate_all {
+        for (entity, binding) in &map_draws {
+            if !highlighted.contains(&binding.0) {
+                continue;
+            }
+            let Some(e) = logic.world.ents.get(binding.0) else {
+                continue;
+            };
+            let tint =
+                e.me.kv("glowcolor")
+                    .and_then(|v| {
+                        let rgb: Vec<f32> = v
+                            .split_whitespace()
+                            .filter_map(|s| s.parse().ok())
+                            .collect();
+                        (rgb.len() == 3 && rgb.iter().any(|v| *v > 0.))
+                            .then(|| Color::srgb(rgb[0] / 255., rgb[1] / 255., rgb[2] / 255.))
+                    })
+                    .unwrap_or_else(|| settings.color("cl_glow_item"));
+            active.insert(entity);
+            let handle = pass
+                .materials
+                .entry(entity)
+                .or_insert_with(|| {
+                    materials.add(StandardMaterial {
+                        base_color: tint,
+                        unlit: true,
+                        alpha_mode: AlphaMode::Blend,
+                        ..default()
+                    })
                 })
-                .unwrap_or_else(|| settings.color("cl_glow_item"));
-        active.insert(entity);
-        let handle = pass
-            .materials
-            .entry(entity)
-            .or_insert_with(|| {
-                materials.add(StandardMaterial {
-                    base_color: tint,
-                    unlit: true,
-                    alpha_mode: AlphaMode::Blend,
-                    ..default()
-                })
-            })
-            .clone();
-        if let Some(mut m) = materials.get_mut(&handle) {
-            m.base_color = tint;
+                .clone();
+            if let Some(mut m) = materials.get_mut(&handle) {
+                if m.base_color != tint {
+                    m.base_color = tint;
+                }
+            }
         }
     }
-    let existing = draws
-        .iter()
-        .map(|(_, g, _, _, _)| (g.source, g.actor))
-        .collect::<HashMap<_, _>>();
-    for (source, mesh, parent, skin, owner) in &sources {
-        let Some(actor) = active
-            .contains(&source)
-            .then_some(source)
-            .or_else(|| owner.map(|o| o.0))
-            .or_else(|| parent.map(|p| p.parent()))
-        else {
-            continue;
-        };
-        if !active.contains(&actor)
-            || !pass.materials.contains_key(&actor)
-            || existing.contains_key(&source)
-        {
-            continue;
-        }
-        let mut entity = commands.spawn((
-            Mesh3d(mesh.0.clone()),
-            MeshMaterial3d(pass.materials[&actor].clone()),
-            Transform::default(),
-            Visibility::Inherited,
-            RenderLayers::layer(3),
-            NoFrustumCulling,
-            bevy::light::NotShadowCaster,
-            GlowDraw { source, actor },
-        ));
-        if let Some(skin) = skin {
-            entity.insert(skin.clone());
+    if !active.is_empty() || enumerate_all {
+        let existing = draws
+            .iter()
+            .map(|(_, g, _, _, _)| (g.source, g.actor))
+            .collect::<HashMap<_, _>>();
+        for (source, mesh, parent, skin, owner) in &sources {
+            let Some(actor) = active
+                .contains(&source)
+                .then_some(source)
+                .or_else(|| owner.map(|o| o.0))
+                .or_else(|| parent.map(|p| p.parent()))
+            else {
+                continue;
+            };
+            if !active.contains(&actor)
+                || !pass.materials.contains_key(&actor)
+                || existing.contains_key(&source)
+            {
+                continue;
+            }
+            let mut entity = commands.spawn((
+                Mesh3d(mesh.0.clone()),
+                MeshMaterial3d(pass.materials[&actor].clone()),
+                Transform::default(),
+                Visibility::Inherited,
+                RenderLayers::layer(3),
+                NoFrustumCulling,
+                bevy::light::NotShadowCaster,
+                GlowDraw { source, actor },
+            ));
+            if let Some(skin) = skin {
+                entity.insert(skin.clone());
+            }
         }
     }
     for (entity, g, mut mesh, mut visible, current_skin) in &mut draws {

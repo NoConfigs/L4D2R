@@ -1327,16 +1327,16 @@ impl Collision {
                     break;
                 }
             }
-            if self.movement_team == 3 && !movement_clear(feet) {
-                // Common spawn clearance is inset from the walking hull. At
-                // a vertical rail/post, lifting cannot clear that shallow
-                // lateral overlap. Recover outward by at most two Source
-                // units, only to a clear hull with floor support. This cannot
-                // transfer the hull across a rail or through a solid wall.
-                'recover: for quarter in 1..=8 {
+            if !movement_clear(feet) {
+                // Source CheckStuck checks lateral offsets for players as well as
+                // infected. A tilted support or vertical player clip can
+                // leave the full hull touching even when the inset hull is
+                // clear. Keep the correction shallow and floor-supported;
+                // retain the solid wall rather than disabling the collider.
+                'recover: for distance in [0.125, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.] {
                     for (x, z) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.),
                         (-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
-                        let offset = Vec3::new(x, 0., z).normalize() * (quarter as f32 * 0.25 * UNIT);
+                        let offset = Vec3::new(x, 0., z).normalize() * (distance * UNIT);
                         let candidate = feet + offset;
                         if movement_clear(candidate) && self.grounded(candidate, height) {
                             feet = candidate;
@@ -2078,6 +2078,52 @@ mod tests {
             let (next, _) = c.walk_velocity(feet, Vec3::X * 3., 1. / 30., height, false);
             assert_eq!(next, feet, "recovery must not cross more than step height");
         }
+    }
+    #[test]
+    fn survivor_can_back_away_from_shallow_lateral_overlap_without_crossing_barrier() {
+        let mut c = Collision::test_solid_floor();
+        c.test_add_box(Vec3::new(0., 0., -4.), Vec3::new(0.5, 3., 4.));
+        for height in [HEIGHT, DUCK_HEIGHT] {
+            let embedded = Vec3::new(-RADIUS + 0.125 * UNIT, 0.001, 0.);
+            let (next, _) = c.walk_velocity(embedded, Vec3::NEG_X * 3., 1. / 30., height, false);
+            assert!(next.x < -RADIUS - 0.09, "shallow side overlap froze movement: {next:?}");
+            assert!(c.clear_hull(next, height));
+            let deep = Vec3::new(-RADIUS + 6. * UNIT, 0.001, 0.);
+            let (blocked, _) = c.walk_velocity(deep, Vec3::NEG_X * 3., 1. / 30., height, false);
+            assert_eq!(blocked.xz(), deep.xz(), "do not teleport through deep wall overlap");
+            assert!((blocked.y - deep.y).abs() < 1e-6, "deep overlap recovery must not move vertically");
+            let (stopped, _) = c.walk_velocity(Vec3::new(-1., 0.001, 0.),
+                Vec3::X * 10., 0.2, height, true);
+            assert!(stopped.x < -RADIUS, "normal sweep must still stop at the barrier");
+        }
+    }
+    #[test]
+    fn streets_concrete_barrier_playerclip_does_not_permanently_trap_a_survivor() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        if !root.exists() { return; }
+        let path = root.join("left4dead2/maps/c1m2_streets.bsp");
+        let logic = crate::l4d2r_cinematic::MapLogic::load(root, &path, true).unwrap();
+        let mut collision = Collision::load(&path).unwrap();
+        collision.enable_l4d2r(root, &logic).unwrap();
+        let reported = Vec3::from_array(crate::binary::source_position([-4450.4, 1294.2, 127.6]));
+        // The reported survivor hull is within rounding error of the
+        // authored angled playerclip face alongside concrete barriers.
+        let outward = Vec3::new(-0.9682773, 0., -0.249878).normalize();
+        let safe = collision.snap_ground(reported + outward * UNIT + Vec3::Y * (4. * UNIT), HEIGHT);
+        let embedded = safe - outward * (1.25 * UNIT);
+        let extents = Vec3::new(RADIUS, HEIGHT * 0.5, RADIUS);
+        let overlaps = |feet: Vec3| {
+            let center = feet + Vec3::Y * (HEIGHT * 0.5);
+            collision.trace(center, center, extents).start_solid
+        };
+        assert!(!overlaps(safe), "sidewalk must be clear outside the clip");
+        assert!(overlaps(embedded), "expected shallow overlap at reported coordinate");
+        let (next, _) = collision.walk_velocity(embedded, outward * 3., 1. / 30., HEIGHT, false);
+        assert!((next - embedded).dot(outward) > 0.05, "unable to back away from clip: {next:?}");
+        assert!(!overlaps(next), "recovered hull still overlaps the clip");
+        let center = safe + Vec3::Y * (HEIGHT * 0.5);
+        let crossing = collision.trace(center, center - outward * (100. * UNIT), extents);
+        assert!(!crossing.start_solid && crossing.fraction < 0.1, "authored barrier must still block movement");
     }
     #[test]
     fn repeated_owned_collision_snapshots_preserve_activity_motion_and_owner_filtering() {

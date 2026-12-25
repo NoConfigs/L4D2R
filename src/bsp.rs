@@ -954,13 +954,12 @@ fn oriented_triangle(
 pub const OVERLAY_UV: [f32; 2] = [0., 0.];
 /// Lift off the wall (Source units) so the overlay does not z-fight it.
 const OVERLAY_LIFT: f32 = 0.1;
-/// Compiled info_overlay quads (lump 45, doverlay_t: 352 bytes) as world
-/// surfaces: posters, signs, graffiti and stains were not drawn at all. The
-/// quad is origin + x U + y V (U packed in the UV points' z, V = normal x U),
-/// textured over the U/V ranges and lit through its first target face's
-/// lightmap projection, so it lights exactly like the wall under it.
-/// Not reproduced: clipping to the target faces (a quad wrapping an outside
-/// corner overhangs it) and overlays on displacements (skipped).
+/// Compiled info_overlays as fragments clipped and lit independently on
+/// every listed surface. In Source (engine/overlay.cpp), displacement
+/// fragments are clipped in the undisplaced face's plane, then mapped onto
+/// the actual terrain triangles; each fragment uses its own lightmap page.
+type OverlayVertex = ([f32; 3], [f32; 2], [f32; 2]);
+
 fn overlays(
     b: &[u8],
     faces: &[u8],
@@ -970,7 +969,6 @@ fn overlays(
     visibility: &crate::visibility::Data,
 ) -> io::Result<Vec<Surface>> {
     let data = lump(b, 45)?;
-    // One draw per (material, visibility clusters), like world faces.
     let mut out: BTreeMap<(String, Vec<u16>), Surface> = BTreeMap::new();
     for o in data.chunks_exact(352) {
         let tex = short(o, 4)? as i16;
@@ -978,67 +976,33 @@ fn overlays(
         if tex < 0 || count == 0 {
             continue;
         }
-        let first = word(o, 8)? as usize;
-        let Ok(face) = record(faces, first, 56) else { continue };
-        let on_displacement = short(face, 12)? as i16 >= 0;
         let points: Vec<[f32; 3]> = (0..4).map(|i| binary::vec3(o, 280 + i * 12)).collect::<io::Result<_>>()?;
         let origin = binary::vec3(o, 328)?;
         let n = binary::vec3(o, 340)?;
         let u = [points[0][2], points[1][2], points[2][2]];
-        // vbsp stores whether V is N x U or its negation in the fourth UV
-        // point's z (1: flipped). Ignoring it mirrored those overlays
-        // (c4m2's saferoom checkpoint stencil).
         let flip = if points[3][2] != 0. { -1. } else { 1. };
         let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]].map(|x| x * flip);
         if u.iter().chain(&v).chain(&n).any(|x| !x.is_finite()) || u == [0.; 3] {
             continue;
         }
-        let corners: Vec<[f32; 3]> = points
-            .iter()
-            .map(|p| std::array::from_fn(|i| origin[i] + p[0] * u[i] + p[1] * v[i] + n[i] * OVERLAY_LIFT))
-            .collect();
+        let corners: [[f32; 2]; 4] = std::array::from_fn(|i| [points[i][0], points[i][1]]);
         let (fu, fv) = ([binary::f32_at(o, 264)?, binary::f32_at(o, 268)?], [binary::f32_at(o, 272)?, binary::f32_at(o, 276)?]);
         let tex_uv = [[fu[0], fv[0]], [fu[0], fv[1]], [fu[1], fv[1]], [fu[1], fv[0]]];
-        let targets: Vec<usize> = (0..count.min(64))
-            .map(|i| word(o, 8 + i * 4).map(|v| v as usize))
-            .collect::<io::Result<_>>()?;
-        // A corner takes the lightmap of the listed face whose luxel extent
-        // holds it: the first listed face can be a thin strip (c1m3's Gibbs
-        // posters list a 15x2-luxel brick strip first, and sampling outside
-        // it read neighbouring atlas tiles, so the posters glowed). Failing
-        // that, the first face with a lightmap, clamped into its own tile.
-        let light_uv = |p: [f32; 3]| -> io::Result<[f32; 2]> {
-            let mut fallback = None;
-            for &id in &targets {
-                let (Ok(f), Some(&[x, y, _, _])) = (record(faces, id, 56), tiles.get(&id)) else { continue };
-                let Ok(info) = record(texinfo, short(f, 10)? as usize, 72) else { continue };
-                let l = project(info, 32, p)?;
-                let st = [l[0] - word(f, 28)? as i32 as f32, l[1] - word(f, 32)? as i32 as f32];
-                let size = [word(f, 36)? as i32 as f32, word(f, 40)? as i32 as f32];
-                let inside = (0..2).all(|i| st[i] >= -0.5 && st[i] <= size[i] + 0.5);
-                let uv = |st: [f32; 2]| [(st[0] + x as f32 + 0.5) / atlas[0], (st[1] + y as f32 + 0.5) / atlas[1]];
-                if inside {
-                    return Ok(uv(st));
-                }
-                fallback.get_or_insert(uv([st[0].clamp(0., size[0]), st[1].clamp(0., size[1])]));
-            }
-            Ok(fallback.unwrap_or([0.5 / atlas[0], 0.5 / atlas[1]]))
-        };
         let (material, _) = texture(b, record(texinfo, tex as usize, 72)?)?;
-        let clusters = visibility.clusters_for_face(first);
-        if on_displacement {
-            // Terrain: an 8x8 grid over the quad dropped onto the target
-            // displacements along the overlay normal, lit through the hit
-            // triangle's displacement lightmap coordinates (c5m3 had 177 of
-            // 326 overlays on displacements).
-            let Some(draped) = displacement_overlay(b, faces, &targets, &corners, &tex_uv, n, tiles, atlas)? else {
+        for j in 0..count.min(64) {
+            let id = word(o, 8 + j * 4)? as usize;
+            let Some(fragments) = overlay_face_fragments(b, faces, texinfo, id, tiles, atlas, &corners, &tex_uv, origin, u, v, n)? else {
                 continue;
             };
+            if fragments.is_empty() {
+                continue;
+            }
+            let clusters = visibility.clusters_for_face(id);
             let surface = out.entry((material.clone(), clusters.clone())).or_insert_with(|| Surface {
                 clusters,
                 model: 0,
                 sky: false,
-                material,
+                material: material.clone(),
                 positions: vec![],
                 uv: vec![],
                 light_uv: vec![],
@@ -1047,48 +1011,10 @@ fn overlays(
                 texdata_size: OVERLAY_UV,
                 hull: true,
             });
-            for (p, uv, luv) in draped {
-                surface.positions.push(convert(p));
-                surface.uv.push(uv);
-                surface.light_uv.push(luv);
-                surface.blend.push(0.);
-            }
-            continue;
-        }
-        let surface = out.entry((material.clone(), clusters.clone())).or_insert_with(|| Surface {
-            clusters,
-            model: 0,
-            sky: false,
-            material,
-            positions: vec![],
-            uv: vec![],
-            light_uv: vec![],
-            blend: vec![],
-            bump: vec![],
-            texdata_size: OVERLAY_UV,
-            hull: true,
-        });
-        // Source clips an overlay into one fragment per target face, each
-        // lit through that face's own lightmap. Interpolating one quad's
-        // lightmap uv across several faces' atlas tiles drew stray luxel
-        // stripes (c1m1's ballroom burnt001 floor scorches came out as
-        // white streaks; retail draws them dark).
-        let fragments = overlay_fragments(b, faces, texinfo, &targets, tiles, atlas, &corners, &tex_uv, origin, u, v, n);
-        if let Some(fragments) = fragments.filter(|f| !f.is_empty()) {
             for (p, uv, luv) in fragments {
                 surface.positions.push(convert(p));
                 surface.uv.push(uv);
                 surface.light_uv.push(luv);
-                surface.blend.push(0.);
-            }
-            continue;
-        }
-        for tri in [[0, 1, 2], [0, 2, 3]] {
-            let triangle = oriented_triangle(tri.map(|i| (corners[i], corners[i], tex_uv[i])), n);
-            for (p, _, uv) in triangle {
-                surface.positions.push(convert(p));
-                surface.uv.push(uv);
-                surface.light_uv.push(light_uv(p)?);
                 surface.blend.push(0.);
             }
         }
@@ -1096,251 +1022,189 @@ fn overlays(
     Ok(out.into_values().collect())
 }
 
-/// An overlay's two quad triangles clipped to each flat target face, in the
-/// overlay plane (2D coordinates along `u` and `v`): (position, texture uv,
-/// lightmap uv) per vertex, three per triangle. None when a target can't be
-/// read, so the caller falls back to the unclipped quad.
+fn overlay_cross2(o: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn overlay_weights(t: [[f32; 2]; 3], q: [f32; 2], det: f32) -> [f32; 3] {
+    let b = overlay_cross2(t[0], q, t[2]) / det;
+    let c = overlay_cross2(t[0], t[1], q) / det;
+    [1. - b - c, b, c]
+}
+
+fn overlay_weighted<const N: usize>(points: [[f32; N]; 3], weights: [f32; 3]) -> [f32; N] {
+    std::array::from_fn(|i| (0..3).map(|j| points[j][i] * weights[j]).sum())
+}
+
+/// Clip one projected surface triangle against the overlay's two triangles.
+/// All generated vertices interpolate only one actual face triangle's
+/// position and light UV, never neighbouring atlas allocations.
+fn clip_overlay_triangle(
+    base: [[f32; 2]; 3],
+    actual: [[f32; 3]; 3],
+    light_uv: [[f32; 2]; 3],
+    corners: &[[f32; 2]; 4],
+    tex_uv: &[[f32; 2]; 4],
+    n: [f32; 3],
+    basis_flipped: bool,
+    out: &mut Vec<OverlayVertex>,
+) {
+    let det = overlay_cross2(base[0], base[1], base[2]);
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return;
+    }
+    // Keep the common large-map case cheap: most terrain triangles do not
+    // intersect the overlay's bounding rectangle at all.
+    if (0..2).any(|axis| {
+        let min = base.iter().map(|p| p[axis]).fold(f32::INFINITY, f32::min);
+        let max = base.iter().map(|p| p[axis]).fold(f32::NEG_INFINITY, f32::max);
+        let omin = corners.iter().map(|p| p[axis]).fold(f32::INFINITY, f32::min);
+        let omax = corners.iter().map(|p| p[axis]).fold(f32::NEG_INFINITY, f32::max);
+        max < omin || min > omax
+    }) {
+        return;
+    }
+    let mut clip_boundary = base;
+    if det < 0. {
+        clip_boundary.swap(1, 2);
+    }
+    for indices in [[0, 1, 2], [0, 2, 3]] {
+        let t = indices.map(|i| corners[i]);
+        let tex = indices.map(|i| tex_uv[i]);
+        let tdet = overlay_cross2(t[0], t[1], t[2]);
+        if tdet.abs() < 1e-6 {
+            continue;
+        }
+        let mut polygon = t.to_vec();
+        for edge in 0..3 {
+            let a = clip_boundary[edge];
+            let b = clip_boundary[(edge + 1) % 3];
+            let input = std::mem::take(&mut polygon);
+            for i in 0..input.len() {
+                let p = input[i];
+                let q = input[(i + 1) % input.len()];
+                let dp = overlay_cross2(a, b, p);
+                let dq = overlay_cross2(a, b, q);
+                let pi = dp >= -1e-4;
+                let qi = dq >= -1e-4;
+                if pi {
+                    polygon.push(p);
+                }
+                if pi != qi {
+                    let f = dp / (dp - dq);
+                    polygon.push([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f]);
+                }
+            }
+            if polygon.len() < 3 {
+                break;
+            }
+        }
+        for i in 1..polygon.len().saturating_sub(1) {
+            let mut tri = [polygon[0], polygon[i], polygon[i + 1]];
+            let area = overlay_cross2(tri[0], tri[1], tri[2]);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            // Match the base surface winding, even on displaced overhangs.
+            if (area < 0.) != basis_flipped {
+                tri.swap(1, 2);
+            }
+            for q in tri {
+                let weights = overlay_weights(base, q, det);
+                // A point infinitesimally outside the clipping epsilon must
+                // not sample beyond the border of its own lightmap tile.
+                let light_weights = weights.map(|w| w.clamp(0., 1.));
+                let sum: f32 = light_weights.iter().sum();
+                let luv = overlay_weighted(light_uv, light_weights.map(|w| w / sum));
+                let mut pos = overlay_weighted(actual, weights);
+                for axis in 0..3 {
+                    pos[axis] += n[axis] * OVERLAY_LIFT;
+                }
+                out.push((pos, overlay_weighted(tex, overlay_weights(t, q, tdet)), luv));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn overlay_fragments(
+fn overlay_face_fragments(
     b: &[u8],
     faces: &[u8],
     texinfo: &[u8],
-    targets: &[usize],
+    id: usize,
     tiles: &HashMap<usize, [usize; 4]>,
     atlas: [f32; 2],
-    corners: &[[f32; 3]],
+    corners: &[[f32; 2]; 4],
     tex_uv: &[[f32; 2]; 4],
     origin: [f32; 3],
     u: [f32; 3],
     v: [f32; 3],
     n: [f32; 3],
-) -> Option<Vec<([f32; 3], [f32; 2], [f32; 2])>> {
-    let (vertices, edges, surfedges) = (lump(b, 3).ok()?, lump(b, 12).ok()?, lump(b, 13).ok()?);
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+) -> io::Result<Option<Vec<OverlayVertex>>> {
+    let Ok(face) = record(faces, id, 56) else { return Ok(None) };
+    let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
     let to2 = |p: [f32; 3]| {
-        let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        let d = std::array::from_fn(|i| p[i] - origin[i]);
         [dot(d, u), dot(d, v)]
     };
-    let to3 = |q: [f32; 2]| -> [f32; 3] { std::array::from_fn(|i| origin[i] + q[0] * u[i] + q[1] * v[i] + n[i] * OVERLAY_LIFT) };
-    let cross2 = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-    let mut out = vec![];
-    for &id in targets {
-        let face = record(faces, id, 56).ok()?;
-        let &[x, y, _, _] = tiles.get(&id)?;
-        let start = word(face, 4).ok()? as usize;
-        let len = short(face, 8).ok()? as usize;
-        let mut poly: Vec<[f32; 2]> = vec![];
-        for i in 0..len {
-            let signed = word(record(surfedges, start + i, 4).ok()?, 0).ok()? as i32;
-            let edge = record(edges, signed.unsigned_abs() as usize, 4).ok()?;
-            let vertex = short(edge, if signed < 0 { 2 } else { 0 }).ok()? as usize;
-            poly.push(to2(binary::vec3(record(vertices, vertex, 12).ok()?, 0).ok()?));
-        }
-        if poly.len() < 3 {
-            continue;
-        }
-        let area: f32 = (0..poly.len()).map(|i| { let (a, b) = (poly[i], poly[(i + 1) % poly.len()]); a[0] * b[1] - b[0] * a[1] }).sum();
-        if area < 0. {
-            poly.reverse();
-        }
-        let info = record(texinfo, short(face, 10).ok()? as usize, 72).ok()?;
-        let (mins, size) = (
-            [word(face, 28).ok()? as i32 as f32, word(face, 32).ok()? as i32 as f32],
-            [word(face, 36).ok()? as i32 as f32, word(face, 40).ok()? as i32 as f32],
-        );
-        let light = |p: [f32; 3]| -> Option<[f32; 2]> {
-            let l = project(info, 32, p).ok()?;
-            let st = [(l[0] - mins[0]).clamp(0., size[0]), (l[1] - mins[1]).clamp(0., size[1])];
-            Some([(st[0] + x as f32 + 0.5) / atlas[0], (st[1] + y as f32 + 0.5) / atlas[1]])
-        };
-        for tri in [[0, 1, 2], [0, 2, 3]] {
-            let mut t: [[f32; 2]; 3] = tri.map(|i| to2(corners[i]));
-            let mut uvs = tri.map(|i| tex_uv[i]);
-            if cross2(t[0], t[1], t[2]) < 0. {
-                t.swap(1, 2);
-                uvs.swap(1, 2);
-            }
-            let det = cross2(t[0], t[1], t[2]);
-            if det.abs() < 1e-6 {
-                continue;
-            }
-            // Sutherland-Hodgman: the triangle clipped by each face edge.
-            let mut clip: Vec<[f32; 2]> = t.to_vec();
-            for i in 0..poly.len() {
-                let (a, bb) = (poly[i], poly[(i + 1) % poly.len()]);
-                let inside = |p: [f32; 2]| cross2(a, bb, p) >= -1e-4;
-                let input = std::mem::take(&mut clip);
-                for j in 0..input.len() {
-                    let (p, q) = (input[j], input[(j + 1) % input.len()]);
-                    let (pi, qi) = (inside(p), inside(q));
-                    if pi {
-                        clip.push(p);
-                    }
-                    if pi != qi {
-                        let (dp, dq) = (cross2(a, bb, p), cross2(a, bb, q));
-                        let k = dp / (dp - dq);
-                        clip.push([p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k]);
-                    }
-                }
-                if clip.len() < 3 {
-                    break;
-                }
-            }
-            if clip.len() < 3 {
-                continue;
-            }
-            let tex = |q: [f32; 2]| {
-                let w1 = cross2(t[0], q, t[2]) / det;
-                let w2 = cross2(t[0], t[1], q) / det;
-                let w0 = 1. - w1 - w2;
-                [0, 1].map(|k| uvs[0][k] * w0 + uvs[1][k] * w1 + uvs[2][k] * w2)
-            };
-            for k in 1..clip.len() - 1 {
-                let mut fan = [clip[0], clip[k], clip[k + 1]];
-                if cross2(fan[0], fan[1], fan[2]) < 0. {
-                    fan.swap(1, 2);
-                }
-                let tri3 = oriented_triangle(fan.map(|q| (to3(q), to3(q), tex(q))), n);
-                for (p, _, uv) in tri3 {
-                    out.push((p, uv, light(p)?));
-                }
-            }
-        }
-    }
-    Some(out)
-}
-/// The triangles of an overlay draped over its target displacements:
-/// (position, texture uv, lightmap uv) per vertex, three per triangle, or
-/// None when no grid point lands on them.
-#[allow(clippy::too_many_arguments)]
-fn displacement_overlay(
-    b: &[u8],
-    faces: &[u8],
-    targets: &[usize],
-    corners: &[[f32; 3]],
-    tex_uv: &[[f32; 2]; 4],
-    n: [f32; 3],
-    tiles: &HashMap<usize, [usize; 4]>,
-    atlas: [f32; 2],
-) -> io::Result<Option<Vec<([f32; 3], [f32; 2], [f32; 2])>>> {
-    const STEPS: usize = 8;
-    const REACH: f32 = 64.;
+    let basis_flipped = dot([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], n) < 0.;
     let (vertices, edges, surfedges) = (lump(b, 3)?, lump(b, 12)?, lump(b, 13)?);
-    // (corner positions, lightmap uv per corner) per displacement triangle.
-    let mut triangles: Vec<([[f32; 3]; 3], [[f32; 2]; 3])> = vec![];
-    for &id in targets {
-        let Ok(face) = record(faces, id, 56) else { continue };
-        let disp = short(face, 12)? as i16;
-        let Some(&[x, y, w, h]) = tiles.get(&id) else { continue };
-        if disp < 0 {
-            continue;
-        }
-        let start = word(face, 4)? as usize;
-        let len = short(face, 8)? as usize;
-        let mut polygon = vec![];
-        for i in 0..len {
-            let signed = word(record(surfedges, start + i, 4)?, 0)? as i32;
-            let edge = record(edges, signed.unsigned_abs() as usize, 4)?;
-            let vertex = short(edge, if signed < 0 { 2 } else { 0 })? as usize;
-            polygon.push(binary::vec3(record(vertices, vertex, 12)?, 0)?);
-        }
-        let Ok(((cells, grid), _)) =
-            displacement_grid_alpha(record(lump(b, 26)?, disp as usize, 176)?, lump(b, 33)?, &polygon)
-        else {
-            continue;
+    let start = word(face, 4)? as usize;
+    let len = short(face, 8)? as usize;
+    let mut polygon = vec![];
+    for i in 0..len {
+        let signed = word(record(surfedges, start + i, 4)?, 0)? as i32;
+        let edge = record(edges, signed.unsigned_abs() as usize, 4)?;
+        let vertex = short(edge, if signed < 0 { 2 } else { 0 })? as usize;
+        polygon.push(binary::vec3(record(vertices, vertex, 12)?, 0)?);
+    }
+    if polygon.len() < 3 {
+        return Ok(None);
+    }
+    let mut out = vec![];
+    let disp = short(face, 12)? as i16;
+    if disp >= 0 {
+        let Ok(((cells, grid), _)) = displacement_grid_alpha(record(lump(b, 26)?, disp as usize, 176)?, lump(b, 33)?, &polygon) else {
+            return Ok(None);
         };
-        let luv = |g: [f32; 2]| {
-            [
-                (g[0] * (w - 1) as f32 + x as f32 + 0.5) / atlas[0],
-                (g[1] * (h - 1) as f32 + y as f32 + 0.5) / atlas[1],
-            ]
+        let light = |g: [f32; 2]| {
+            tiles.get(&id).map_or([0.5 / atlas[0], 0.5 / atlas[1]], |&[x, y, w, h]| [
+                (g[0] * w.saturating_sub(1) as f32 + x as f32 + 0.5) / atlas[0],
+                (g[1] * h.saturating_sub(1) as f32 + y as f32 + 0.5) / atlas[1],
+            ])
         };
+        // Match the alternating diagonals of the actual world mesh.
         for gy in 0..cells {
             for gx in 0..cells {
                 let a = gy * (cells + 1) + gx;
                 let d = a + cells + 1;
-                for t in [[a, d, a + 1], [d, d + 1, a + 1]] {
-                    triangles.push((t.map(|i| grid[i].0), t.map(|i| luv(grid[i].2))));
+                let indices = if (gx + gy) % 2 == 0 {
+                    [[a, d, a + 1], [d, d + 1, a + 1]]
+                } else {
+                    [[a, d, d + 1], [a, d + 1, a + 1]]
+                };
+                for t in indices {
+                    clip_overlay_triangle(t.map(|i| to2(grid[i].1)), t.map(|i| grid[i].0), t.map(|i| light(grid[i].2)), corners, tex_uv, n, basis_flipped, &mut out);
                 }
             }
         }
-    }
-    if triangles.is_empty() {
-        return Ok(None);
-    }
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross = |a: [f32; 3], b: [f32; 3]| {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    };
-    let down = [-n[0], -n[1], -n[2]];
-    // Drop a point onto the nearest displacement triangle along -normal.
-    let drop = |p: [f32; 3]| -> Option<([f32; 3], [f32; 2])> {
-        let origin = [p[0] + n[0] * REACH, p[1] + n[1] * REACH, p[2] + n[2] * REACH];
-        let mut best: Option<(f32, [f32; 3], [f32; 2])> = None;
-        for (tri, luv) in &triangles {
-            let (e1, e2) = (sub(tri[1], tri[0]), sub(tri[2], tri[0]));
-            let pv = cross(down, e2);
-            let det = dot(e1, pv);
-            if det.abs() < 1e-6 {
-                continue;
-            }
-            let tv = sub(origin, tri[0]);
-            let u = dot(tv, pv) / det;
-            let qv = cross(tv, e1);
-            let v = dot(down, qv) / det;
-            if !(-1e-4..=1. + 1e-4).contains(&u) || v < -1e-4 || u + v > 1. + 1e-4 {
-                continue;
-            }
-            let t = dot(e2, qv) / det;
-            if !(0. ..=2. * REACH).contains(&t) || best.is_some_and(|(bt, _, _)| bt <= t) {
-                continue;
-            }
-            let w0 = 1. - u - v;
-            let hit = std::array::from_fn(|i| origin[i] + down[i] * t + n[i] * OVERLAY_LIFT);
-            let l = [
-                w0 * luv[0][0] + u * luv[1][0] + v * luv[2][0],
-                w0 * luv[0][1] + u * luv[1][1] + v * luv[2][1],
-            ];
-            best = Some((t, hit, l));
-        }
-        best.map(|(_, p, l)| (p, l))
-    };
-    let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
-    // Corners 0-1-2-3 are (U0,V0) (U0,V1) (U1,V1) (U1,V0): s runs 0->3, t 0->1.
-    let point = |s: f32, t: f32| {
-        let p = lerp3(lerp3(corners[0], corners[3], s), lerp3(corners[1], corners[2], s), t);
-        let uv = lerp2(lerp2(tex_uv[0], tex_uv[3], s), lerp2(tex_uv[1], tex_uv[2], s), t);
-        (drop(p), uv)
-    };
-    let mut grid = vec![];
-    for j in 0..=STEPS {
-        for i in 0..=STEPS {
-            grid.push(point(i as f32 / STEPS as f32, j as f32 / STEPS as f32));
+    } else {
+        let info = record(texinfo, short(face, 10)? as usize, 72)?;
+        let mins = [word(face, 28)? as i32 as f32, word(face, 32)? as i32 as f32];
+        let light = |p: [f32; 3]| -> io::Result<[f32; 2]> {
+            let Some(&[x, y, w, h]) = tiles.get(&id) else { return Ok([0.5 / atlas[0], 0.5 / atlas[1]]) };
+            let l = project(info, 32, p)?;
+            Ok([
+                ((l[0] - mins[0]).clamp(0., w.saturating_sub(1) as f32) + x as f32 + 0.5) / atlas[0],
+                ((l[1] - mins[1]).clamp(0., h.saturating_sub(1) as f32) + y as f32 + 0.5) / atlas[1],
+            ])
+        };
+        for i in 1..polygon.len()-1 {
+            let tri = [polygon[0], polygon[i], polygon[i+1]];
+            clip_overlay_triangle(tri.map(to2), tri, [light(tri[0])?, light(tri[1])?, light(tri[2])?], corners, tex_uv, n, basis_flipped, &mut out);
         }
     }
-    let mut out = vec![];
-    for j in 0..STEPS {
-        for i in 0..STEPS {
-            let a = j * (STEPS + 1) + i;
-            for tri in [[a, a + STEPS + 1, a + 1], [a + STEPS + 1, a + STEPS + 2, a + 1]] {
-                let vs: Vec<([f32; 3], [f32; 2], [f32; 2])> = tri
-                    .iter()
-                    .filter_map(|&k| grid[k].0.map(|(p, l)| (p, grid[k].1, l)))
-                    .collect();
-                if vs.len() != 3 {
-                    continue;
-                }
-                let triangle = oriented_triangle([0, 1, 2].map(|k| (vs[k].0, vs[k].0, vs[k].1)), n);
-                for (p, _, uv) in triangle {
-                    let l = vs.iter().find(|v| v.0 == p).map_or(vs[0].2, |v| v.2);
-                    out.push((p, uv, l));
-                }
-            }
-        }
-    }
-    Ok((!out.is_empty()).then_some(out))
+    Ok(Some(out))
 }
 pub fn parse(b: &[u8]) -> io::Result<World> {
     if b.get(..4) != Some(b"VBSP") || word(b, 4)? != 21 || b.len() < 1036 {
@@ -1802,6 +1666,74 @@ pub fn parse(b: &[u8]) -> io::Result<World> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_clips_to_each_triangle_and_never_crosses_lightmap_tiles() {
+        let corners = [[0., 0.], [0., 1.], [2., 1.], [2., 0.]];
+        let tex = [[0., 0.], [0., 1.], [1., 1.], [1., 0.]];
+        let mut out = vec![];
+        // Two adjoining base quads on different lightmap allocations,
+        // draped on sloping terrain. A single overlay spans their seam.
+        for side in 0..2 {
+            let x = side as f32;
+            let base = [[x, 0.], [x, 1.], [x+1., 1.], [x+1., 0.]];
+            let pos = base.map(|p| [p[0], p[1], p[0] * 2.]);
+            let offset = if side == 0 { 0.1 } else { 0.8 };
+            let luv = [[offset, 0.1], [offset, 0.2], [offset+0.1, 0.2], [offset+0.1, 0.1]];
+            for t in [[0,1,2],[0,2,3]] {
+                clip_overlay_triangle(t.map(|i| base[i]), t.map(|i| pos[i]), t.map(|i| luv[i]), &corners, &tex, [0.,0.,1.], false, &mut out);
+            }
+        }
+        assert!(!out.is_empty());
+        let mut seen = [false; 2];
+        let mut covered = 0.;
+        for tri in out.chunks_exact(3) {
+            let left = tri[0].2[0] < 0.5;
+            seen[!left as usize] = true;
+            assert!(tri.iter().all(|v| (v.2[0] < 0.5) == left), "triangle crosses unrelated atlas islands");
+            for (p, uv, _) in tri {
+                assert!((p[2] - 2. * p[0] - OVERLAY_LIFT).abs() < 1e-5);
+                assert!((uv[0] - p[0] / 2.).abs() < 1e-5);
+            }
+            covered += overlay_cross2([tri[0].0[0],tri[0].0[1]], [tri[1].0[0],tri[1].0[1]], [tri[2].0[0],tri[2].0[1]]) * 0.5;
+        }
+        assert!(seen.into_iter().all(|v| v));
+        assert!((covered - 2.).abs() < 1e-5, "exact coverage {covered}");
+    }
+
+    #[test]
+    fn streets_trash_overlay_fragments_use_their_own_displacement_lightmaps() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        let path = root.join("left4dead2/maps/c1m2_streets.bsp");
+        if !path.exists() { return; }
+        let b = std::fs::read(path).unwrap();
+        let faces = lump(&b, 58).unwrap();
+        let texinfo = lump(&b, 6).unwrap();
+        let data = lump(&b, 45).unwrap();
+        let overlay = data.chunks_exact(352).find(|o| {
+            binary::vec3(o, 328).is_ok_and(|p| (p[0]+4312.63).abs() < 1. && (p[1]-1707.09).abs() < 1.)
+        }).expect("known Streets trash overlay");
+        let points: Vec<_> = (0..4).map(|i| binary::vec3(overlay, 280+i*12).unwrap()).collect();
+        let origin = binary::vec3(overlay, 328).unwrap();
+        let n = binary::vec3(overlay, 340).unwrap();
+        let u = [points[0][2], points[1][2], points[2][2]];
+        let flip = if points[3][2] != 0. { -1. } else { 1. };
+        let v = [n[1]*u[2]-n[2]*u[1], n[2]*u[0]-n[0]*u[2], n[0]*u[1]-n[1]*u[0]].map(|x|x*flip);
+        let corners = std::array::from_fn(|i|[points[i][0],points[i][1]]);
+        let tex = [[0.,0.],[0.,1.],[1.,1.],[1.,0.]];
+        let ids = [word(overlay,8).unwrap() as usize, word(overlay,12).unwrap() as usize];
+        assert_eq!(ids,[5473,5483]);
+        let tiles = HashMap::from([(ids[0],[10,10,44,120]),(ids[1],[800,800,10,72])]);
+        for id in ids {
+            let frags = overlay_face_fragments(&b, faces, texinfo, id, &tiles, [1024.,1024.], &corners, &tex, origin,u,v,n).unwrap().unwrap();
+            assert!(!frags.is_empty(),"the trash overlay covers both listed displacement faces");
+            let [x,y,w,h] = tiles[&id];
+            assert!(frags.iter().all(|f| {
+                let u = f.2[0]*1024.-x as f32;
+                let v = f.2[1]*1024.-y as f32;
+                u >= 0.499 && u <= w as f32 - 0.499 && v >= 0.499 && v <= h as f32 - 0.499
+            }),"overlay clipped and lit using only face {id}");
+        }
+    }
     /// c1m1's two skybox smoke columns sit in the 3D skybox area and are
     /// drawn through the sky camera; ordinary map effects are not.
     #[test]

@@ -163,12 +163,32 @@ pub fn prepare(world: &mut EntityWorld) {
         }
     }
 }
+// Retail gameplay presentation: the virtual pipe bomb's siren begins on spawn
+// and progressively accelerates. Use absolute simulation deadlines so fixed
+// update rounding never accumulates into a slower cadence.
+#[derive(Default)]
+struct PipeBeepClock {
+    count: u32,
+    next: f64,
+}
+impl PipeBeepClock {
+    fn due(&mut self, age: f32) -> bool {
+        if age + 0.0001 >= PIPE_FUSE || f64::from(age) + 0.0001 < self.next {
+            return false;
+        }
+        self.count += 1;
+        self.next += (0.5 - f64::from(self.count) * 0.025).max(0.1);
+        true
+    }
+}
+const PIPE_FUSE: f32 = 6.;
+
 #[derive(Component)]
 pub struct Projectile {
     pub kind: Kind,
     pub velocity: Vec3,
     pub age: f32,
-    beep: f32,
+    beep: PipeBeepClock,
     upgrade: Option<crate::upgrades::Kind>,
     trail: Option<usize>,
 }
@@ -295,7 +315,7 @@ pub fn controls(
                         kind,
                         velocity: forward * (750. * UNIT) + Vec3::Y * (200. * UNIT) + body.velocity,
                         age: 0.,
-                        beep: 0.,
+                        beep: PipeBeepClock::default(),
                         upgrade: None,
                         trail: None,
                     },
@@ -364,7 +384,7 @@ pub(crate) fn launch_grenade(
                     + right * variance(serial))
                     * UNIT,
                 age: 0.,
-                beep: 0.,
+                beep: PipeBeepClock::default(),
                 upgrade,
                 trail: None,
             },
@@ -657,6 +677,7 @@ pub fn tick(
         shot.age += dt;
         let mut position = transform.translation;
         let mut velocity = shot.velocity;
+        let incoming_motion = velocity.length_squared() >= 0.35_f32.powi(2);
         let touched = flight(
             &collision,
             &mut position,
@@ -673,16 +694,20 @@ pub fn tick(
             .find(|(_, t, _)| (t.translation + Vec3::Y).distance(position) < 0.65)
             .map(|(id, _, _)| id);
         let impact = if shot.kind == Kind::Pipe {
-            shot.age >= 6.
+            shot.age + 0.0001 >= PIPE_FUSE
         } else {
             touched || victim.is_some() || shot.age >= 12.
         };
         if shot.kind == Kind::Pipe && !impact {
             data.pipes.push(position);
-            shot.beep -= dt;
-            if shot.beep <= 0. {
+            // The existing flight approximation reports ground contact even
+            // while resting. Avoid repeated bounce audio for settled objects.
+            if touched && incoming_motion {
+                sounds.play("PipeBomb.Bounce", Some(position));
+            }
+            let age = shot.age;
+            if shot.beep.due(age) {
                 sounds.play("PipeBomb.TimerBeep", Some(position));
-                shot.beep = if shot.age > 4.5 { 0.15 } else { 0.6 };
             }
         }
         if !impact {
@@ -1007,6 +1032,27 @@ pub fn tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pipe_beeps_accelerate_until_fuse_and_never_drift() {
+        let expected = [0., 0.475, 0.925, 1.35, 1.75, 2.125, 2.475, 2.8,
+            3.1, 3.375, 3.625, 3.85, 4.05, 4.225, 4.375, 4.5, 4.6];
+        for rate in [30, 60, 120] {
+            let mut clock = PipeBeepClock::default();
+            let mut heard = Vec::new();
+            for tick in 0..=rate * 6 {
+                let age = tick as f32 / rate as f32;
+                if clock.due(age) {
+                    heard.push(age);
+                }
+            }
+            assert_eq!(heard.len(), 30);
+            for (actual, expected) in heard.iter().zip(expected) {
+                assert!((*actual - expected).abs() <= 1. / rate as f32 + 0.0001);
+            }
+            assert!((heard[29] - 5.9).abs() <= 1. / rate as f32 + 0.0001);
+            assert!(!clock.due(6.));
+        }
+    }
     #[test]
     fn roadcrew_ignores_pipe_but_jimmy_ignores_all_bile_attraction() {
         let mut data = Projectiles::default();

@@ -147,6 +147,11 @@ pub fn sync_doors(logic: &mut crate::l4d2r_cinematic::MapLogic) -> bool {
                 if let Some(value) = value { *destination = value; }
             }
         }
+        // One physics break cue per transition, not per fragment or skipped
+        // damage stage. The map event is consumed by the normal sound queue.
+        logic.world.events.push(l4d2r_game_core::entities::EntEvent::DoorSound {
+            ent: id, output: "DamageStage".into(),
+        });
         profile.current = next;
         let model = &profile.stages[next.unwrap()];
         logic.world.ents[id].me.mdl = Some(model.path.clone());
@@ -334,6 +339,35 @@ impl ModelDamage {
     }
 }
 
+// A breakable rotating door uses PhysBreakSound on its VPhysics material,
+// not the brush func_breakable material enum (Breakable.Crate is a crate).
+fn surface_break_definitions(assets: &mut SourceAssets) -> BTreeMap<String, kv::Block> {
+    let mut result = BTreeMap::<String, kv::Block>::new();
+    if let Ok(manifest) = assets.read("scripts/surfaceproperties_manifest.txt") {
+        let tokens = kv::tokens(&String::from_utf8_lossy(&manifest));
+        for entry in tokens.windows(2).filter(|p| p[0].eq_ignore_ascii_case("file")) {
+            if let Ok(bytes) = assets.read(&entry[1]) {
+                for (name, data) in kv::blocks(&String::from_utf8_lossy(&bytes)).children {
+                    result.entry(name).or_default().values.extend(data.values);
+                }
+            }
+        }
+    }
+    result
+}
+fn door_break_sound(surface: &str, definitions: &BTreeMap<String, kv::Block>) -> String {
+    // CalcDoorSounds falls back to wood if the door model has no valid skin.
+    let mut key = surface.to_ascii_lowercase();
+    if !definitions.contains_key(&key) { key = "wood".into(); }
+    for _ in 0..16 {
+        let Some(def) = definitions.get(&key) else { break };
+        if let Some(sound) = def.values.get("break") { return sound.clone(); }
+        let Some(base) = def.values.get("base") else { return String::new(); };
+        key = base.to_ascii_lowercase();
+    }
+    if definitions.is_empty() { "Wood.Break".into() } else { String::new() }
+}
+
 pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld)
     -> (HashMap<usize, Durability>, PropBases) {
     let root = assets
@@ -347,6 +381,7 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld)
         .map(|b| &b.children)
         .cloned()
         .unwrap_or_default();
+    let door_surfaces = surface_break_definitions(assets);
     let empty = ModelDamage::default();
     let mut models: HashMap<String, Option<(kv::Block, ModelDamage)>> = HashMap::new();
     let mut result = HashMap::new();
@@ -397,7 +432,10 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld)
         if matches!(entity.kind, Kind::Door(_)) && !damageable_door {
             continue;
         }
-        let Some(durability) = profile.durability(entity, surface) else { continue };
+        let Some(mut durability) = profile.durability(entity, surface) else { continue };
+        if matches!(entity.kind, Kind::Door(_)) {
+            durability.sound = door_break_sound(surface.unwrap_or("wood"), &door_surfaces);
+        }
         let health = durability.health;
         if !matches!(entity.kind, Kind::Door(_)) {
             entity.kind = Kind::Breakable { health };
@@ -412,6 +450,37 @@ pub fn configure(assets: &mut SourceAssets, world: &mut EntityWorld)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_door_damage_stage_emits_one_physics_sound_event() {
+        let root = std::path::Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2");
+        if !root.exists() { return; }
+        let mut logic = crate::l4d2r_cinematic::MapLogic::load(
+            root, &root.join("left4dead2/maps/c1m1_hotel.bsp"), false).unwrap();
+        let id = logic.world.ents.iter().position(|e| e.me.kv("hammerid") == Some("330642")).unwrap();
+        logic.world.events.clear();
+        logic.world.damage_entity(id, 601., l4d2r_game_core::entities::DamageKind::Bullet);
+        assert!(sync_doors(&mut logic));
+        // Repeated synchronisation in the same tick may not replay the sound.
+        assert!(!sync_doors(&mut logic));
+        let count = logic.world.events.iter().filter(|e| matches!(e,
+            l4d2r_game_core::entities::EntEvent::DoorSound { ent, output }
+            if *ent == id && output == "DamageStage")).count();
+        assert_eq!(count, 1);
+        assert!(!logic.world.durability[&id].sound.starts_with("Breakable."));
+    }
+    #[test]
+    fn rotating_door_uses_inherited_physics_surface_break_sound() {
+        let definitions = kv::blocks(r#"
+            "wood" { "break" "Wood.Break" }
+            "wood_door" { "base" "wood" }
+            "metal" { "break" "Metal.Break" }
+            "silent" { "base" "wood" "break" "" }
+        "#).children;
+        assert_eq!(door_break_sound("WOOD_DOOR", &definitions), "Wood.Break");
+        assert_eq!(door_break_sound("metal", &definitions), "Metal.Break");
+        assert_eq!(door_break_sound("silent", &definitions), "");
+        assert_eq!(door_break_sound("unknown", &definitions), "Wood.Break");
+    }
     #[test]
     fn melee_interaction_uses_model_sibling_or_inherited_propdata_section() {
         let bases = kv::blocks(r#"

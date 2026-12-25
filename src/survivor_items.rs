@@ -258,6 +258,63 @@ pub fn update(
         state.medical_target = None;
     }
 }
+/// Active medical work reserves its patient. A local player's use takes
+/// priority, then the patient's own already-started heal, then a stable bot
+/// index (also resolves a duplicate action inherited from an older tick).
+/// None = no claimant; Some(None) = local player; Some(Some(i)) = bot i.
+fn heal_claim(player: &Match, squad: &Squad, patient: Option<usize>) -> Option<Option<usize>> {
+    let active = |m: &Match| m.action > 0. && m.medkit && !m.dead && !m.incap && !m.pinned;
+    if active(player)
+        && ((patient.is_none() && player.medical_kind == 1)
+            || (patient.is_some() && player.medical_kind == 2 && player.medical_target == patient))
+    {
+        return Some(None);
+    }
+    if let Some(j) = patient {
+        if squad.0.get(j).is_some_and(|b| active(&b.state) && b.state.medical_kind == 1) {
+            return Some(Some(j));
+        }
+    }
+    squad.0.iter().enumerate().find_map(|(i, b)| {
+        let m = &b.state;
+        (active(m)
+            && match patient {
+                None => m.medical_kind == 5,
+                Some(j) => m.medical_kind == 2 && m.medical_target == Some(j),
+            })
+            .then_some(Some(i))
+    })
+}
+fn bot_patient_valid(patient: &Match, human: bool) -> bool {
+    !patient.infected && !patient.dead && !patient.incap && !patient.pinned
+        && patient.health <= 70.
+        && !(human && patient.medkit && patient.slot == 4)
+}
+fn bot_can_start_heal(patient: &Match, human: bool) -> bool {
+    bot_patient_valid(patient, human) && (patient.health < 35. || patient.black_white)
+}
+/// Retail selects the closest viable kit carrier rather than letting every
+/// survivor use a kit on the same patient. Until NAV travel-distance parity
+/// is implemented use the existing clear, in-range contact check, so a
+/// blocked or fighting teammate cannot steal this reservation.
+fn nearest_guardian(
+    player: &Match,
+    squad: &Squad,
+    patient: Option<usize>,
+    at: Vec3,
+    mut reachable: impl FnMut(Vec3) -> bool,
+) -> Option<usize> {
+    squad.0.iter().enumerate()
+        .filter(|(i, b)| Some(*i) != patient
+            && !crate::game_state::remote(*i)
+            && !b.state.dead && !b.state.incap && !b.state.pinned
+            && b.state.medkit && !b.state.defibrillator && b.state.action <= 0.
+            && heal_claim(player, squad, Some(*i)).is_none()
+            && reachable(b.position))
+        .min_by(|a, b| a.1.position.distance_squared(at)
+            .total_cmp(&b.1.position.distance_squared(at)).then(a.0.cmp(&b.0)))
+        .map(|(i, _)| i)
+}
 pub fn bot_care(
     time: Res<Time<Fixed>>,
     mut state: ResMut<Match>,
@@ -279,6 +336,13 @@ pub fn bot_care(
     for index in 0..squad.0.len() {
         let member = &squad.0[index];
         if member.state.dead || member.state.incap || crate::game_state::remote(index) {
+            continue;
+        }
+        if member.state.pinned {
+            let m = &mut squad.0[index].state;
+            m.action = 0.;
+            m.medical_kind = 0;
+            m.medical_target = None;
             continue;
         }
         let danger = enemies
@@ -349,10 +413,18 @@ pub fn bot_care(
         if member.state.action <= 0. {
             let defib = member.state.defibrillator;
             let can_heal = member.state.medkit;
+            let can_receive = |patient: Option<usize>, at: Vec3| {
+                heal_claim(&state, &squad, patient).is_none()
+                    && nearest_guardian(&state, &squad, patient, at, |pos| {
+                        pos.distance(at) < 2.
+                            && collision.trace(pos + Vec3::Y, at + Vec3::Y * 0.4, Vec3::ZERO).fraction > 0.99
+                            && !enemies.iter().any(|(p, e)| e.health > 0. && p.translation.distance(pos) < 4.)
+                    }) == Some(index)
+            };
             let player_need = if defib {
                 state.dead
             } else {
-                can_heal && !state.dead && !state.incap && (state.health < 35. || state.black_white)
+                can_heal && bot_can_start_heal(&state, true) && can_receive(None, body.feet)
             };
             let player_clear = member.position.distance(body.feet) < 2.
                 && collision
@@ -381,14 +453,13 @@ pub fn bot_care(
                         && if defib {
                             m.state.dead
                         } else {
-                            can_heal
-                                && !m.state.dead
-                                && !m.state.incap
-                                && (m.state.health < 35. || m.state.black_white)
+                            can_heal && bot_can_start_heal(&m.state, false)
+                                && can_receive(Some(*j), m.position)
                         }
                 })
                 .map(|(j, _)| j);
-            let own = can_heal && (member.state.health < 35. || member.state.black_white);
+            let own = can_heal && bot_can_start_heal(&member.state, false)
+                && heal_claim(&state, &squad, Some(index)).is_none();
             let m = &mut squad.0[index].state;
             if player_need && player_clear {
                 begin(
@@ -409,13 +480,21 @@ pub fn bot_care(
             }
         }
         let current = &squad.0[index];
+        // Revalidate the reservation on every tick, before a kit can be
+        // consumed. Retail aborts if someone else is treating the patient,
+        // if the patient becomes healthy (>70 permanent HP), or is in trouble.
         let valid = match current.state.medical_kind {
+            1 => current.state.medkit && bot_patient_valid(&current.state, false)
+                && heal_claim(&state, &squad, Some(index)) == Some(Some(index)),
             2 | 3 => current
                 .state
                 .medical_target
                 .and_then(|i| squad.0.get(i))
                 .is_some_and(|m| {
-                    m.position.distance(current.position) < 2.
+                    (current.state.medical_kind == 3
+                        || (bot_patient_valid(&m.state, false)
+                            && heal_claim(&state, &squad, current.state.medical_target) == Some(Some(index))))
+                        && m.position.distance(current.position) < 2.
                         && collision
                             .trace(
                                 current.position + Vec3::Y,
@@ -426,7 +505,10 @@ pub fn bot_care(
                             > 0.99
                 }),
             5 | 6 => {
-                current.position.distance(body.feet) < 2.
+                (current.state.medical_kind == 6
+                    || (bot_patient_valid(&state, true)
+                        && heal_claim(&state, &squad, None) == Some(Some(index))))
+                    && current.position.distance(body.feet) < 2.
                     && collision
                         .trace(
                             current.position + Vec3::Y,
@@ -442,6 +524,7 @@ pub fn bot_care(
         if !valid {
             m.action = 0.;
             m.medical_kind = 0;
+            m.medical_target = None;
             continue;
         }
         if m.action <= 0. {
@@ -454,6 +537,7 @@ pub fn bot_care(
         let kind = m.medical_kind;
         let target = m.medical_target;
         m.medical_kind = 0;
+        m.medical_target = None;
         match kind {
             1 => m.heal(),
             5 => {
@@ -509,7 +593,8 @@ pub fn rescue_goal(state: &Match, player: Vec3, squad: &Squad, index: usize) -> 
         || m.state.medkit
             && !state.dead
             && !state.incap
-            && (state.health < 35. || state.black_white)
+            && bot_can_start_heal(state, true)
+            && heal_claim(state, squad, None).is_none_or(|claim| claim == Some(index))
     {
         return player;
     }
@@ -524,7 +609,8 @@ pub fn rescue_goal(state: &Match, player: Vec3, squad: &Squad, index: usize) -> 
                     || m.state.medkit
                         && !b.state.dead
                         && !b.state.incap
-                        && (b.state.health < 35. || b.state.black_white))
+                        && bot_can_start_heal(&b.state, false)
+                        && heal_claim(state, squad, Some(*i)).is_none_or(|claim| claim == Some(index)))
         })
         .min_by(|a, b| {
             a.1.position
@@ -607,6 +693,84 @@ mod pill_tests {
         // Not when the giver is much worse off (sb_toughness_buffer 15).
         squad.0[0].state.health = 20.;
         assert_eq!(pill_patient(&player, &squad, 0), None);
+    }
+
+    #[test]
+    fn medkit_patient_has_one_guardian_and_releases_on_cancel_or_heal() {
+        let mut player = bot(20., false).state;
+        let mut squad = Squad(vec![bot(100., false), bot(100., false), bot(100., false)]);
+        for b in &mut squad.0 { b.state.medkit = true; }
+        squad.0[0].position = Vec3::X * 1.5;
+        squad.0[1].position = Vec3::X * 0.5;
+        squad.0[2].position = Vec3::X;
+        assert_eq!(nearest_guardian(&player, &squad, None, Vec3::ZERO, |_| true), Some(1));
+        begin(&mut squad.0[1].state, 5, None, 5.);
+        assert_eq!(heal_claim(&player, &squad, None), Some(Some(1)));
+        // Existing stale duplicate from an older tick has a stable winner.
+        begin(&mut squad.0[2].state, 5, None, 5.);
+        assert_eq!(heal_claim(&player, &squad, None), Some(Some(1)));
+        squad.0[1].state.action = 0.;
+        assert_eq!(heal_claim(&player, &squad, None), Some(Some(2)));
+        squad.0[2].state.action = 0.;
+        assert_eq!(heal_claim(&player, &squad, None), None);
+        player.receive_heal();
+        assert!(!bot_patient_valid(&player, true));
+        assert!(squad.0.iter().all(|b| b.state.medkit));
+    }
+    #[test]
+    fn medkit_claim_includes_self_and_human_treatment() {
+        let mut player = bot(30., false).state;
+        let mut squad = Squad(vec![bot(30., false), bot(100., false)]);
+        for b in &mut squad.0 { b.state.medkit = true; }
+        begin(&mut squad.0[0].state, 1, None, 5.);
+        assert_eq!(heal_claim(&player, &squad, Some(0)), Some(Some(0)));
+        player.medkit = true;
+        begin(&mut player, 2, Some(0), 5.);
+        assert_eq!(heal_claim(&player, &squad, Some(0)), Some(None));
+        player.action = 0.;
+        player.slot = 4;
+        assert!(!bot_can_start_heal(&player, true));
+        player.slot = 2;
+        assert!(bot_can_start_heal(&player, true));
+        player.pinned = true;
+        assert!(!bot_can_start_heal(&player, true));
+    }
+    #[test]
+    fn bot_care_consumes_only_one_medkit_and_can_retarget_after_cancel() {
+        let mut player = bot(20., false).state;
+        player.medkit = false;
+        player.paused = false;
+        let mut squad = Squad(vec![bot(100., false), bot(100., false), bot(100., false)]);
+        for (i, b) in squad.0.iter_mut().enumerate() {
+            b.state.medkit = true;
+            b.position = Vec3::X * (1.5 - i as f32 * 0.5);
+        }
+        let mut app = App::new();
+        app.insert_resource(Time::<Fixed>::default())
+            .insert_resource(Collision::test_floor())
+            .insert_resource(player)
+            .insert_resource(squad)
+            .add_systems(FixedUpdate, bot_care);
+        app.world_mut().spawn(Body::at(Vec3::ZERO));
+        let tick = |app: &mut App| {
+            app.world_mut().resource_mut::<Time<Fixed>>()
+                .advance_by(std::time::Duration::from_secs(1));
+            app.world_mut().run_schedule(FixedUpdate);
+        };
+        tick(&mut app);
+        let squad = app.world().resource::<Squad>();
+        assert_eq!(squad.0.iter().filter(|b| b.state.medical_kind == 5).count(), 1);
+        assert_eq!(squad.0[2].state.medical_kind, 5);
+        // The closest bot loses contact: another bot can try without losing
+        // the first bot's kit.
+        app.world_mut().resource_mut::<Squad>().0[2].position = Vec3::X * 10.;
+        for _ in 0..8 { tick(&mut app); }
+        let squad = app.world().resource::<Squad>();
+        assert_eq!(squad.0.iter().filter(|b| !b.state.medkit).count(), 1);
+        assert!(squad.0[2].state.medkit);
+        assert!(!squad.0[1].state.medkit);
+        assert!(app.world().resource::<Match>().health > 70.);
+        assert!(squad.0.iter().all(|b| b.state.medical_kind != 5));
     }
 
     #[test]
