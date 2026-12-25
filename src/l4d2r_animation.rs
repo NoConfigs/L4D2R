@@ -615,6 +615,14 @@ fn common_playback_rate(speed: f32, ground_speed: f32, grounded: bool) -> f32 {
 }
 // Retail infected melee starts with MOTION_CONTROLLED_XY (InfectedAttack).
 // A residual chase/separation speed must not accelerate the authored swings.
+fn common_running_swing_timing(sk: &Skeleton, seed: u64) -> Option<(f32,f32)> {
+    let sequence = weighted_activity(sk, "ACT_TERROR_ATTACK", seed)?;
+    let duration = sk.anims().get(sk.sequence_anim(sequence)?)?.duration();
+    let event = sk.sequences()[sequence].events.iter()
+        .filter(|e| e.options.eq_ignore_ascii_case("AE_ATTACK_HIT"))
+        .min_by(|a,b| a.cycle.total_cmp(&b.cycle))?;
+    (duration > 0.).then_some((duration, duration * event.cycle))
+}
 fn common_motion_controlled_attack(activity: &str) -> bool {
     activity.starts_with("ACT_TERROR_ATTACK") || activity == "ACT_TERROR_REACH_THROUGH_DOOR"
 }
@@ -1632,6 +1640,10 @@ impl AnimationLibrary {
                     .clamp(0.1, if activity.contains("DIE") { 10. } else { 2. })
             })
     }
+    pub(crate) fn common_running_swing(&self, path: &str, seed: u64) -> Option<(f32, f32)> {
+        common_running_swing_timing(&self.models.get(path)?.skeleton, seed)
+    }
+
     pub fn reload_times(&self, path: &str) -> [f32; 3] {
         [
             self.duration(path, &["ACT_VM_RELOAD", "reload"]),
@@ -4611,6 +4623,12 @@ mod merge_tests {
                 "{activity}"
             );
         }
+        for seed in 0..64 {
+            let (duration, hit) = common_running_swing_timing(&sk, seed).expect("running swing event");
+            assert!(hit > 0. && hit < duration);
+        }
+        let low = weighted_activity(&sk, "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY", 17).expect("low continuous attack");
+        assert!(sk.sequences()[low].events.iter().any(|e| e.options.eq_ignore_ascii_case("AE_ATTACK_HIT")));
         let variants = (0..64)
             .filter_map(|seed| weighted_activity(&sk, "ACT_TERROR_RUN_INTENSE", seed))
             .collect::<std::collections::HashSet<_>>();
@@ -5833,7 +5851,9 @@ pub fn update(
                 // shamble, getting up, alert and acquire.
                 mind.activity
             } else if e.attack > 0. {
-                "ACT_TERROR_ATTACK_CONTINUOUSLY"
+                if melee_hits.as_ref().is_some_and(|m| m.common_attack_pose(entity).0) {
+                    "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY"
+                } else { "ACT_TERROR_ATTACK_CONTINUOUSLY" }
             } else if moving {
                 if crate::infected_population::Kind::model(&e.model)
                     == crate::infected_population::Kind::Mud
@@ -5845,6 +5865,21 @@ pub fn update(
             } else {
                 "ACT_TERROR_IDLE_ALERT"
             };
+            if common && e.health > 0. && e.reaction == 0 {
+                if let Some((serial, phase)) = melee_hits.as_ref().and_then(|m| m.common_attack_pose(entity).1) {
+                    layer_gestures = true;
+                    if serial != p.gesture_serial {
+                        let seed = entity.to_bits().wrapping_add(serial.wrapping_mul(7919));
+                        if let Some(seq) = weighted_activity(sk, "ACT_TERROR_ATTACK", seed) {
+                            p.gestures[GESTURE_ATTACK].restart(seq);
+                            // Joining the pose after a culled frame resumes the
+                            // fixed-tick swing instead of replaying its windup.
+                            p.gestures[GESTURE_ATTACK].cycle = phase;
+                        }
+                        p.gesture_serial = serial;
+                    }
+                }
+            }
             let event = if matches!(e.reaction, 1 | 2 | 3) {
                 e.reaction_serial != p.reaction_serial
             } else if activity == "ACT_TERROR_ATTACK_CONTINUOUSLY" {
@@ -6081,7 +6116,7 @@ pub fn update(
         }
         // A common's blows land on its melee clip's AE_ATTACK_HIT events.
         if let (Some(hits), true) = (melee_hits.as_mut(), common && enemy.is_some_and(|e| e.health > 0.)) {
-            if p.activity == "ACT_TERROR_ATTACK_CONTINUOUSLY" && p.clock > before {
+            if matches!(p.activity.as_str(), "ACT_TERROR_ATTACK_CONTINUOUSLY" | "ACT_TERROR_ATTACK_LOW_CONTINUOUSLY") && p.clock > before {
                 let s = &sk.sequences()[sequence];
                 let duration = sk.sequence_anim(sequence).map_or(1., |i| sk.anims()[i].duration().max(0.01));
                 let (first, last) = if s.looping() {

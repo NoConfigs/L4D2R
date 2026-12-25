@@ -42,6 +42,31 @@ const POUNCE_MAX_LOFT: f32 = 45.;
 /// z_pounce_damage every z_pounce_damage_interval.
 const POUNCE_DAMAGE: f32 = 5.;
 const POUNCE_DAMAGE_INTERVAL: f32 = 0.5;
+/// z_pounce_damage_delay: first shred is one second after attach.
+const POUNCE_DAMAGE_DELAY: f32 = 1.;
+fn pounce_initial_damage_clock() -> f32 {
+    POUNCE_DAMAGE_INTERVAL - POUNCE_DAMAGE_DELAY
+}
+fn hunter_reaches_contact(
+    c: &Collision, feet: Vec3, to: Vec3, f: f32, wall: f32, victim: Vec3, height: f32,
+) -> bool {
+    f <= wall + 1e-5 && super::hunter_open_contact(c, feet.lerp(to, f), victim, height)
+}
+#[test]
+fn ai_hunter_cannot_claim_victim_past_blocked_sweep_and_first_shred_is_delayed() {
+    let mut c = Collision::test_solid_floor();
+    let from = Vec3::NEG_X;
+    let victim = Vec3::X;
+    assert!(hunter_reaches_contact(&c, from, victim, 0.75, 1., victim, HEIGHT));
+    assert!(!hunter_reaches_contact(&c, from, victim, 0.75, 0.4, victim, HEIGHT));
+    c.test_add_box(Vec3::new(-0.1, 0., -1.), Vec3::new(0.1, HEIGHT, 1.));
+    assert!(!hunter_reaches_contact(&c, from, victim, 0.3, 1., victim, HEIGHT));
+    let mut clock = pounce_initial_damage_clock();
+    clock += 0.5;
+    assert!(clock < POUNCE_DAMAGE_INTERVAL);
+    clock += 0.5;
+    assert!(clock >= POUNCE_DAMAGE_INTERVAL);
+}
 /// smoker_tongue_delay (seconds of sight before the tongue fires).
 const TONGUE_DELAY: f32 = 1.5;
 /// z_vomit_range / z_vomit_interval / z_vomit_duration.
@@ -91,6 +116,15 @@ pub(crate) fn difficulty_index(d: crate::campaign_settings::Difficulty) -> u8 {
         Normal => 1,
         Advanced => 2,
         Expert => 3,
+    }
+}
+fn boomer_warning_delay(difficulty: crate::campaign_settings::Difficulty) -> f32 {
+    use crate::campaign_settings::Difficulty::*;
+    match difficulty {
+        Easy => 2.,
+        Normal => 1.,
+        Advanced => 0.2,
+        Expert => 0.,
     }
 }
 /// A survivor flung by an AI Tank punch or knocked down by its rock.
@@ -193,6 +227,9 @@ pub struct AiSpecial {
     clock: f32,
     damage_clock: f32,
     sight: f32,
+    /// Boomer warning and Spitter aim lock retain their original victim.
+    ranged_target: Option<Victim>,
+    ranged_wait: f32,
     speed: f32,
     previous_health: f32,
     grab_health: f32,
@@ -344,6 +381,8 @@ impl AiSpecial {
             clock: 0.,
             damage_clock: 0.,
             sight: 0.,
+            ranged_target: None,
+            ranged_wait: 0.,
             speed: 0.,
             previous_health: health(class),
             grab_health: 0.,
@@ -377,6 +416,26 @@ impl AiSpecial {
             end_tongue: 0.,
             flinch: ("", 0),
         }
+    }
+    /// BoomerVomitOnVictim::OnStart: warn once and stop, then wait for
+    /// boomer_vomit_delay (1s), scaled by difficulty. Never change victims
+    /// during this warning without starting a new warning.
+    fn boomer_warn(&mut self, who: Victim, dt: f32, difficulty: crate::campaign_settings::Difficulty) -> (bool, bool) {
+        let started = self.ranged_target != Some(who);
+        if started {
+            self.ranged_target = Some(who);
+            self.ranged_wait = boomer_warning_delay(difficulty);
+        } else {
+            self.ranged_wait = (self.ranged_wait - dt).max(0.);
+        }
+        (started, self.ranged_wait <= 1e-5)
+    }
+    fn ranged_commitment(&self, list: &[Survivor]) -> Option<Survivor> {
+        self.ranged_target.and_then(|who| find(list, who))
+    }
+    fn clear_ranged_commitment(&mut self) {
+        self.ranged_target = None;
+        self.ranged_wait = 0.;
     }
     /// The survivor this special currently holds, if any.
     pub fn holding(&self) -> Option<Victim> {
@@ -1268,6 +1327,7 @@ fn clear(c: &Collision, from: Vec3, to: Vec3) -> bool {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn tick(
     time: Res<Time<Fixed>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
     collision: Res<Collision>,
     mut state: ResMut<Match>,
     mut body: Single<&mut Body>,
@@ -1623,7 +1683,12 @@ pub(crate) fn tick(
         let eye = feet + Vec3::Y * EYE;
         // Nearest free survivor; pinned/incapacitated ones are left to the
         // special already on them (retail specials prefer free survivors).
-        let target = list
+        // Shoves/blast stuns cancel an unlaunched attack or warning, so it
+        // does not carry stale aim into the next attack.
+        if matches!(ai.mode, Mode::Stagger(_)) {
+            ai.clear_ranged_commitment();
+        }
+        let nearest = list
             .iter()
             .filter(|s| !s.pinned)
             .min_by(|a, b| {
@@ -1631,6 +1696,15 @@ pub(crate) fn tick(
                 score(a).total_cmp(&score(b))
             })
             .copied();
+        let target = if ai.ranged_target.is_some()
+            && matches!(ai.mode, Mode::Vomit(_) | Mode::Spit(_))
+            || (ai.class == SpecialClass::Boomer && ai.ranged_target.is_some()
+                && matches!(ai.mode, Mode::Chase))
+        {
+            ai.ranged_commitment(&list)
+        } else {
+            nearest
+        };
         let sees = target.is_some_and(|t| clear(&c, eye, t.chest()));
         if sees && !ai.alerted {
             ai.alerted = true;
@@ -1676,11 +1750,22 @@ pub(crate) fn tick(
                             }
                         }
                         SpecialClass::Boomer if ai.ability <= 0. && distance <= VOMIT_RANGE => {
-                            ai.mode = Mode::Vomit(VOMIT_DURATION);
-                            ai.ability = VOMIT_INTERVAL;
-                            queue.play_infected(entity, "BoomerZombie.Vomit", feet);
+                            chase_to = None;
+                            face_toward(&mut transform, t.feet);
+                            let (warn, ready) = ai.boomer_warn(t.who, dt, difficulty);
+                            if warn { queue.play_infected(entity, "BoomerZombie.Warn", feet); }
+                            if ready {
+                                ai.mode = Mode::Vomit(VOMIT_DURATION);
+                                ai.ability = VOMIT_INTERVAL;
+                                queue.play_infected(entity, "BoomerZombie.Vomit", feet);
+                            }
                         }
-                        SpecialClass::Spitter if ai.ability <= 0. && distance <= SPIT_RANGE => {
+                        SpecialClass::Boomer => ai.clear_ranged_commitment(),
+                        SpecialClass::Spitter if ai.ability <= 0. && grounded && distance < SPIT_RANGE => {
+                            // SpitterAssault commits to a single alive victim.
+                            chase_to = None;
+                            face_toward(&mut transform, t.feet);
+                            ai.ranged_target = Some(t.who);
                             ai.mode = Mode::Spit(super::spitter::SPIT_LATENCY);
                             ai.clock = 0.;
                             ai.ability = super::spitter::SPIT_INTERVAL;
@@ -1731,6 +1816,7 @@ pub(crate) fn tick(
                     }
                 } else {
                     ai.sight = 0.;
+                    if ai.class == SpecialClass::Boomer { ai.clear_ranged_commitment(); }
                     // Out of sight and going nowhere (e.g. outside a closed
                     // safe room): back off to find another way or angle
                     // instead of waiting at the wall forever.
@@ -1835,7 +1921,7 @@ pub(crate) fn tick(
                     }
                 }
             }
-            Mode::Airborne(_) => {
+            Mode::Airborne(start) => {
                 chase_to = None;
                 // The lunge/leap body faces along its flight.
                 let flight = ai.velocity * Vec3::new(1., 0., 1.);
@@ -1844,20 +1930,23 @@ pub(crate) fn tick(
                 }
                 ai.velocity.y -= GRAVITY * UNIT * dt;
                 let to = feet + ai.velocity * dt;
-                let hit_survivor = list
-                    .iter()
-                    // Hunters pounce incapacitated survivors; Jockeys cannot ride them.
-                    .filter(|s| !s.pinned && !(s.incap && ai.class == SpecialClass::Jockey))
-                    .filter_map(|s| {
-                        super::swept_victim(feet, to, s.feet, s.height).map(|f| (s.who, f))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1));
                 // Hull above the feet so a low hop does not start inside the floor.
                 let wall = c.trace(
                     feet + Vec3::Y * HEIGHT * 0.55,
                     to + Vec3::Y * HEIGHT * 0.55,
                     Vec3::new(RADIUS, HEIGHT * 0.4, RADIUS),
                 );
+                let hit_survivor = list
+                    .iter()
+                    // Hunters pounce incapacitated survivors; Jockeys cannot ride them.
+                    .filter(|s| !s.pinned && !(s.incap && ai.class == SpecialClass::Jockey))
+                    .filter_map(|s| {
+                        super::swept_victim(feet, to, s.feet, s.height)
+                            .filter(|f| ai.class != SpecialClass::Hunter
+                                || hunter_reaches_contact(&c, feet, to, *f, wall.fraction, s.feet, s.height))
+                            .map(|f| (s.who, f))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
                 if let Some((who, _)) = hit_survivor {
                     let at = find(&list, who).map_or(feet, |s| s.feet);
                     let flat = ai.velocity * Vec3::new(1., 0., 1.);
@@ -1865,10 +1954,15 @@ pub(crate) fn tick(
                     transform.translation = at;
                     ai.mode = Mode::Pin(who);
                     ai.clock = 0.;
-                    ai.damage_clock = 0.;
+                    ai.damage_clock = if ai.class == SpecialClass::Hunter { pounce_initial_damage_clock() } else { 0. };
                     ai.velocity = Vec3::ZERO;
                     pin(&mut state, &mut squad, who, ai.class, false);
                     if ai.class == SpecialClass::Hunter {
+                        let impact = super::pounce_impact_damage(
+                            start.distance(at) / UNIT,
+                            crate::game_modes::current().player_zombies,
+                        );
+                        if impact > 0. { damage(&mut state, &mut squad, who, impact); }
                         let (victim, player) = match who {
                             Victim::Player => (None, None),
                             Victim::Bot(i) => (Some(i), find(&list, Victim::Player).map(|s| s.feet)),
@@ -1954,7 +2048,7 @@ pub(crate) fn tick(
                             && ai.damage_clock >= super::jockey::RIDE_DAMAGE_INTERVAL
                         {
                             ai.damage_clock = 0.;
-                            damage(&mut state, &mut squad, who, super::jockey::RIDE_DAMAGE);
+                            damage(&mut state, &mut squad, who, super::jockey::ride_damage(difficulty));
                         }
                         // Steer the survivor away from the rest of the team.
                         let others: Vec<_> = list
@@ -1972,13 +2066,28 @@ pub(crate) fn tick(
                             Victim::Bot(i) => squad.0[i].state.health / 100.,
                         };
                         let control = super::jockey::control(health_fraction, ai.clock * 3.);
+                        // AddJockeyContribution blends the ridden survivor's
+                        // user movement, not only the jockey's desired heading.
+                        let resistance = match who {
+                            Victim::Player => {
+                                let mut wish = Vec3::ZERO;
+                                if let Some(keys) = keys.as_ref() {
+                                    for (key, axis) in [(KeyCode::KeyW, Vec3::NEG_Z), (KeyCode::KeyS, Vec3::Z), (KeyCode::KeyA, Vec3::NEG_X), (KeyCode::KeyD, Vec3::X)] {
+                                        if keys.pressed(key) { wish += axis; }
+                                    }
+                                }
+                                Quat::from_rotation_y(body.yaw) * wish
+                            }
+                            Victim::Bot(i) => super::jockey::victim_input(&squad, i),
+                        };
                         let (wish, speed) =
-                            super::jockey::ride_wish(away, Vec3::ZERO, control, health_fraction);
-                        let next = c.walk(
+                            super::jockey::ride_wish(away, resistance, control, health_fraction);
+                        let survivor_collision = collision.for_actor(false, false);
+                        let next = survivor_collision.walk(
                             victim.feet,
                             wish * u(speed) * dt,
                             HEIGHT,
-                            c.grounded(victim.feet, HEIGHT),
+                            survivor_collision.grounded(victim.feet, HEIGHT),
                         );
                         move_victim(&mut body, &mut squad, who, next);
                         transform.translation = next;
@@ -2200,14 +2309,11 @@ pub(crate) fn tick(
                         state.pin_allows_fire = false;
                     }
                 }
-                let (amount, interval) = if choking {
-                    (super::smoker::CHOKE_DAMAGE, super::smoker::DAMAGE_INTERVAL)
-                } else {
-                    (super::smoker::DRAG_DAMAGE, super::smoker::DAMAGE_INTERVAL)
-                };
+                let amount = super::smoker::tongue_damage(choking, crate::game_modes::current().player_zombies);
+                let interval = super::smoker::DAMAGE_INTERVAL;
                 if ai.damage_clock >= interval {
                     ai.damage_clock = 0.;
-                    damage(&mut state, &mut squad, who, amount);
+                    if amount > 0. { damage(&mut state, &mut squad, who, amount); }
                 }
                 ai.mode = Mode::Reel {
                     victim: who,
@@ -2251,7 +2357,12 @@ pub(crate) fn tick(
                 }
                 let remaining = remaining - dt;
                 ai.mode = if remaining <= 0. {
-                    Mode::Flee(3.)
+                    // CVomit restarts its recharge at completion, and the
+                    // 3000ms stamina takes 0.5s to reach the movement limit.
+                    ai.ability = VOMIT_INTERVAL;
+                    ai.clear_ranged_commitment();
+                    ai.ranged_wait = super::boomer::VOMIT_FATIGUE - super::boomer::FATIGUE_LIMIT;
+                    Mode::Flee(3. + ai.ranged_wait)
                 } else {
                     Mode::Vomit(remaining)
                 };
@@ -2277,6 +2388,7 @@ pub(crate) fn tick(
                     }
                 }
                 ai.mode = if ai.clock >= super::spitter::SPIT_ANIMATION * super::spitter::SPIT_ANIMATION_END {
+                    ai.clear_ranged_commitment();
                     Mode::Flee(4.)
                 } else {
                     Mode::Spit(remaining)
@@ -2284,7 +2396,12 @@ pub(crate) fn tick(
             }
             Mode::Flee(remaining) => {
                 // Keep away from the nearest survivor for a few seconds.
-                chase_to = target.map(|t| feet + (feet - t.feet).normalize_or_zero() * 6.);
+                if ai.class == SpecialClass::Boomer && ai.ranged_wait > 1e-5 {
+                    chase_to = None;
+                    ai.ranged_wait = (ai.ranged_wait - dt).max(0.);
+                } else {
+                    chase_to = target.map(|t| feet + (feet - t.feet).normalize_or_zero() * 6.);
+                }
                 let remaining = remaining - dt;
                 ai.mode = if remaining <= 0. {
                     Mode::Chase
@@ -2345,7 +2462,7 @@ pub(crate) fn tick(
                         } else {
                             // Knocked aside: z_charge_max_damage, then flung
                             // through the air and a GetUpFrom_Charger.
-                            damage(&mut state, &mut squad, s.who, super::charger::IMPACT_DAMAGE);
+                            damage(&mut state, &mut squad, s.who, super::charger::impact_damage(difficulty));
                             queue.play("ChargerZombie.HitPerson", Some(s.feet));
                             let down = match s.who {
                                 Victim::Player => state.incap || state.dead,
@@ -2392,13 +2509,14 @@ pub(crate) fn tick(
                 // own hull. Stopping on the hull alone pressed the Charger
                 // into the wall and the pummelled survivor (laid out ahead
                 // of it) ended up inside the wall.
-                let probed = super::charger::probe(&c, next, direction, carried.is_some()).is_some();
+                let landed = c.grounded(next, HEIGHT);
+                let probed = landed && super::charger::probe(&c, next, direction, carried.is_some()).is_some();
                 let blocked = probed || (ai.clock > 0.3 && progress < delta.xz().length() * 0.3);
-                if blocked || ai.clock >= super::charger::CHARGE_DURATION {
+                if super::charger::charge_can_end(landed, blocked, ai.clock) {
                     queue.play("ChargerZombie.ImpactHard", Some(next));
                     match carried {
                         Some(v) => {
-                            damage(&mut state, &mut squad, v, super::charger::SLAM_DAMAGE);
+                            damage(&mut state, &mut squad, v, super::charger::slam_damage(difficulty));
                             ai.mode = Mode::Pin(v);
                             ai.clock = 0.;
                             ai.slam_wall = blocked;
@@ -2434,7 +2552,8 @@ pub(crate) fn tick(
             }
         }
         // --- Claws -----------------------------------------------------------
-        if matches!(ai.mode, Mode::Chase | Mode::Flee(_)) && ai.claw <= 0. && ai.class != SpecialClass::Tank {
+        let boomer_ability_lock = ai.class == SpecialClass::Boomer && ai.ranged_wait > 1e-5;
+        if matches!(ai.mode, Mode::Chase | Mode::Flee(_)) && ai.claw <= 0. && ai.class != SpecialClass::Tank && !boomer_ability_lock {
             if let Some(t) = target.filter(|t| {
                 (t.feet - feet).xz().length() <= u(52.) + RADIUS * 2.
                     && (t.feet.y - feet.y).abs() < 1.2
@@ -2449,7 +2568,7 @@ pub(crate) fn tick(
             }
         }
         // --- Locomotion ------------------------------------------------------
-        let mobile = matches!(ai.mode, Mode::Chase | Mode::Flee(_) | Mode::Swing { .. });
+        let mobile = !boomer_ability_lock && matches!(ai.mode, Mode::Chase | Mode::Flee(_) | Mode::Swing { .. });
         let mut moved = false;
         let mut ladder_pose = None;
         if !mobile {
@@ -3109,6 +3228,33 @@ fn draw_tongues(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boomer_warning_delay_is_difficulty_scaled_and_locks_victim() {
+        use crate::campaign_settings::Difficulty::*;
+        for (difficulty, delay) in [(Easy, 2.), (Normal, 1.), (Advanced, 0.2), (Expert, 0.)] {
+            let mut ai = AiSpecial::new(SpecialClass::Boomer);
+            assert_eq!(ai.boomer_warn(Victim::Bot(0), 0.1, difficulty), (true, delay == 0.));
+            assert_eq!(ai.ranged_wait, delay);
+            if delay > 0. {
+                assert_eq!(ai.boomer_warn(Victim::Bot(0), delay * 0.5, difficulty), (false, false));
+                assert_eq!(ai.boomer_warn(Victim::Bot(0), delay * 0.5, difficulty), (false, true));
+            }
+            assert_eq!(ai.boomer_warn(Victim::Bot(1), 0.1, difficulty), (true, delay == 0.));
+            ai.clear_ranged_commitment();
+            assert!(ai.ranged_target.is_none());
+        }
+    }
+    #[test]
+    fn spitter_commitment_does_not_retarget_nearer_or_missing_survivor() {
+        let mut ai = AiSpecial::new(SpecialClass::Spitter);
+        ai.mode = Mode::Spit(0.3);
+        ai.ranged_target = Some(Victim::Bot(0));
+        let first = Survivor { who: Victim::Bot(0), feet: Vec3::X * 4., height: HEIGHT, incap: false, pinned: false };
+        let nearer = Survivor { who: Victim::Player, feet: Vec3::X, height: HEIGHT, incap: false, pinned: false };
+        assert_eq!(ai.ranged_commitment(&[nearer, first]).unwrap().who, Victim::Bot(0));
+        assert!(ai.ranged_commitment(&[nearer]).is_none());
+    }
+
     #[test]
     fn ai_wall_pound_bypasses_intro_and_jockey_uses_retail_jump() {
         let mut charger = AiSpecial::new(SpecialClass::Charger);

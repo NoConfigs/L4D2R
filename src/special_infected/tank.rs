@@ -108,6 +108,7 @@ pub const ROCK_GRAVITY: f32 = 0.4;
 pub const GETUP: f32 = 1.5;
 /// z_frustration_lifetime / z_frustration_los_delay / blink percent.
 pub const FRUSTRATION_LIFETIME: f32 = 20.;
+pub const FRUSTRATION_SPAWN_DELAY: f32 = 10.;
 pub const FRUSTRATION_LOS_DELAY: f32 = 2.;
 pub const FRUSTRATION_WARN: f32 = 0.75;
 /// sound/music/tank/tank.wav (Event.Tank) length in seconds.
@@ -421,6 +422,7 @@ pub struct Tank {
     /// Frustration 0..1 (retail meter 0..100 in steps of 5).
     pub frustration: f32,
     frustration_clock: f32,
+    frustration_active: bool,
     unseen: f32,
     death: Option<Death>,
     rock_serial: u32,
@@ -446,6 +448,26 @@ fn capture_case() -> Option<&'static str> {
     })
 }
 impl Tank {
+    fn update_frustration(&mut self, dt: f32, seen: bool, standing: bool) {
+        if !self.frustration_active {
+            self.frustration_active = true;
+            self.frustration = 0.;
+            self.unseen = 0.;
+            self.frustration_clock = FRUSTRATION_SPAWN_DELAY;
+        }
+        self.unseen = if seen { 0. } else { self.unseen + dt };
+        self.frustration_clock -= dt;
+        // The retail elapsed timer waits for a lost threat. It is only
+        // restarted by an actual update, not every visible second.
+        if self.frustration_clock <= 0. && self.unseen > FRUSTRATION_LOS_DELAY {
+            self.frustration_clock = 1.;
+            if standing {
+                self.frustration = frustration_step(self.frustration, self.unseen, false);
+            } else {
+                self.frustration = 0.;
+            }
+        }
+    }
     fn random(&mut self) -> u32 {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 17;
@@ -552,6 +574,7 @@ fn tick(
     mut logic: Option<ResMut<crate::l4d2r_cinematic::MapLogic>>,
 ) {
     if !state.infected {
+        tank.frustration_active = false;
         if !tank.victims.is_empty() || !tank.rocks.is_empty() || tank.death.is_some() {
             for v in std::mem::take(&mut tank.victims) {
                 if let Some(m) = squad.0.get_mut(v.index) {
@@ -583,12 +606,14 @@ fn tick(
         }
     }
     if state.special_class != SpecialClass::Tank {
+        tank.frustration_active = false;
         tank.swing = None;
         tank.throw = None;
         tank.death = None;
         return;
     }
     if state.dead {
+        tank.frustration_active = false;
         tank.swing = None;
         tank.throw = None;
         if tank.death.is_none() {
@@ -620,6 +645,7 @@ fn tick(
         tank.throw_cooldown = 0.;
         tank.frustration = 0.;
         tank.unseen = 0.;
+        tank.frustration_active = false;
         // No spawn cue: the Yell comes from the alert mood (`voice`).
     }
 
@@ -852,18 +878,14 @@ fn tick(
                 .fraction
                 >= 1.
     });
-    tank.unseen = if seen { 0. } else { tank.unseen + dt };
-    tank.frustration_clock += dt;
-    if tank.frustration_clock >= 1. {
-        tank.frustration_clock -= 1.;
-        tank.frustration = frustration_step(tank.frustration, tank.unseen, false);
-        if tank.frustration >= 1. {
-            // Retail hands the Tank to another player or the AI.
-            state.hint = "You lost control of the Tank.".into();
-            state.health = 0.;
-            state.dead = true;
-            tank.frustration = 0.;
-        }
+    let standing = squad.0.iter().any(|m| !m.state.dead && !m.state.incap);
+    tank.update_frustration(dt, seen, standing);
+    if tank.frustration >= 1. {
+        // Retail hands the Tank to another player or the AI.
+        state.hint = "You lost control of the Tank.".into();
+        state.health = 0.;
+        state.dead = true;
+        tank.frustration = 0.;
     }
 }
 /// Pushes the first physics prop on the punch ray (mass-scaled force).
@@ -1691,6 +1713,20 @@ mod tests {
         );
         assert!(!squad.0[0].state.pinned && tank.victims.is_empty());
         assert_eq!(squad.0[0].state.incap_health, 300. - VS_TANK_DAMAGE);
+    }
+    #[test]
+    fn tank_frustration_observes_spawn_delay_and_standing_survivors() {
+        let mut tank = Tank::default();
+        for _ in 0..9 { tank.update_frustration(1., false, true); }
+        assert_eq!(tank.frustration, 0.);
+        tank.update_frustration(1., false, true);
+        assert_eq!(tank.frustration, 0.05);
+        tank.update_frustration(1., false, false);
+        assert_eq!(tank.frustration, 0.);
+        tank.update_frustration(1., true, true);
+        assert_eq!(tank.frustration, 0.);
+        tank.update_frustration(3., false, true);
+        assert_eq!(tank.frustration, 0.05);
     }
     #[test]
     fn frustration_fills_out_of_sight_in_twenty_seconds_and_not_while_burning() {

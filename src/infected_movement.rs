@@ -4,6 +4,26 @@ use std::collections::{HashMap, HashSet};
 const SPACING: f32 = 0.8;
 pub const RUN_SPEED: f32 = 250. * crate::collision::UNIT;
 
+/// NextBot entity range: closest point on this common's hull to the
+/// survivor's centre, followed by point-to-survivor-hull distance.
+pub(crate) fn survivor_hull_gap(common: Vec3, survivor: Vec3, height: f32) -> f32 {
+    use crate::collision::{COMMON_HEIGHT, COMMON_RADIUS, RADIUS};
+    let cmin = common - Vec3::new(COMMON_RADIUS, 0., COMMON_RADIUS);
+    let cmax = common + Vec3::new(COMMON_RADIUS, COMMON_HEIGHT, COMMON_RADIUS);
+    let smin = survivor - Vec3::new(RADIUS, 0., RADIUS);
+    let smax = survivor + Vec3::new(RADIUS, height, RADIUS);
+    let nearest = (survivor + Vec3::Y * height * 0.5).clamp(cmin, cmax);
+    nearest.distance(nearest.clamp(smin, smax))
+}
+
+#[test]
+fn retail_common_attack_range_is_between_hulls_not_origins() {
+    use crate::collision::{HEIGHT, UNIT};
+    assert!((survivor_hull_gap(Vec3::ZERO, Vec3::X * 39. * UNIT, HEIGHT) / UNIT - 10.).abs() < 0.001);
+    assert!((survivor_hull_gap(Vec3::ZERO, Vec3::X * 49. * UNIT, HEIGHT) / UNIT - 20.).abs() < 0.001);
+    assert!(survivor_hull_gap(Vec3::ZERO, Vec3::Y * 100. * UNIT, HEIGHT) > 20. * UNIT);
+}
+
 /// Clip survivor feet against the expanded live common hull. Retail Streets
 /// stopped a standing survivor 29 units from a stationary common (16 + 13).
 /// Already interpenetrating actors may move out; corpses are not passed in.
@@ -400,6 +420,14 @@ fn cell(p: Vec3) -> (i32, i32) {
     )
 }
 impl Crowd {
+    pub(crate) fn record_contact_pace(&mut self, id: u64, before: Vec3, after: Vec3, dt: f32) {
+        let measured = (after - before).xz().length() / dt.max(1e-4);
+        if let Some(pace) = self.pace.get_mut(&id) { pace.0 = pace.0.min(measured); }
+    }
+    pub(crate) fn stop_for_punch(&mut self, id: u64) {
+        self.pace.insert(id, (0., true));
+        self.stall.remove(&id);
+    }
     pub fn rebuild(&mut self, actors: impl Iterator<Item = (u64, Vec3)>, dt: f32) {
         self.cells.clear();
         self.alive.clear();

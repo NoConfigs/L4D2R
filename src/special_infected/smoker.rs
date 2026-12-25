@@ -68,6 +68,17 @@ pub const CHOKE_DAMAGE: f32 = 10.;
 pub const DAMAGE_INTERVAL: f32 = 1.;
 /// tongue_drag_damage_amount (versus only in FUN_103490a0).
 pub const DRAG_DAMAGE: f32 = 3.;
+/// Drag hurts only in modes with player-controlled infected; choke hurts in all.
+pub(crate) fn tongue_damage(choking: bool, player_zombies: bool) -> f32 {
+    if choking { CHOKE_DAMAGE } else if player_zombies { DRAG_DAMAGE } else { 0. }
+}
+#[test]
+fn smoker_campaign_drag_is_harmless_until_choke() {
+    assert_eq!(tongue_damage(false, false), 0.);
+    assert_eq!(tongue_damage(false, true), 3.);
+    assert_eq!(tongue_damage(true, false), 10.);
+    assert_eq!(tongue_damage(true, true), 10.);
+}
 /// tongue_los_forgiveness_time.
 const LOS_FORGIVENESS: f32 = 1.;
 /// tongue_player_dropping_to_ground_time.
@@ -238,6 +249,7 @@ pub struct Frame {
     pub feet: Vec3,
     pub grounded: bool,
     pub fire: bool,
+    pub player_zombies: bool,
 }
 /// Versus recharge after a hold (server FUN_1036a690): drag-only holds use
 /// tongue_miss_delay, chokes and incapacitated victims tongue_hit_delay.
@@ -659,11 +671,8 @@ impl Smoker {
         self.damage_clock -= f.dt;
         if self.damage_clock <= 0. {
             self.damage_clock += DAMAGE_INTERVAL;
-            squad.0[i].state.damage(if self.choking {
-                CHOKE_DAMAGE
-            } else {
-                DRAG_DAMAGE
-            });
+            let amount = tongue_damage(self.choking, f.player_zombies);
+            if amount > 0. { squad.0[i].state.damage(amount); }
         }
         if squad.0[i].state.dead {
             return Some(Break::VictimDied);
@@ -827,6 +836,7 @@ fn tick(
         feet: body.feet,
         grounded: body.grounded,
         fire: fire && smoker.claw <= 0.,
+        player_zombies: crate::game_modes::current().player_zombies,
     };
     let before = smoker.state;
     let (events, broke) = smoker.step(&frame, &collision, &mut hunter, &mut state, &mut squad);
@@ -1324,6 +1334,7 @@ mod tests {
             feet: Vec3::ZERO,
             grounded: true,
             fire,
+            player_zombies: true,
         }
     }
     struct Rig {

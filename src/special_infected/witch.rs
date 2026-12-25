@@ -93,6 +93,7 @@ pub const SHOVED: [(&str, f32); 4] = [
 const KILL_HITS: [f32; 8] = [0.02, 0.14, 0.26, 0.40, 0.52, 0.64, 0.78, 0.90];
 /// AE_ATTACK_HIT time of Melee_01 (cycle .40 of 2.0s) and Melee_02 (.29 of 1.825s).
 const SWING_HITS: [f32; 2] = [0.8, 0.529];
+const SWING_DURATIONS: [f32; 2] = [2.0, 1.825];
 const SOUND_ID: usize = 0x5717_0000;
 
 /// Who the witch is aware of / attacking.
@@ -655,7 +656,10 @@ impl Witch {
                     out.push(Effect::Sound("Zombie.AttackMiss"));
                 }
             }
-            self.swing = (clock < hit_at + 0.3).then_some((clock, hit_at, done));
+            // WitchAttack starts another gesture only after ACT_TERROR_ATTACK ends.
+            // Keep its authored recovery instead of cutting it short after the hit.
+            let duration = SWING_DURATIONS[self.swing_index.saturating_sub(1) % SWING_DURATIONS.len()];
+            self.swing = (clock < duration).then_some((clock, hit_at, done));
         } else if target.distance < ATTACK_RANGE * 1.5 && target.visible && !target.incap {
             let hit_at = SWING_HITS[self.swing_index % SWING_HITS.len()];
             self.swing_index += 1;
@@ -1676,6 +1680,19 @@ mod tests {
         assert_eq!(frenzy_damage(Difficulty::Easy), 15.);
         assert_eq!(frenzy_damage(Difficulty::Normal), 30.);
         assert_eq!(frenzy_damage(Difficulty::Advanced), 60.);
+    }
+    #[test]
+    fn witch_attack_honors_full_gesture_recovery() {
+        let mut witch = Witch::new(false, 5);
+        witch.attack(Who::Player, &mut vec![]);
+        let p = perceive(vec![seen(Who::Player, 50.)]);
+        assert!(witch.think(&p).contains(&Effect::Swing));
+        let effects = run(&mut witch, &p, 1.5);
+        assert_eq!(effects.iter().filter(|e| **e == Effect::Strike(Who::Player)).count(), 1);
+        assert!(!effects.contains(&Effect::Swing));
+        assert!(witch.swing.is_some());
+        let effects = run(&mut witch, &p, 0.7);
+        assert!(effects.contains(&Effect::Swing));
     }
     #[test]
     fn attack_swings_incap_then_shreds_until_the_victim_dies_and_she_retreats() {

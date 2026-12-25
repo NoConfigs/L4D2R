@@ -54,6 +54,11 @@ pub const POST_RIDE_INTERVAL: f32 = 6.;
 pub const POST_INCAP_INTERVAL: f32 = 30.;
 /// z_jockey_ride_damage / _delay / _interval (jockey ride think 103485b0).
 pub const RIDE_DAMAGE: f32 = 4.;
+/// CTerrorPlayer ride think: hard/advanced doubles damage; expert triples.
+pub(crate) fn ride_damage(difficulty: crate::campaign_settings::Difficulty) -> f32 {
+    use crate::campaign_settings::Difficulty::*;
+    RIDE_DAMAGE * match difficulty { Easy | Normal => 1., Advanced => 2., Expert => 3. }
+}
 pub const RIDE_DAMAGE_DELAY: f32 = 1.;
 pub const RIDE_DAMAGE_INTERVAL: f32 = 1.;
 /// z_jockey_control_min / _max / _variance (victim move blend 102ca4a0).
@@ -348,7 +353,7 @@ fn claw_victim(
 }
 /// The ridden bot's own input: it pulls toward the nearest standing
 /// teammate (a rewrite approximation of a resisting survivor).
-fn victim_input(squad: &Squad, victim: usize) -> Vec3 {
+pub(crate) fn victim_input(squad: &Squad, victim: usize) -> Vec3 {
     // sb_stop: a stopped bot gives no input, so the jockey steers alone.
     if crate::game_state::bots_stopped() {
         return Vec3::ZERO;
@@ -409,6 +414,7 @@ fn tick(
     mut actors: Query<(&CompanionActor, &mut Transform)>,
     playing: Query<(Entity, &crate::game_audio::MapSound)>,
     mut logic: Option<ResMut<crate::l4d2r_cinematic::MapLogic>>,
+    session: Option<Res<crate::campaign_settings::SessionSettings>>,
 ) {
     let j = &mut *jockey;
     if !state.infected || state.special_class != SpecialClass::Jockey {
@@ -422,7 +428,9 @@ fn tick(
         return;
     }
     let dt = time.delta_secs();
+    let survivors = collision.for_actor(false, false);
     let collision = collision.for_actor(true, hunter.ghost);
+    let difficulty = session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
     // The shared tick releases the pin on a rescue shove, jockey death or
     // role change; treat that as a dismount.
     if let Some(i) = j.victim {
@@ -585,7 +593,7 @@ fn tick(
             let wish = ride_move(steer, resist, j.control(health)) + j.stagger_move();
             let speed = wish.length().min(mounted_top_speed(health));
             let member = &mut squad.0[i];
-            let grounded = collision.grounded(member.position, HEIGHT);
+            let grounded = survivors.grounded(member.position, HEIGHT);
             j.velocity = crate::player_movement::horizontal(
                 j.velocity,
                 wish.normalize_or_zero(),
@@ -598,7 +606,7 @@ fn tick(
             } else {
                 member.vertical - u(800.) * dt
             };
-            member.position = collision.walk(
+            member.position = survivors.walk(
                 member.position,
                 (j.velocity + Vec3::Y * member.vertical) * dt,
                 HEIGHT,
@@ -608,7 +616,7 @@ fn tick(
                 member.aim = (j.velocity * Vec3::new(1., 0., 1.)).normalize();
             }
             if damage > 0. {
-                member.state.damage(damage);
+                member.state.damage(ride_damage(difficulty));
                 state.shot_serial = state.shot_serial.wrapping_add(1);
             }
             body.velocity = Vec3::ZERO;
@@ -757,6 +765,11 @@ mod tests {
         j.mount(1, Vec3::ZERO);
         j.dismount(RideEnd::Incap);
         assert_eq!((j.timer, j.duration), (30., 30.));
+    }
+    #[test]
+    fn jockey_ride_damage_follows_difficulty() {
+        use crate::campaign_settings::Difficulty::*;
+        assert_eq!([Easy, Normal, Advanced, Expert].map(ride_damage), [4., 4., 8., 12.]);
     }
     #[test]
     fn ride_damage_waits_for_the_delay_then_ticks_every_interval() {

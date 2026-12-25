@@ -2671,7 +2671,9 @@ pub(crate) fn move_player(
         // generic script default of250. Duck scales movement wishes to one quarter.
         * if duck || body.crouched { 0.25 } else { 1. };
     if s.infected {
-        speed = s.special_class.speed() * UNIT * if duck || body.crouched { 0.25 } else { 1. };
+        speed = crate::player_movement::infected_locomotion_speed(
+            s.special_class, s.special_phase == 5, duck || body.crouched, false,
+        ) * UNIT;
     }
     // In an Xbox host's game it decides how fast we move; going by our own
     // rules alone made it pull us back (rubberbanding).
@@ -2692,7 +2694,13 @@ pub(crate) fn move_player(
     let walk_key = keys.pressed(KeyCode::ShiftLeft) && !crate::xbox_link::joined_xbox()
         || fixture.as_ref().is_some_and(|f| f.case == "slowhold");
     if walk_key {
-        speed = speed.min(85. * UNIT);
+        speed = if s.infected {
+            crate::player_movement::infected_locomotion_speed(
+                s.special_class, s.special_phase == 5, duck || body.crouched, true,
+            ) * UNIT
+        } else {
+            speed.min(85. * UNIT)
+        };
     }
     // Use the Xbox host's modifier when connected, never both modifiers.
     speed *= xbox.filter(|_| body.grounded).map_or_else(
@@ -2749,6 +2757,11 @@ pub(crate) fn move_player(
             75. * UNIT,
             body.grounded,
             dt,
+        )
+    } else if s.infected && s.special_phase == 5 && body.grounded && !walk_key {
+        let scale = crate::player_movement::ghost_ground_accel_scale(body.velocity.xz().length() / UNIT);
+        crate::player_movement::horizontal_with_acceleration(
+            body.velocity, target, speed, speed * scale, true, dt,
         )
     } else {
         crate::player_movement::horizontal(body.velocity, target, speed, body.grounded, dt)
@@ -6757,6 +6770,79 @@ const MELEE_MIN_GAP: f32 = 0.5;
 pub(crate) struct MeleeHits {
     pub hits: HashMap<Entity, u32>,
     since: HashMap<Entity, f32>,
+    common: HashMap<Entity, CommonCombat>,
+}
+#[derive(Clone, Copy, Default)]
+struct CommonCombat {
+    victim: Option<usize>,
+    standing: bool,
+    low: bool,
+    swing_serial: u64,
+    swing_until: f32,
+    swing_active: bool,
+    swing_phase: f32,
+    swing_duration: f32,
+    swing_hit: Option<f32>,
+    next_swing: f32,
+    next_rage: f32,
+}
+impl CommonCombat {
+    fn interrupt(&mut self) {
+        self.standing = false;
+        self.low = false;
+        self.swing_until = 0.;
+        self.swing_active = false;
+        self.swing_phase = 0.;
+        self.swing_hit = None;
+    }
+    fn start_swing(&mut self, clock: f32, duration: f32, hit: f32) {
+        self.swing_serial = self.swing_serial.wrapping_add(1);
+        self.swing_until = clock + duration;
+        self.swing_active = true;
+        self.swing_phase = 0.;
+        self.swing_duration = duration;
+        self.next_swing = clock + duration.max(1.);
+        self.swing_hit = Some(clock + hit);
+    }
+    fn consume_swing_hit(&mut self, clock: f32) -> bool {
+        if self.swing_hit.is_some_and(|at| clock >= at) {
+            self.swing_hit = None;
+            true
+        } else { false }
+    }
+}
+impl MeleeHits {
+    pub(crate) fn common_attack_pose(&self, entity: Entity) -> (bool, Option<(u64, f32)>) {
+        self.common.get(&entity).map_or((false, None), |c| {
+            (c.low, c.swing_active.then_some((c.swing_serial, c.swing_phase)))
+        })
+    }
+}
+#[derive(Clone, Copy)]
+struct CommonVictim { key: usize, position: Vec3, height: f32, speed: f32, low: bool }
+/// ChaseVictim only changes an existing survivor target to a *closer* recognized
+/// threat within z_attack_change_target_range (100), not every nearest-player change.
+fn choose_common_victim(previous: Option<usize>, victims: &[CommonVictim], origin: Vec3,
+    mut visible: impl FnMut(CommonVictim) -> bool) -> Option<CommonVictim> {
+    use crate::infected_movement::survivor_hull_gap;
+    let gap = |v: CommonVictim| survivor_hull_gap(origin, v.position, v.height);
+    let nearest = victims.iter().copied().min_by(|a,b| gap(*a).total_cmp(&gap(*b)));
+    let old = previous.and_then(|id| victims.iter().find(|v| v.key == id).copied());
+    match (old, nearest) {
+        (Some(old), Some(new)) if new.key != old.key
+            && gap(new) < gap(old) && gap(new) < 100. * UNIT && visible(new) => Some(new),
+        (Some(old), _) => Some(old),
+        (_, new) => new,
+    }
+}
+/// Reverse relative-motion sweep of the existing survivor/common side test.
+/// The common may slide alongside a living survivor, not through their hull.
+fn common_survivor_contact(start: Vec3, end: Vec3, victims: &[CommonVictim]) -> Option<(f32, Vec3)> {
+    victims.iter().filter_map(|v| {
+        let relative_end = v.position - (end - start);
+        crate::infected_movement::survivor_contact(v.position, relative_end, v.height, [start].into_iter())
+            .map(|(f, normal)| (f, -normal))
+    }).min_by(|a,b| a.0.total_cmp(&b.0))
 }
 fn enemy_ai(
     projectiles: Option<Res<crate::projectiles::Projectiles>>,
@@ -6827,6 +6913,7 @@ fn enemy_ai(
     noise.shots.resize(heard.len(), 0);
     noise.positions.resize(heard.len(), Vec3::ZERO);
     let mut threats = vec![];
+    let mut victims = Vec::with_capacity(heard.len());
     for (i, (point, facing, shots)) in heard.into_iter().enumerate() {
         let moved = (point - noise.positions[i]) * Vec3::new(1., 0., 1.);
         noise.positions[i] = point;
@@ -6836,6 +6923,15 @@ fn enemy_ai(
         let fired = shots != noise.shots[i];
         noise.shots[i] = shots;
         if point.is_finite() {
+            let (height, speed, low) = if i == 0 {
+                (if body.crouched || s.incap { crate::collision::DUCK_HEIGHT } else { HEIGHT },
+                 body.velocity.length() / UNIT, s.incap)
+            } else {
+                let m = &squad.0[i - 1];
+                (if m.state.incap { crate::collision::DUCK_HEIGHT } else { HEIGHT },
+                 moved.length() / dt.max(1e-3) / UNIT, m.state.incap)
+            };
+            victims.push(CommonVictim { key: i, position: point, height, speed, low });
             threats.push(mind::Threat {
                 position: point,
                 forward: facing.normalize_or_zero(),
@@ -6888,6 +6984,12 @@ fn enemy_ai(
             continue;
         }
         enemy.burning = (enemy.burning - dt).max(0.);
+        if enemy.reaction != 0 {
+            if let Some(m) = melee.as_mut() {
+                if let Some(brain) = m.common.get_mut(&entity) { brain.interrupt(); }
+                m.since.remove(&entity);
+            }
+        }
         if matches!(enemy.reaction, 1..=3) && enemy.attack > 0. {
             crowd.cancel_climb(entity.to_bits());
         } else if let Some((position, reaction, remaining)) =
@@ -6920,6 +7022,10 @@ fn enemy_ai(
         enemy.movement_speed = 0.;
         enemy.attack = (enemy.attack - dt).max(0.);
         if enemy.reaction != 0 && enemy.attack > 0. {
+            if let Some(m) = melee.as_mut() {
+                if let Some(brain) = m.common.get_mut(&entity) { brain.interrupt(); }
+                m.since.remove(&entity);
+            }
             // A hit reaction pauses intent, not gravity. In particular a shove
             // can interrupt a climb after the feet have left their support.
             let (point, vertical) = crate::infected_movement::walk(
@@ -7095,6 +7201,44 @@ fn enemy_ai(
                 continue;
             }
         }
+        let mut bot = bot;
+        let forced = player_it || crate::special_infected::boomer::it_target(&squad, transform.translation).is_some();
+        let survivor = if lure.is_none() && clown_target.is_none() {
+            let previous = melee.as_ref().and_then(|m| m.common.get(&entity)).and_then(|b| b.victim);
+            let assigned = if forced {
+                let key = bot.map_or(0, |(i, _)| i + 1);
+                victims.iter().find(|v| v.key == key).copied()
+            } else if melee.is_some() {
+                choose_common_victim(previous, &victims, transform.translation, |v|
+                    c.trace(transform.translation + Vec3::Y, v.position + Vec3::Y, Vec3::ZERO).fraction >= 1.)
+            } else {
+                let key = bot.map_or(0, |(i, _)| i + 1);
+                victims.iter().find(|v| v.key == key).copied()
+            };
+            if let Some(v) = assigned {
+                bot = (v.key > 0).then(|| (v.key - 1, v.position));
+            }
+            if let Some(m) = melee.as_mut() {
+                let brain = m.common.entry(entity).or_default();
+                let key = assigned.map(|v| v.key);
+                if brain.victim != key {
+                    brain.interrupt();
+                    brain.victim = key;
+                    m.since.remove(&entity);
+                    enemy.attack = 0.;
+                }
+            }
+            assigned
+        } else {
+            if let Some(m) = melee.as_mut() {
+                if let Some(brain) = m.common.get_mut(&entity) {
+                    brain.interrupt();
+                    brain.victim = None;
+                }
+                m.since.remove(&entity);
+            }
+            None
+        };
         let Some(target) = lure
             .map(|a| a.0)
             .or(clown_target)
@@ -7111,15 +7255,51 @@ fn enemy_ai(
             target
         };
         let delta = (target - transform.translation) * Vec3::new(1., 0., 1.);
-        let close = delta.length() <= 1.2 && (target.y - transform.translation.y).abs() < 1.5;
-        let visible = close
-            && c.trace(
-                transform.translation + Vec3::Y,
-                target + Vec3::Y,
-                Vec3::ZERO,
-            )
-            .fraction
-                >= 1.;
+        let old_close = delta.length() <= 1.2 && (target.y - transform.translation.y).abs() < 1.5;
+        let survivor_attack = survivor.filter(|_| !(kind == crate::infected_population::Kind::Fallen && enemy.health < 1000.));
+        let gap = survivor_attack.map_or(f32::INFINITY, |v|
+            crate::infected_movement::survivor_hull_gap(transform.translation, v.position, v.height) / UNIT);
+        let sight = (old_close || gap < 35.) && c.trace(
+            transform.translation + Vec3::Y, target + Vec3::Y, Vec3::ZERO,
+        ).fraction >= 1.;
+        let mut swing_hit = false;
+        let mut waiting_swing = false;
+        let mut close = old_close;
+        if let Some(v) = survivor_attack {
+            if let Some(m) = melee.as_mut() {
+                let brain = m.common.entry(entity).or_default();
+                let grounded = gap < 35. && c.grounded(transform.translation, crate::collision::COMMON_HEIGHT);
+                let level = target.y <= transform.translation.y + 1.5;
+                // Retail enters punching only when the victim is close and
+                // stopped, but continues until the wider exit range.
+                brain.standing = grounded && sight && level && if brain.standing {
+                    gap <= 20.
+                } else { gap < 10. && v.speed < 50. };
+                brain.low = brain.standing && v.low;
+                close = brain.standing;
+                if !close && grounded && sight && level && gap < 35. && !v.low
+                    && clock >= brain.next_swing {
+                    let current = transform.rotation * Vec3::X;
+                    if delta.normalize_or_zero().dot(current) >= std::f32::consts::FRAC_1_SQRT_2 {
+                        let seed = entity.to_bits().wrapping_add(brain.swing_serial.wrapping_add(1).wrapping_mul(7919));
+                        if let Some((duration, hit)) = library.as_ref().and_then(|l| l.common_running_swing(&enemy.model, seed)) {
+                            brain.start_swing(clock, duration, hit);
+                        }
+                    }
+                }
+                waiting_swing = clock < brain.swing_until;
+                brain.swing_active = waiting_swing;
+                brain.swing_phase = 1. - ((brain.swing_until - clock) / brain.swing_duration.max(0.001)).clamp(0., 1.);
+                swing_hit = brain.consume_swing_hit(clock);
+                if close && clock >= brain.next_rage {
+                    if let Some(audio) = audio.as_mut() {
+                        audio.play_infected(entity, "Zombie.RageAtVictim", transform.translation);
+                    }
+                    brain.next_rage = clock + 1. + (entity.to_bits().wrapping_add(clock as u64) % 100) as f32 / 100.;
+                }
+            }
+        }
+        let visible = close && sight;
         let chase = !close || !visible;
         let toward = if chase {
             navigation
@@ -7141,7 +7321,12 @@ fn enemy_ai(
         }
         let before = transform.translation;
         let can_pound = enemy.attack <= 0.;
-        let (point, vertical, outcome) = crate::infected_movement::chase(
+        let (mut point, vertical, outcome) = if !chase && survivor_attack.is_some() && melee.is_some() {
+            crowd.stop_for_punch(entity.to_bits());
+            let (point, vertical) = crate::infected_movement::walk(&c, before, Vec3::ZERO, enemy.vertical, dt);
+            (point, vertical, crate::infected_movement::Chase::Walked)
+        } else {
+            crate::infected_movement::chase(
             &c,
             &mut crowd,
             entity.to_bits(),
@@ -7155,7 +7340,19 @@ fn enemy_ai(
                         .as_mut()
                         .is_some_and(|logic| logic.pound_obstacle(from, direction, &c, false))
             },
-        );
+        )
+        };
+        if melee.is_some() && matches!(outcome, crate::infected_movement::Chase::Walked | crate::infected_movement::Chase::Stuck) {
+            if let Some((fraction, normal)) = common_survivor_contact(before, point, &victims) {
+                let at = before.lerp(point, fraction);
+                let remainder = point - at;
+                let along = remainder - normal * remainder.dot(normal);
+                let slide = c.slide(at, along, crate::collision::COMMON_HEIGHT);
+                let allowed = common_survivor_contact(at, slide, &victims).map_or(1., |(f,_)| f);
+                point = at.lerp(slide, allowed);
+                crowd.record_contact_pace(entity.to_bits(), before, point, dt);
+            }
+        }
         transform.translation = point;
         enemy.vertical = vertical;
         if outcome == crate::infected_movement::Chase::Stuck {
@@ -7177,10 +7374,10 @@ fn enemy_ai(
         // Retail commons turn at most 250 degrees a second (the yaw of every
         // recorded c1m1_hotel chaser stepped 25 degrees per 0.1 s sample
         // while turning), toward where they move or, in reach, the target.
-        let face = if moved.length_squared() > 1e-6 {
-            Some(moved)
-        } else if close {
+        let face = if close {
             Some(delta)
+        } else if moved.length_squared() > 1e-6 {
+            Some(moved)
         } else {
             None
         };
@@ -7191,22 +7388,29 @@ fn enemy_ai(
         }
         if close && lure.is_some() {
             enemy.attack = 0.2;
-        } else if visible && lure.is_none() && clown_target.is_none() {
+        } else if (visible || swing_hit) && lure.is_none() && clown_target.is_none() {
             let blow = if let Some(m) = melee.as_mut() {
-                enemy.attack = enemy.attack.max(MELEE_HOLD);
-                let since = m.since.entry(entity).or_insert(0.);
-                *since += dt;
-                let blow = (swings > 0 && *since >= MELEE_MIN_GAP) || *since >= MELEE_FALLBACK;
-                if blow {
-                    *since = 0.;
+                if waiting_swing || !visible {
+                    // Finish the running animation before standing punches.
+                    m.since.remove(&entity);
+                    enemy.attack = 0.;
+                    swing_hit
+                } else {
+                    enemy.attack = enemy.attack.max(MELEE_HOLD);
+                    let since = m.since.entry(entity).or_insert(0.);
+                    *since += dt;
+                    let blow = swing_hit || (swings > 0 && *since >= MELEE_MIN_GAP) || *since >= MELEE_FALLBACK;
+                    if blow { *since = 0.; }
+                    blow
                 }
-                blow
             } else {
                 enemy.attack <= 0.
             };
             let origin = transform.translation + Vec3::Y;
             let end = target + Vec3::Y;
-            if blow && c.trace(origin, end, Vec3::ZERO).fraction >= 1. {
+            let reachable = survivor_attack.is_none_or(|v|
+                crate::infected_movement::survivor_hull_gap(transform.translation, v.position, v.height) < 20. * UNIT);
+            if blow && reachable && c.trace(origin, end, Vec3::ZERO).fraction >= 1. {
                 let difficulty = session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
                 if let Some((index, _)) = bot {
                     let member = &mut squad.0[index];
@@ -7228,9 +7432,11 @@ fn enemy_ai(
             }
         } else if let Some(m) = melee.as_mut() {
             m.since.remove(&entity);
+            if chase && enemy.reaction == 0 { enemy.attack = 0.; }
         }
     }
     if let Some(m) = melee.as_mut() {
+        m.common.retain(|e, _| crowd.alive.contains(&e.to_bits()));
         m.since.retain(|e, _| crowd.alive.contains(&e.to_bits()));
         m.hits.retain(|e, _| crowd.alive.contains(&e.to_bits()));
     }
@@ -9241,6 +9447,58 @@ mod tests {
         });
         app.world_mut().run_schedule(Update);
         assert_eq!(app.world().resource::<Match>().slot, 5);
+    }
+    #[test]
+    fn common_chase_retains_victim_until_closer_visible_threat_is_near() {
+        let v = |key, x| CommonVictim {key, position: Vec3::X * x * UNIT, height: HEIGHT, speed: 0., low: false};
+        let old = v(0, 250.);
+        assert_eq!(choose_common_victim(Some(0), &[old, v(1, 170.)], Vec3::ZERO, |_| true).unwrap().key, 0);
+        assert_eq!(choose_common_victim(Some(0), &[old, v(1, 70.)], Vec3::ZERO, |_| false).unwrap().key, 0);
+        assert_eq!(choose_common_victim(Some(0), &[old, v(1, 70.)], Vec3::ZERO, |_| true).unwrap().key, 1);
+        assert_eq!(choose_common_victim(Some(0), &[v(1, 170.)], Vec3::ZERO, |_| false).unwrap().key, 1);
+    }
+    #[test]
+    fn chasing_common_cannot_run_through_a_live_survivor() {
+        let victim = CommonVictim { key: 0, position: Vec3::ZERO, height: HEIGHT, speed: 200., low: false };
+        let start = Vec3::NEG_X * 88. * UNIT;
+        let end = Vec3::X * 30. * UNIT;
+        let (f,normal) = common_survivor_contact(start,end,&[victim]).unwrap();
+        assert!((start.lerp(end,f).x/UNIT + 29.03125).abs() < 0.001);
+        assert_eq!(normal, Vec3::NEG_X);
+    }
+    #[test]
+    fn common_stationary_punch_uses_low_pose_and_exit_hysteresis_in_game_schedule() {
+        let (mut app, entity) = game_app();
+        app.insert_resource(Collision::test_solid_floor());
+        app.insert_resource(MeleeHits::default());
+        app.world_mut().resource_mut::<Time<Fixed>>().advance_by(std::time::Duration::from_secs_f32(1. / 30.));
+        app.world_mut().resource_mut::<Match>().incap = true;
+        let start = Vec3::NEG_Z * 34. * UNIT;
+        app.world_mut().get_mut::<Transform>(entity).unwrap().translation = start;
+        let system = app.world_mut().register_system(enemy_ai);
+        app.world_mut().run_system(system).unwrap();
+        let brain = &app.world().resource::<MeleeHits>().common[&entity];
+        assert!(brain.standing && brain.low);
+        assert_eq!(app.world().get::<Transform>(entity).unwrap().translation.xz(), start.xz());
+        app.world_mut().query::<&mut Body>().single_mut(app.world_mut()).unwrap().feet = Vec3::Z * 10. * UNIT;
+        app.world_mut().run_system(system).unwrap();
+        assert!(app.world().resource::<MeleeHits>().common[&entity].standing);
+        app.world_mut().query::<&mut Body>().single_mut(app.world_mut()).unwrap().feet = Vec3::Z * 30. * UNIT;
+        app.world_mut().run_system(system).unwrap();
+        assert!(!app.world().resource::<MeleeHits>().common[&entity].standing);
+    }
+    #[test]
+    fn common_run_swing_consumes_native_hit_only_once_and_respects_interval() {
+        let mut brain = CommonCombat::default();
+        brain.start_swing(5., 1.4, 0.5);
+        assert!(!brain.consume_swing_hit(5.49));
+        assert!(brain.consume_swing_hit(5.5));
+        assert!(!brain.consume_swing_hit(5.6));
+        assert_eq!(brain.next_swing, 6.4);
+        brain.start_swing(7., 0.8, 0.3);
+        assert_eq!(brain.next_swing, 8.);
+        brain.interrupt();
+        assert!(!brain.consume_swing_hit(8.));
     }
     #[test]
     fn mudman_claw_hit_triggers_screen_effect_but_not_again_during_attack_cooldown() {

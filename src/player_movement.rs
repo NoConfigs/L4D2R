@@ -97,6 +97,27 @@ pub(crate) fn feet_in_water(collision: &crate::collision::Collision, feet: Vec3)
 pub(crate) fn wading(collision: &crate::collision::Collision, feet: Vec3) -> Option<f32> {
     feet_in_water(collision, feet).then(|| wade_speed(crate::game_modes::current().player_zombies))
 }
+/// Infected locomotion cap in game Source units per second, shared by all
+/// playable classes. Crouch and walk are absolute caps, not fractions.
+pub(crate) fn infected_locomotion_speed(
+    class: crate::special_infected::SpecialClass, ghost: bool, crouched: bool, walking: bool,
+) -> f32 {
+    if crouched {
+        75.
+    } else if walking {
+        if class == crate::special_infected::SpecialClass::Tank { 100. } else { 85. }
+    } else if ghost {
+        450.
+    } else {
+        class.speed()
+    }
+}
+
+/// Ghost ground acceleration ramps up as horizontal speed increases.
+pub(crate) fn ghost_ground_accel_scale(speed: f32) -> f32 {
+    if speed > 320. { 0.8 } else if speed > 220. { 0.7 } else { 0.5 }
+}
+
 pub fn horizontal(velocity: Vec3, wish: Vec3, speed: f32, ground: bool, dt: f32) -> Vec3 {
     horizontal_with_acceleration(velocity, wish, speed, speed, ground, dt)
 }
@@ -127,6 +148,22 @@ pub fn horizontal_with_acceleration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_infected_class_uses_absolute_stance_caps_and_ghost_acceleration() {
+        use crate::special_infected::SpecialClass;
+        for class in SpecialClass::ALL {
+            assert_eq!(infected_locomotion_speed(class, false, false, false), class.speed());
+            assert_eq!(infected_locomotion_speed(class, false, true, false), 75.);
+            assert_eq!(infected_locomotion_speed(class, true, false, false), 450.);
+            assert_eq!(infected_locomotion_speed(class, true, true, true), 75.);
+            assert_eq!(infected_locomotion_speed(class, true, false, true),
+                if class == SpecialClass::Tank { 100. } else { 85. });
+        }
+        assert_eq!(ghost_ground_accel_scale(220.), 0.5);
+        assert_eq!(ghost_ground_accel_scale(221.), 0.7);
+        assert_eq!(ghost_ground_accel_scale(321.), 0.8);
+    }
+
     #[test]
     fn survivors_limp_at_150_and_follow_an_xbox_hosts_speed() {
         let run = |health, dying, adrenaline, server| survivor_run_speed(220., health, dying, adrenaline, None, server);

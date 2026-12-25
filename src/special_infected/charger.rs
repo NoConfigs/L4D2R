@@ -50,6 +50,20 @@ pub const MAX_FORCE: f32 = 800.;
 pub const MIN_FORCE: f32 = 550.;
 /// Slam damage to the carried survivor (FUN_10331590, Normal: 10).
 pub const SLAM_DAMAGE: f32 = 10.;
+/// CCharge::ThrowImpactedSurvivor: Easy halves impact damage; hard and expert increase it.
+pub(crate) fn impact_damage(difficulty: crate::campaign_settings::Difficulty) -> f32 {
+    use crate::campaign_settings::Difficulty::*;
+    IMPACT_DAMAGE * match difficulty { Easy => 0.5, Normal => 1., Advanced => 1.5, Expert => 2. }
+}
+/// CTerrorPlayer::OnSlammedSurvivor uses full 10 damage even on Easy.
+pub(crate) fn slam_damage(difficulty: crate::campaign_settings::Difficulty) -> f32 {
+    use crate::campaign_settings::Difficulty::*;
+    SLAM_DAMAGE * match difficulty { Easy | Normal => 1., Advanced => 1.5, Expert => 2. }
+}
+/// CCharge::DoImpactProbe and timeout both defer their stop until on ground.
+pub(crate) fn charge_can_end(grounded: bool, blocked: bool, elapsed: f32) -> bool {
+    grounded && (blocked || elapsed >= CHARGE_DURATION)
+}
 /// z_charger_pound_dmg per AE_CHARGER_POUND_IMPACT.
 pub const POUND_DAMAGE: f32 = 15.;
 /// z_charger_impact_epsilon: units moved per 0.1s below which a charge is stuck.
@@ -542,11 +556,13 @@ fn tick(
     mut sounds: ResMut<crate::game_audio::Queue>,
     mut actors: Query<(&CompanionActor, &mut Transform)>,
     mut logic: Option<ResMut<crate::l4d2r_cinematic::MapLogic>>,
+    session: Option<Res<crate::campaign_settings::SessionSettings>>,
 ) {
     if !state.infected || state.paused || logic.as_ref().is_some_and(|l| l.active) {
         return;
     }
     let dt = time.delta_secs();
+    let difficulty = session.as_ref().map_or(crate::campaign_settings::Difficulty::Normal, |s| s.difficulty);
     let survivors = collision.for_actor(false, false);
     let collision = collision.for_actor(true, false);
     let mut poses = vec![];
@@ -714,11 +730,11 @@ fn tick(
                         squad.0[i].position = body.feet;
                         poses.push((i, VictimPose::Carried));
                     } else {
-                        slam(&mut charger, &mut body, &mut squad, i, true, &mut sounds);
+                        slam(&mut charger, &mut body, &mut squad, i, true, &mut sounds, difficulty);
                     }
                 } else {
                     let velocity = fling_velocity(body.velocity, charger.clock);
-                    squad.0[i].state.damage(IMPACT_DAMAGE);
+                    squad.0[i].state.damage(impact_damage(difficulty));
                     charger.flung.retain(|f| f.index != i);
                     charger.getup.retain(|(g, _)| *g != i);
                     charger.flung.push(Flung {
@@ -730,12 +746,12 @@ fn tick(
                     });
                 }
             }
-            if charger.stage == Stage::Charging {
+            if charger.stage == Stage::Charging && body.grounded {
                 let carrying = hunter.pin.is_some();
                 if let Some(normal) = probe(&collision, body.feet, forward, carrying) {
                     sounds.play("ChargerZombie.ImpactHard", None);
                     if let Some(i) = hunter.pin {
-                        slam(&mut charger, &mut body, &mut squad, i, true, &mut sounds);
+                        slam(&mut charger, &mut body, &mut squad, i, true, &mut sounds, difficulty);
                         poses.retain(|(p, _)| *p != i);
                     } else {
                         finish_charge(&mut charger, &mut state, CHARGE_INTERVAL);
@@ -754,10 +770,10 @@ fn tick(
                     }
                 }
             }
-            if charger.stage == Stage::Charging && charger.clock >= CHARGE_DURATION && body.grounded
+            if charger.stage == Stage::Charging && charge_can_end(body.grounded, false, charger.clock)
             {
                 if let Some(i) = hunter.pin {
-                    slam(&mut charger, &mut body, &mut squad, i, false, &mut sounds);
+                    slam(&mut charger, &mut body, &mut squad, i, false, &mut sounds, difficulty);
                 } else {
                     finish_charge(&mut charger, &mut state, CHARGE_INTERVAL);
                     state.special_phase = 0;
@@ -900,6 +916,7 @@ fn slam(
     victim: usize,
     wall: bool,
     sounds: &mut crate::game_audio::Queue,
+    difficulty: crate::campaign_settings::Difficulty,
 ) {
     if !wall {
         sounds.play("ChargerZombie.ImpactHard", None);
@@ -915,7 +932,7 @@ fn slam(
     body.velocity = Vec3::Y * body.velocity.y;
     if let Some(member) = squad.0.get_mut(victim) {
         member.position = body.feet;
-        member.state.damage(SLAM_DAMAGE);
+        member.state.damage(slam_damage(difficulty));
     }
 }
 /// Releases poses held by an interrupted charge/pummel; a surviving,
@@ -1201,6 +1218,17 @@ mod tests {
         }
         assert!((speeds[13] - 500.).abs() < 0.01);
         assert!(speeds.windows(2).all(|w| w[1] >= w[0]));
+    }
+    #[test]
+    fn charger_impact_slam_damage_and_airborne_end_follow_retail() {
+        use crate::campaign_settings::Difficulty::*;
+        assert_eq!([Easy, Normal, Advanced, Expert].map(impact_damage), [5., 10., 15., 20.]);
+        assert_eq!([Easy, Normal, Advanced, Expert].map(slam_damage), [10., 10., 15., 20.]);
+        assert!(!charge_can_end(false, true, CHARGE_DURATION + 1.));
+        assert!(!charge_can_end(false, false, CHARGE_DURATION + 1.));
+        assert!(charge_can_end(true, true, 0.4));
+        assert!(charge_can_end(true, false, CHARGE_DURATION));
+        assert!(!charge_can_end(true, false, CHARGE_DURATION - 0.1));
     }
     #[test]
     fn impact_rules_follow_retail_probe_and_force() {

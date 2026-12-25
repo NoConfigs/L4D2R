@@ -501,6 +501,7 @@ pub struct Hunter {
     pub rescue_point: Option<Vec3>,
     airborne: bool,
     launch_yaw: Option<f32>,
+    pounce_start: Vec3,
     rebound_normal: Vec3,
     rebound_time: f32,
     jump_stamina: f32,
@@ -519,6 +520,7 @@ impl Hunter {
         self.airborne = true;
         self.ghost = false;
         self.previous = from;
+        self.pounce_start = from;
     }
 }
 pub fn install(app: &mut App) {
@@ -700,6 +702,21 @@ fn player_pounce_facing_follows_contact_motion_not_camera() {
         assert!((pin_rotation(yaw, true) * Vec3::X).dot(direction) > 0.999);
         assert!((pin_rotation(yaw, false) * Vec3::NEG_X).dot(direction) > 0.999);
     }
+}
+/// CTerrorPlayer::OnPouncedOnSurvivor: PvP impact is 1 HP + up to
+/// 24 HP over a 300..1000 Source-unit *3D* distance; campaign has no impact.
+pub(crate) fn pounce_impact_damage(distance: f32, player_zombies: bool) -> f32 {
+    if !player_zombies { return 0.; }
+    1. + 24. * ((distance - 300.) / 700.).clamp(0., 1.)
+}
+#[test]
+fn hunter_pvp_pounce_impact_uses_three_dimensional_distance_curve() {
+    assert_eq!(pounce_impact_damage(1000., false), 0.);
+    assert_eq!(pounce_impact_damage(0., true), 1.);
+    assert_eq!(pounce_impact_damage(300., true), 1.);
+    assert_eq!(pounce_impact_damage(650., true), 13.);
+    assert_eq!(pounce_impact_damage(1000., true), 25.);
+    assert_eq!(pounce_impact_damage(1500., true), 25.);
 }
 fn hunter_open_contact(c: &Collision, contact: Vec3, victim: Vec3, height: f32) -> bool {
     // Check the actual contact slice, not a line from the camera's post-step
@@ -985,6 +1002,7 @@ pub fn tick(
             body.grounded = false;
             hunter.airborne = true;
             hunter.launch_yaw = Some(body.yaw);
+            hunter.pounce_start = body.feet;
             hunter.cooldown = 0.1;
             hunter.rebound_time = 0.;
             hunter.previous = body.feet;
@@ -1027,6 +1045,15 @@ pub fn tick(
                 hunter.airborne = false;
                 hunter.damage_clock = 1.;
                 pin_member(&mut squad, i, SpecialClass::Hunter);
+                // The victim anchor is the retail pounce endpoint. Only modes
+                // with player-controlled infected apply a distance hit.
+                let impact = pounce_impact_damage(
+                    hunter.pounce_start.distance(squad.0[i].position) / UNIT,
+                    crate::game_modes::current().player_zombies,
+                );
+                if impact > 0. {
+                    squad.0[i].state.damage(impact);
+                }
                 state.special_phase = 3;
                 body.velocity = Vec3::ZERO;
                 sounds.play("HunterZombie.Pounce.Hit", None);
